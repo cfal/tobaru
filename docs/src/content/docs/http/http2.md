@@ -67,6 +67,11 @@ limits are capped at 65536. Each frontend additionally retains at most 16 H2
 backend drivers across all actions. Admission refuses excess work rather than
 creating an unbounded queue. H1-to-H1 connections retain their existing policy.
 
+After a local stream reset, each frontend H2 connection remembers up to 64
+streams for one second; each H2 backend connection remembers up to 50 for five seconds. This
+allows in-flight frames to arrive after cancellation. When the queue fills, the
+oldest entry is evicted first. Remembered resets do not authorize request replay.
+
 Header limits are 1024 through 1048576 decoded bytes, with a fixed 128-field cap.
 Receive windows are 64 KiB per stream and 1 MiB per connection; forwarding chunks
 are at most 16 KiB. Up to 16 informational responses are forwarded. Encoded

@@ -34,7 +34,7 @@ radix_trie = { version = "~0.3.0", features = ["serde"] }
 rand = "~0.10.4"
 memchr = "~2.8.3"
 # No registry version: packaging must not silently discard receive-validation fixes.
-h2 = { git = "https://github.com/cfal/h2", rev = "6d1f3d6e44aca39ce977feeb7f08fa686cd28e8f" }
+h2 = { git = "https://github.com/cfal/h2", rev = "70a5dc5a829938d9c613b52ca88ac94348e58cbe" }
 http = "~1.5.0"
 bytes = "~1.12.2"
 mime_guess = "~2.0.5"
