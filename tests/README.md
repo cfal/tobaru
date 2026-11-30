@@ -83,6 +83,9 @@ the raw-wire Rust suite verifies exact-limit preservation, one-byte-over wire
 resets, sibling reuse, and connection errors for HEADERS after END_STREAM. The
 independent Node peers also exchange complete exact-limit request/response trailers.
 
+The wire suite checks that empty DATA frames interleaved with upload records
+neither terminate an H1 chunked body early nor lose its trailers or the next exchange.
+
 Raw backend GOAWAY followed by a TCP reset is covered for H1 and H2 frontends:
 completed responses survive shutdown, rejected requests fail without replay, and
 no replacement backend connection is opened for the failed exchange.

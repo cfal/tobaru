@@ -151,6 +151,9 @@ impl Clients {
                     let sections = io.sections();
                     let (sender, connection) = h2::client::Builder::new()
                         .enable_push(false)
+                        // The previous per-backend cap avoids retaining up to 8192 reset streams.
+                        .max_concurrent_reset_streams(50)
+                        .reset_stream_duration(Duration::from_secs(5))
                         .max_header_list_size(config.max_header_list_size.get())
                         .initial_window_size(65535)
                         .initial_connection_window_size(1024 * 1024)

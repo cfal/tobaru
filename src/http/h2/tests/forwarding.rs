@@ -38,7 +38,7 @@ fn values(head: &[u8], name: &str) -> Vec<String> {
 }
 
 // Test-side wire decoder: do not validate the H1 encoder with its own body parser.
-pub(super) async fn chunked(io: &mut UnixStream) -> (Vec<u8>, Vec<u8>) {
+pub(super) async fn chunked(io: &mut (impl AsyncRead + Unpin)) -> (Vec<u8>, Vec<u8>) {
     let mut body = Vec::new();
     loop {
         let mut line = Vec::new();

@@ -398,6 +398,38 @@ async fn forwarded_sibling(peer: &mut Peer<UnixStream>, listener: &TcpListener, 
 }
 
 #[tokio::test]
+async fn empty_data_between_upload_records_preserves_h1_body_and_trailers() {
+    checked(async {
+        let (listener, addr) = backend().await;
+        let (mut peer, _server) = raw_frontend(action(
+            json!({"type":"forward", "location":addr.to_string()}),
+        ))
+        .await;
+        peer.headers(1, &request(&[]), false).await;
+        let (mut origin, _) = listener.accept().await.unwrap();
+        assert_h1_head(&head(&mut origin).await, true);
+        let records: Vec<u8> = (0..128).collect();
+        for record in &records {
+            peer.frame(0, 0, 1, &[*record]).await;
+            peer.frame(0, 0, 1, &[]).await;
+        }
+        peer.headers(1, &vec![field(b"x-end", b"complete")], true)
+            .await;
+        let (body, trailers) = super::forwarding::chunked(&mut origin).await;
+        assert_eq!(body, records);
+        assert_eq!(trailers, b"x-end: complete\r\n");
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nuploaded")
+            .await
+            .unwrap();
+        assert_eq!(peer.completed(1).await, b"uploaded");
+        assert_eq!(origin.read(&mut [0; 1]).await.unwrap(), 0);
+        forwarded_sibling(&mut peer, &listener, 3).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn data_cannot_escape_chunks_and_each_exchange_gets_a_new_h1_socket() {
     checked(async {
         let payload = b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: other\r\n\r\n";
