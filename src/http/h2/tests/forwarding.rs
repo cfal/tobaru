@@ -309,8 +309,8 @@ async fn h2_upstream_expect_rewrites_and_patches_only_final_heads() {
                 http_action: action(json!({
                     "type":"forward", "location":addr.to_string(), "upstream_protocol":"http2",
                     "replacement_path":"/internal/", "request_id_header_name":"x-request-id", "response_id_header_name":"x-response-id",
-                    "request_header_patch":{"remove_headers":["x-remove"], "overwrite_headers":{"x-existing":"overwritten"}, "default_headers":{"x-default":"added"}},
-                    "response_header_patch":{"default_headers":{"x-response":"yes"}}
+                    "request_header_patch":{"remove_headers":["x-remove"], "overwrite_headers":{"x-existing":"caf\u{e9}"}, "default_headers":{"x-default":"added"}},
+                    "response_header_patch":{"default_headers":{"x-response":"th\u{e9}"}}
                 })),
             }]);
             let response_id;
@@ -331,7 +331,7 @@ async fn h2_upstream_expect_rewrites_and_patches_only_final_heads() {
                 upload.send_trailers(trailers).unwrap();
                 let response = response.await.unwrap();
                 assert_eq!(response.headers()["location"], "/public/next");
-                assert_eq!(response.headers()["x-response"], "yes");
+                assert_eq!(response.headers()["x-response"].as_bytes(), "th\u{e9}".as_bytes());
                 response_id = response.headers()["x-response-id"].to_str().unwrap().to_owned();
                 let (data, trailers) = collect(response.into_body()).await;
                 assert_eq!(data, b"OK");
@@ -351,7 +351,7 @@ async fn h2_upstream_expect_rewrites_and_patches_only_final_heads() {
                 let response = head(&mut client).await;
                 assert!(response.starts_with(b"HTTP/1.1 200"));
                 assert_eq!(values(&response, "location"), ["/public/next"]);
-                assert_eq!(values(&response, "x-response"), ["yes"]);
+                assert_eq!(values(&response, "x-response"), ["th\u{e9}"]);
                 response_id = values(&response, "x-response-id")[0].clone();
                 let (data, trailers) = chunked(&mut client).await;
                 assert_eq!(data, b"OK");
@@ -361,7 +361,7 @@ async fn h2_upstream_expect_rewrites_and_patches_only_final_heads() {
             }
             let (parts, data, trailers) = rx.recv().await.unwrap();
             assert_eq!(parts.uri.path_and_query().unwrap(), "/internal/file?x=1");
-            assert_eq!(parts.headers["x-existing"], "overwritten");
+            assert_eq!(parts.headers["x-existing"].as_bytes(), "caf\u{e9}".as_bytes());
             assert_eq!(parts.headers["x-default"], "added");
             assert!(!parts.headers.contains_key("x-remove"));
             assert!(!response_id.is_empty());

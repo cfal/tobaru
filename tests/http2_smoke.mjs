@@ -66,9 +66,9 @@ function track(session) {
   return session;
 }
 
-function get(session, path = '/', method = 'GET') {
+function get(session, path = '/', method = 'GET', extraHeaders = {}) {
   return new Promise((resolve, reject) => {
-    const request = session.request({ ':path': path, ':method': method });
+    const request = session.request({ ':path': path, ':method': method, ...extraHeaders });
     let headers;
     let trailers;
     const chunks = [];
@@ -214,7 +214,10 @@ try {
   const cert = readFileSync(certPath);
   const key = readFileSync(keyPath);
   const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '');
-  const backend = http2.createSecureServer({ key, cert, ca: cert, requestCert: true, rejectUnauthorized: true });
+  // A classical-only backend must still negotiate mTLS with a hybrid-preferring client.
+  const backend = http2.createSecureServer({
+    key, cert, ca: cert, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3', ecdhCurve: 'P-384',
+  });
   backend.on('session', session => {
     backendConnections++;
     track(session);
@@ -224,7 +227,10 @@ try {
     stream.on('error', () => {});
     assert.equal(stream.session.socket.authorized, true);
     assert.equal(stream.session.socket.servername, 'localhost');
-    if (headers[':path'] === '/ingress-upload') {
+    if (headers[':method'] === 'OPTIONS') {
+      stream.respond({ ':status': 200 });
+      stream.end(`${headers[':scheme']} ${headers[':path']}`);
+    } else if (headers[':path'] === '/ingress-upload') {
       assert.equal(headers.connection, undefined);
       assert.equal(headers['x-private'], undefined);
       assert.equal(headers['transfer-encoding'], undefined);
@@ -384,6 +390,7 @@ try {
   }
   assert.equal(backendConnections, 1);
   assert.equal(pushDisabled, true);
+  assert.equal((await get(client, '*', 'OPTIONS', { ':scheme': 'HtTpS' })).body, 'https *');
   await duplex(client);
   await exactLimitTrailers(client);
   const h1 = await get(client, '/h1/');
