@@ -299,7 +299,7 @@ pub(super) fn patch(headers: &mut HeaderMap, patch: Option<&HttpHeaderPatch>) ->
 pub(super) fn set(headers: &mut HeaderMap, name: &str, value: &str) -> io::Result<()> {
     headers.insert(
         HeaderName::from_bytes(name.as_bytes()).map_err(io_error)?,
-        HeaderValue::from_str(value).map_err(io_error)?,
+        HeaderValue::from_bytes(value.as_bytes()).map_err(io_error)?,
     );
     Ok(())
 }

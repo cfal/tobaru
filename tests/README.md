@@ -78,6 +78,10 @@ outbound pins and CA verification failures, inbound and outbound mTLS, and rejec
 of a backend that cannot negotiate H2. It does not measure Internet-scale throughput
 or claim exhaustive RFC conformance.
 
+The TLS H2 origin requires TLS 1.3 and the classical P-384 key exchange. It also
+checks that a forwarded `OPTIONS *` retains its target and that a mixed-case
+HTTPS scheme reaches the origin as `https`.
+
 Trailer regressions cover inclusive configured limits in both receive directions:
 the raw-wire Rust suite verifies exact-limit preservation, one-byte-over wire
 resets, sibling reuse, and connection errors for HEADERS after END_STREAM. The
