@@ -2,16 +2,22 @@
 title: Upgrading
 ---
 
-## Outbound TLS key exchange
+## TLS key exchange
 
-With [rustls 0.23.48](https://github.com/rustls/rustls/releases/tag/v/0.23.48),
-Tobaru's AWS-LC provider prefers the hybrid X25519MLKEM768 group
-for TLS 1.3 and prefers P-384 among classical groups. The first outbound
-ClientHello can be larger. A peer that selects a group without an initial
-key share, such as a P-384-only backend, can need an extra round trip.
-Check backends and middleboxes that impose small handshake limits. Certificate
-verification, pins, and mTLS policy have not changed. TLS passthrough still
-forwards the client's own handshake unchanged.
+With [rustls 0.23.49](https://github.com/rustls/rustls/releases/tag/v/0.23.49),
+Tobaru's first TLS 1.3 connection to a backend normally sends key shares for
+X25519MLKEM768 and P-384. P-384 replaces X25519 as the initial classical
+share. A P-384-only backend can now complete the handshake without a retry.
+An X25519-only backend can require an extra round trip. Check middleboxes
+that limit the size of the ClientHello.
+
+When terminating TLS 1.3, Tobaru prefers a mutually supported hybrid group,
+then P-384. Each handshake costs an extra round trip if the client omits
+the preferred group's key share. For example, a client may advertise P-384
+but send only an X25519 share. TLS 1.2 also prefers P-384 over X25519.
+These preferences are not configurable.
+Certificate verification, pins, and mTLS settings are unchanged. TLS
+passthrough still forwards the client's own handshake unchanged.
 
 ## HTTP/2 interoperability
 

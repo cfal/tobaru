@@ -247,6 +247,49 @@ async fn server_verification_and_pinning() {
 }
 
 #[tokio::test]
+async fn outbound_tls13_key_shares_and_retries() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
+    use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest};
+
+    let server = identity();
+    let (cert, key) = pem(&server);
+    for (group, expected) in [
+        (X25519MLKEM768, Full),
+        (SECP384R1, Full),
+        (X25519, FullWithHelloRetryRequest),
+    ] {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(load_certs(&cert).unwrap(), load_private_key(&key).unwrap())
+            .unwrap();
+        let client = create_client_config(false, None, vec![fingerprint(&server)]).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let name = ServerName::try_from("localhost").unwrap();
+        let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(
+                connector.connect(name, client_io),
+                acceptor.accept(server_io)
+            )
+        })
+        .await
+        .expect("TLS handshake timed out")
+        .unwrap();
+        let session = stream.get_ref().1;
+        assert_eq!(session.handshake_kind(), Some(expected), "{group:?}");
+        assert_eq!(
+            session.negotiated_key_exchange_group().unwrap().name(),
+            group.name()
+        );
+    }
+}
+
+#[tokio::test]
 async fn tls12_handshake_and_shutdown() {
     let server = identity();
     let client = rustls::ClientConfig::builder_with_provider(get_crypto_provider())

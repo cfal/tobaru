@@ -380,9 +380,12 @@ try {
     assert.equal(child.exitCode, null, logs);
     await delay(25, undefined, { signal });
   }
-  const client = track(http2.connect(`https://127.0.0.1:${tlsPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
+  const client = track(http2.connect(`https://127.0.0.1:${tlsPort}`, {
+    rejectUnauthorized: false, servername: 'localhost', minVersion: 'TLSv1.3', ecdhCurve: 'X25519:P-384',
+  }));
   await once(client, 'connect', { signal });
   assert.equal(client.alpnProtocol, 'h2');
+  assert.equal(client.socket.getEphemeralKeyInfo().size, 384);
   for (let i = 0; i < 2; i++) {
     const result = await get(client);
     assert.equal(result.body, 'h2 backend');
