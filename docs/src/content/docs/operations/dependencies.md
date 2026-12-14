@@ -11,8 +11,8 @@ pinned to commit `6d1f3d6e44aca39ce977feeb7f08fa686cd28e8f` in `Cargo.toml` and
 the upstream development tip checked on 2026-11-20. All four patches are retained
 without semantic changes, including the inclusive header-list limit correction.
 
-This is still `h2 0.4.20`, now with seven unreleased upstream commits. The five
-new commits fix released receive credit after a window shrink, preserve a peer's
+The fork reports `h2 0.4.20` and includes seven upstream commits beyond that
+release. The five new commits fix released receive credit after a window shrink, preserve a peer's
 non-success GOAWAY reason over later transport errors when no streams remain,
 avoid indexed HPACK encoding of sensitive fields matching a dynamic-table entry,
 size header-map preallocation from recent field counts (capped at 64), and add an
@@ -39,7 +39,8 @@ expanded request/response, HPACK recovery, and PUSH_PROMISE regression tests.
 Upstream submissions [#987](https://github.com/hyperium/h2/pull/987),
 [#988](https://github.com/hyperium/h2/pull/988), and
 [#989](https://github.com/hyperium/h2/pull/989) remain open as of that check.
-The latest non-yanked release, `0.4.20`, does not contain these patches.
+The subsequent [0.4.21 release](https://github.com/hyperium/h2/blob/ea0a5d529280a74f133f9b2ab7ca689f2e378820/CHANGELOG.md)
+does not contain these four patches.
 No stable public API, dependency feature, or Tobaru MSRV change is required.
 The unsupported `unstable` feature's HEADERS/PUSH_PROMISE loaders gain a capacity
 argument; Tobaru does not use those APIs.
