@@ -12,9 +12,10 @@ An X25519-only backend can require an extra round trip. Check middleboxes
 that limit the size of the ClientHello.
 
 When terminating TLS 1.3, Tobaru prefers a mutually supported hybrid group,
-then P-384. A client that advertises X25519 and P-384 but sends only an
-X25519 share incurs an extra round trip for each such handshake. TLS 1.2
-also prefers P-384 over X25519. These preferences are not configurable.
+then P-384. Each handshake costs an extra round trip if the client omits
+the preferred group's key share. For example, a client may advertise P-384
+but send only an X25519 share. TLS 1.2 also prefers P-384 over X25519.
+These preferences are not configurable.
 Certificate verification, pins, and mTLS settings are unchanged. TLS
 passthrough still forwards the client's own handshake unchanged.
 
