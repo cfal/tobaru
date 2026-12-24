@@ -42,9 +42,8 @@ impl Session<'_> {
                 drain_request(&mut self.stream, request.data),
             )
             .await?;
-            let mut response = format!("HTTP/1.1 {}", status_code);
+            let mut response = format!("HTTP/1.1 {} ", status_code);
             if let Some(message) = status_message {
-                response.push(' ');
                 response.push_str(message);
             }
             response.push_str("\r\n");
@@ -170,10 +169,13 @@ impl Session<'_> {
         let mime_type = MimeGuess::from_path(&canonical_path).first_or_octet_stream();
         let mut file = File::open(canonical_path).await?;
         let mut buffer = allocate_vec(4096);
-        let mut response = format!(
-            "HTTP/1.1 200\r\ntransfer-encoding: chunked\r\ncontent-type: {}\r\n",
-            mime_type.essence_str()
-        );
+        let mut response = String::from("HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\n");
+        if !response_headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("content-type"))
+        {
+            response.push_str(&format!("content-type: {}\r\n", mime_type.essence_str()));
+        }
         response_headers.append_headers_to_string(&mut response);
         if let Some(name) = response_id_header_name {
             (name, &request.id).append_header_to_string(&mut response);
@@ -218,7 +220,7 @@ async fn write_not_found<W: AsyncWrite + Unpin>(
     head: bool,
 ) -> io::Result<()> {
     let body = content.unwrap_or_default().as_bytes();
-    let mut response = format!("HTTP/1.1 404\r\ncontent-length: {}\r\n", body.len());
+    let mut response = format!("HTTP/1.1 404 \r\ncontent-length: {}\r\n", body.len());
     if content.is_some() {
         response.push_str("content-type: text/plain\r\n");
     }

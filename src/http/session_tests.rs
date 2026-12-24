@@ -533,7 +533,7 @@ async fn directory_not_found_content_preserves_head_and_keepalive_framing() {
                     );
                     client.write_all(request.as_bytes()).await.unwrap();
                     let response = head(&mut client).await;
-                    assert!(response.starts_with("HTTP/1.1 404\r\n"));
+                    assert!(response.starts_with("HTTP/1.1 404 \r\n"));
                     assert_eq!(values(&response, "content-type"), ["text/plain"]);
                     assert_eq!(
                         values(&response, "content-length"),
@@ -561,7 +561,7 @@ async fn local_response_refactoring_preserves_empty_and_missing_wire_output() {
     checked(async {
         let (mut client, task) = session(message(""), Trie::new(), None);
         client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
-        assert_eq!(rest(&mut client).await, b"HTTP/1.1 200\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n0\r\n\r\n");
+        assert_eq!(rest(&mut client).await, b"HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n0\r\n\r\n");
         task.finish().await;
 
         let files = Files::new();
@@ -574,9 +574,95 @@ async fn local_response_refactoring_preserves_empty_and_missing_wire_output() {
                 let response = head(&mut client).await;
                 let id = values(&response, "x-id")[0];
                 assert!(id.ends_with(&format!("#{index}")));
-                assert_eq!(response, format!("HTTP/1.1 404\r\ncontent-length: 0\r\nconnection: {connection}\r\nx-id: {id}\r\n\r\n"));
+                assert_eq!(response, format!("HTTP/1.1 404 \r\ncontent-length: 0\r\nconnection: {connection}\r\nx-id: {id}\r\n\r\n"));
             }
             assert!(rest(&mut client).await.is_empty());
+            task.finish().await;
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn directory_content_type_header_is_single_configured_or_guessed() {
+    checked(async {
+        let files = Files::new();
+        std::fs::write(files.0.join("page.html"), "hello").unwrap();
+        for (headers, expected_type) in [
+            (json!({"Content-Type": "application/x-configured"}), "application/x-configured"),
+            (json!({"cOnTeNt-TyPe": "text/x-mixed"}), "text/x-mixed"),
+            (json!({"CONTENT-TYPE": "text/x-upper"}), "text/x-upper"),
+            (json!({"content-type": "text/x-lower"}), "text/x-lower"),
+            (json!({"x-file": "yes"}), "text/html"),
+            (json!({}), "text/html"),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let default = action(json!({
+                    "type": "serve-directory",
+                    "path": files.0,
+                    "response_headers": headers,
+                }));
+                let (mut client, task) = session(default, Trie::new(), None);
+                client.write_all(format!("{method} /page.html HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let response = head(&mut client).await;
+                assert!(response.starts_with("HTTP/1.1 200 \r\n"), "{method}: {response}");
+                assert_eq!(values(&response, "content-type"), [expected_type], "{method}: {response}");
+                let body = rest(&mut client).await;
+                if method == "GET" {
+                    assert_eq!(body, b"5\r\nhello\r\n0\r\n\r\n");
+                } else {
+                    assert!(body.is_empty());
+                }
+                task.finish().await;
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn local_status_lines_end_with_space_before_reason() {
+    checked(async {
+        let (mut client, task) = session(
+            action(json!({"type": "serve-message", "status_code": 200})),
+            Trie::new(),
+            None,
+        );
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        assert_eq!(rest(&mut client).await, b"HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n0\r\n\r\n");
+        task.finish().await;
+
+        for (status_message, expected_status_line) in [
+            (None, "HTTP/1.1 204 "),
+            (Some(""), "HTTP/1.1 204 "),
+            (Some("No Content Here"), "HTTP/1.1 204 No Content Here"),
+        ] {
+            let (mut client, task) = session(
+                action(json!({"type": "serve-message", "status_code": 204, "status_message": status_message})),
+                Trie::new(),
+                None,
+            );
+            client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert_eq!(head(&mut client).await, format!("{expected_status_line}\r\nconnection: close\r\n\r\n"));
+            task.finish().await;
+        }
+
+        let files = Files::new();
+        std::fs::write(files.0.join("page.html"), "hello").unwrap();
+        let default = action(json!({"type": "serve-directory", "path": files.0}));
+        let (mut client, task) = session(default, Trie::new(), None);
+        client.write_all(b"GET /page.html HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        assert_eq!(head(&mut client).await, "HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n");
+        assert_eq!(rest(&mut client).await, b"5\r\nhello\r\n0\r\n\r\n");
+        task.finish().await;
+
+        for (content, expected_head, expected_body) in [
+            (None, "HTTP/1.1 404 \r\ncontent-length: 0\r\nconnection: close\r\n\r\n", &b""[..]),
+            (Some("missing"), "HTTP/1.1 404 \r\ncontent-length: 7\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n", &b"missing"[..]),
+        ] {
+            let default = action(json!({"type": "serve-directory", "path": files.0, "not_found_content": content}));
+            let (mut client, task) = session(default, Trie::new(), None);
+            client.write_all(b"GET /missing HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert_eq!(head(&mut client).await, expected_head);
+            assert_eq!(rest(&mut client).await, expected_body);
             task.finish().await;
         }
     }).await;
@@ -756,6 +842,26 @@ async fn duplicate_fields_and_mixed_case_patches_survive_forwarding() {
         let response = head(&mut client).await;
         assert_eq!(values(&response, "set-cookie"), ["a=1", "a=2"]);
         assert!(rest(&mut client).await.is_empty());
+        task.finish().await;
+        (&mut upstream.0).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn backend_two_content_type_fields_reach_http1_client_in_order() {
+    checked(async {
+        let (listener, address) = backend().await;
+        let mut upstream = Task(tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            head(&mut stream).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        }));
+        let (mut client, task) = session(forward(address), Trie::new(), None);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        let response = head(&mut client).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(values(&response, "content-type"), ["text/plain", "application/json"]);
+        assert_eq!(rest(&mut client).await, b"{}");
         task.finish().await;
         (&mut upstream.0).await.unwrap();
     }).await;

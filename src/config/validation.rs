@@ -87,6 +87,14 @@ fn local_response_headers(
     Ok(())
 }
 
+fn local_response_id_header(name: &str) -> Result<(), String> {
+    non_framing_header(name)?;
+    if name.eq_ignore_ascii_case("content-type") {
+        return Err(format!("HTTP header is managed by the server: {name}"));
+    }
+    Ok(())
+}
+
 impl HttpHeaderPatch {
     fn validate(&self) -> Result<(), String> {
         headers(&self.default_headers)?;
@@ -99,14 +107,9 @@ impl HttpHeaderPatch {
 }
 
 impl HttpServeDirectoryConfig {
-    pub(crate) fn validate_not_found(&self) -> Result<(), String> {
-        if self.not_found_content.is_some() {
-            if let Some(name) = &self.response_id_header_name {
-                non_framing_header(name)?;
-                if name.eq_ignore_ascii_case("content-type") {
-                    return Err(format!("HTTP header is managed by the server: {name}"));
-                }
-            }
+    pub(crate) fn validate_response_id_header(&self) -> Result<(), String> {
+        if let Some(name) = &self.response_id_header_name {
+            local_response_id_header(name)?;
         }
         Ok(())
     }
@@ -114,8 +117,8 @@ impl HttpServeDirectoryConfig {
 
 impl HttpPathAction {
     pub(super) fn validate(&self) -> Result<(), String> {
-        let id_names = match self {
-            Self::CloseConnection => return Ok(()),
+        match self {
+            Self::CloseConnection => {}
             Self::ServeMessage(config) => {
                 if !(200..600).contains(&config.status_code) {
                     return Err(
@@ -127,12 +130,13 @@ impl HttpPathAction {
                     header_value(message)?;
                 }
                 local_response_headers(&config.response_headers)?;
-                [None, config.response_id_header_name.as_deref()]
+                if let Some(name) = config.response_id_header_name.as_deref() {
+                    local_response_id_header(name)?;
+                }
             }
             Self::ServeDirectory(config) => {
-                config.validate_not_found()?;
+                config.validate_response_id_header()?;
                 local_response_headers(&config.response_headers)?;
-                [None, config.response_id_header_name.as_deref()]
             }
             Self::Forward(config) => {
                 if let Some(path) = &config.replacement_path {
@@ -146,14 +150,16 @@ impl HttpPathAction {
                 {
                     patch.validate()?;
                 }
-                [
+                for name in [
                     config.request_id_header_name.as_deref(),
                     config.response_id_header_name.as_deref(),
                 ]
+                .into_iter()
+                .flatten()
+                {
+                    non_framing_header(name)?;
+                }
             }
-        };
-        for name in id_names.into_iter().flatten() {
-            non_framing_header(name)?;
         }
         Ok(())
     }
@@ -324,32 +330,47 @@ mod tests {
     }
 
     #[test]
-    fn directory_not_found_content_reserves_content_type_for_serde() {
-        for name in ["content-type", "Content-Type", "CONTENT-TYPE"] {
-            for content in [Some("Not Found"), Some(""), None] {
+    fn local_actions_reserve_content_type_for_response_id() {
+        for name in [
+            "content-type",
+            "Content-Type",
+            "CONTENT-TYPE",
+            "cOnTeNt-TyPe",
+        ] {
+            for content in [None, Some("Not Found"), Some("")] {
                 let result = serde_json::from_value::<HttpPathAction>(json!({
                     "type":"serve-directory", "path":".",
                     "not_found_content":content, "response_id_header_name":name
                 }));
-                if content.is_some() {
-                    assert!(result.is_err(), "{name}, {content:?}");
-                    assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("managed by the server"));
-                } else {
-                    assert!(result.is_ok());
-                }
+                assert!(result.is_err(), "{name}, {content:?}");
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("managed by the server"));
             }
+            let result = serde_json::from_value::<HttpPathAction>(json!({
+                "type":"serve-message", "status_code":200, "response_id_header_name":name
+            }));
+            assert!(result.is_err(), "{name}");
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("managed by the server"));
             assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"serve-directory", "path":".", "response_id_header_name":name
+                "type":"forward", "location":"localhost:80", "response_id_header_name":name
             }))
             .is_ok());
+        }
+        for action in [
+            json!({"type":"serve-message", "status_code":200, "response_id_header_name":"x-request-id"}),
+            json!({"type":"serve-directory", "path":".", "response_id_header_name":"x-request-id"}),
+        ] {
+            assert!(serde_json::from_value::<HttpPathAction>(action).is_ok());
         }
     }
 
     #[test]
-    fn directory_not_found_content_reserves_content_type_for_typed_configs() {
+    fn directory_typed_configs_reserve_content_type_for_response_id() {
         for name in [
             "content-type",
             "Content-Type",
@@ -365,11 +386,15 @@ mod tests {
                         response_id_header_name: Some(name.into()),
                     });
                 let result = crate::tcp::TargetHttpActionData::try_from(config);
-                assert_eq!(
-                    result.is_err(),
-                    content.is_some() && name.eq_ignore_ascii_case("content-type"),
-                    "{name}, {content:?}"
-                );
+                if name.eq_ignore_ascii_case("content-type") {
+                    assert!(result
+                        .err()
+                        .expect("content-type id header rejected")
+                        .to_string()
+                        .contains("managed by the server"));
+                } else {
+                    assert!(result.is_ok(), "{name}, {content:?}");
+                }
             }
         }
     }

@@ -238,7 +238,9 @@ impl TryFrom<HttpPathAction> for TargetHttpActionData {
                 response_id_header_name,
             },
             HttpPathAction::ServeDirectory(config) => {
-                config.validate_not_found().map_err(std::io::Error::other)?;
+                config
+                    .validate_response_id_header()
+                    .map_err(std::io::Error::other)?;
                 TargetHttpActionData::ServeDirectory {
                     path: config.path,
                     not_found_content: config.not_found_content,
