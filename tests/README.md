@@ -51,6 +51,7 @@ CARGO_BUILD_JOBS=1 cargo build --release --locked
 node tests/http_smoke.mjs target/release/tobaru
 node tests/http2_smoke.mjs target/release/tobaru
 node tests/tcp_routing_smoke.mjs target/release/tobaru
+node tests/udp_smoke.mjs target/release/tobaru
 node tests/reverse_tunnel_smoke.mjs target/release/tobaru
 ```
 
@@ -107,6 +108,15 @@ whose TLS handshake never completes. It also verifies that auto-migrated optiona
 TLS forwarding targets receive unmatched and malformed TLS at their raw backend.
 The same client SNI ending in a hexadecimal-number label must fail a terminated
 handshake but reach an independent TLS server on a passthrough route.
+
+The UDP smoke starts the actual binary with a configuration targeting a closed
+loopback port below 32768, sends packets while the target is closed, then starts
+an echo socket and checks that replies continue after the error. It also checks
+that listeners configured with port 0 announce their bound ports, that
+`udp_max_associations: 1` answers one client while dropping a second, and that
+`RUST_LOG=info` output contains no `ERROR` lines. It uses Node's built-in modules
+only, has a 30-second deadline, and removes its child process and fixtures
+beneath `$HOME/tmp`.
 
 Configuration CLI checks also require `openssl`. Preflight cases use `--dry-run`
 without binding listeners. They cover shortcut exposure diagnostics, CIDR

@@ -472,7 +472,6 @@ async fn run_forward_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::OneOrSome;
     use std::net::{Ipv4Addr, Shutdown};
     use tokio::io::Interest;
 
@@ -1583,108 +1582,5 @@ mod tests {
         })
         .await
         .expect("send retry test timed out");
-    }
-
-    struct ChildGuard(std::process::Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    #[tokio::test]
-    async fn announces_bound_port_when_configured_with_port_zero() {
-        const CHILD_ENV: &str = "TOBARU_UDP_PORT0_CHILD";
-        const TARGET_PORT_ENV: &str = "TOBARU_UDP_PORT0_TARGET_PORT";
-
-        if std::env::var_os(CHILD_ENV).is_some() {
-            let target_port: u16 = std::env::var(TARGET_PORT_ENV).unwrap().parse().unwrap();
-            let config = UdpTargetConfig {
-                addresses: OneOrSome::One(net_location(target_port)),
-                allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
-                association_timeout_secs: Some(60),
-            };
-            let (_stop_tx, stop_rx) = oneshot::channel();
-            let server = prepare_udp_server(
-                "127.0.0.1:0".parse().unwrap(),
-                false,
-                None,
-                NonZeroU16::new(64).unwrap(),
-                vec![config],
-                stop_rx,
-            )
-            .unwrap();
-            tokio::select! {
-                result = server => result.unwrap(),
-                _ = tokio::time::sleep(Duration::from_secs(10)) => std::process::exit(2),
-            }
-            return;
-        }
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let backend_port = backend.local_addr().unwrap().port();
-
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "udp::tests::announces_bound_port_when_configured_with_port_zero",
-                    "--exact",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD_ENV, "1")
-                .env(TARGET_PORT_ENV, backend_port.to_string())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut child = ChildGuard(child);
-            let stdout = child.0.stdout.take().unwrap();
-            let (line_tx, line_rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                for line in std::io::BufReader::new(stdout).lines() {
-                    match line {
-                        Ok(line) => {
-                            if line_tx.send(line).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut announced = None;
-            while std::time::Instant::now() < deadline {
-                match line_rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(line) => {
-                        if let Some((_, rest)) = line.split_once("Listening (UDP):") {
-                            if let Some(addr) = rest.split_whitespace().next() {
-                                announced = Some(addr.parse::<SocketAddr>().unwrap());
-                                break;
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            let announced = announced.expect("server did not announce Listening (UDP)");
-            assert_eq!(announced.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-            assert_ne!(
-                announced.port(),
-                0,
-                "announced port 0 instead of bound port"
-            );
-
-            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            exchange_once(&client, &backend, announced, b"via-announced").await;
-        })
-        .await
-        .expect("port 0 announcement test timed out");
     }
 }
