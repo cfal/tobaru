@@ -102,6 +102,11 @@ sudo tobaru --clear-iptables-matching config.yaml
 sudo tobaru --clear-iptables-all
 ```
 
+`--clear-iptables-matching` removes only rules whose comment exactly matches a
+configured `tobaru-rs@ADDRESS`. `--clear-iptables-all` removes rules with a valid
+`tobaru-rs@ADDRESS` comment or the legacy plain `tobaru-rs` comment. Cleanup
+removes DROP rules before ACCEPT rules so allowed clients retain access.
+
 ## Hot Reloading
 
 Configuration files are automatically watched for changes and reloaded without restart.

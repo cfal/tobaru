@@ -227,10 +227,7 @@ fn firewall_addresses(configs: &[ServerConfig]) -> HashSet<SocketAddr> {
 }
 
 async fn clear_rules(addresses: &HashSet<SocketAddr>) -> io::Result<()> {
-    for address in addresses {
-        iptables_util::clear_matching_iptables(*address).await?;
-    }
-    Ok(())
+    iptables_util::clear_matching_iptables(addresses).await
 }
 
 pub async fn run_standalone(config: ServerConfig, dry_run: bool) -> io::Result<()> {
