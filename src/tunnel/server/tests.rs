@@ -447,9 +447,15 @@ async fn matching_pongs_keep_control_alive_and_wrong_nonces_are_rejected() {
             input.try_send(Message::Pong { nonce }).unwrap();
             assert!(futures::poll!(&mut control).is_pending());
         }
-        tokio::time::advance(Duration::from_secs(20)).await;
-        assert!(futures::poll!(&mut control).is_pending());
-        let Message::Ping { nonce } = messages.try_recv().unwrap() else {
+        // An idle control connection relies on the interval rearming its own wakeup.
+        let start = Instant::now();
+        let ping = tokio::select! {
+            result = &mut control => panic!("control exited before heartbeat: {result:?}"),
+            message = messages.recv() => message,
+            _ = tokio::time::sleep(Duration::from_secs(21)) => panic!("missing heartbeat"),
+        };
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        let Some(Message::Ping { nonce }) = ping else {
             panic!("expected heartbeat ping")
         };
         input
