@@ -1337,24 +1337,7 @@ pub async fn setup_http_target_stream(
 mod tests {
     use super::*;
 
-    struct Files(std::path::PathBuf);
-
-    impl Files {
-        fn new() -> Self {
-            let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("tmp")
-                .join(format!("tobaru-tls-files-{}", std::process::id()));
-            std::fs::create_dir_all(root.parent().unwrap()).unwrap();
-            std::fs::create_dir(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for Files {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::http::session_tests::Files;
 
     #[tokio::test]
     async fn tls_file_errors_name_the_setting_and_path() {

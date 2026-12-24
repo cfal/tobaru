@@ -130,10 +130,10 @@ async fn assert_retired(stream: &mut (impl AsyncRead + Unpin)) {
     }
 }
 
-struct Files(PathBuf);
+pub(crate) struct Files(pub(crate) PathBuf);
 
 impl Files {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = PathBuf::from(std::env::var_os("HOME").unwrap())
             .join("tmp")

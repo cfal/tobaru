@@ -234,18 +234,9 @@ async fn directory_not_found_content_is_opt_in_and_head_is_bodyless() {
 
 #[tokio::test]
 async fn directory_configured_mixed_case_content_type_has_single_value() {
-    struct Root(std::path::PathBuf);
-    impl Drop for Root {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     checked(async {
-        let parent = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp");
-        std::fs::create_dir_all(&parent).unwrap();
-        let dir = parent.join(format!("tobaru-h2-content-type-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let _root = Root(dir.clone());
+        let files = crate::http::session_tests::Files::new();
+        let dir = &files.0;
         std::fs::write(dir.join("page.html"), "hello").unwrap();
         let (mut client, _driver, _server) = frontend(action(json!({
             "type":"serve-directory", "path":dir,

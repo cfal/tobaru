@@ -38,6 +38,15 @@ try {
   function checkStrictConfig() {
     const target = { allowlist: 'all', location: 'localhost:80' };
     const listener = { address: '127.0.0.1:8443', target };
+    for (const http_protocols of [undefined, ['http1']]) {
+      writeFileSync(configPath, JSON.stringify([{ ...listener, target: {
+        allowlist: 'all', http_protocols, server_tls: { cert, key, alpn_protocols: ['h2'] },
+        default_http_action: 'close',
+      } }]));
+      const result = spawnSync(binary, ['--dry-run', configPath], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /http_protocols/);
+    }
     for (const [config, expected] of [
       [{ ...listener, target: { ...target, server_tls: { cert, key, client_fingerprnts: [] } } },
         /client_fingerprnts.*target.server_tls.*127\.0\.0\.1:8443.*expected one of.*client_fingerprints/],
@@ -287,7 +296,7 @@ printf '\\n' >> "$FIREWALL_LOG"
       await checkFirewall({ ...server([target(allowlist)]), iptables: true }, expectedSource);
     }
   }
-  checkFirewallCleanup(binary, root);
+  await checkFirewallCleanup(binary, root);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
@@ -295,7 +304,7 @@ console.log('Configuration CLI checks passed');
 
 // Checks the firewall cleanup options against stub iptables and ip6tables commands that keep
 // the INPUT chain in a file per command. The stubs' directory is the binary's whole PATH.
-function checkFirewallCleanup(binary, root) {
+async function checkFirewallCleanup(binary, root) {
   const bin = join(root, 'cleanup-bin');
   const state = join(root, 'cleanup-state');
   const log = join(root, 'cleanup.log');
@@ -328,8 +337,9 @@ const state = JSON.parse(readFileSync(file, 'utf8'));
 const args = process.argv.slice(2);
 const command = args[0] === '--wait' ? args.slice(2) : args;
 const [flag, chain, ...spec] = command;
-const event = { '-D': 'delete', '-S': 'list' }[flag];
+const event = { '-A': 'append', '-D': 'delete', '-S': 'list' }[flag];
 const fail = (message, status = 2) => { console.error(name + ': ' + message); process.exit(status); };
+appendFileSync(process.env.FIREWALL_LOG, name + ' ' + args.join(' ') + '\n');
 if (!event || chain !== 'INPUT' || /^\d+$/.test(spec[0])) fail('unsupported arguments ' + command.join(' '), 3);
 state.calls ??= {};
 const nth = state.calls[event] = (state.calls[event] ?? 0) + 1;
@@ -348,9 +358,10 @@ const accepts = () => state.rules.filter(rule => owned(rule) && target(rule) ===
 state.initialAccepts ??= accepts();
 const quote = value => /^[A-Za-z0-9_-]+$/.test(value) ? value : '"' + value.replace(/["\\']/g, '\\$&') + '"';
 const remove = index => { if (index >= 0) state.rules.splice(index, 1); };
-appendFileSync(process.env.FIREWALL_LOG, name + ' ' + args.join(' ') + '\n');
 if (hooked('FAIL')) fail(event === 'list' ? 'Permission denied (you must be root)' : 'Lock wait timed out', 4);
-if (event === 'list') {
+if (event === 'append') {
+  state.rules.push(spec);
+} else if (event === 'list') {
   const listed = state.rules.map(rule => '-A INPUT ' + rule.map((v, i) => rule[i - 1] === '-j' ? v : quote(v)).join(' '));
   if (hooked('INSERT')) state.rules.unshift(inserted);
   if (hooked('REMOVE')) remove(state.rules.findIndex(rule => comment(rule) === process.env.FIREWALL_VICTIM));
@@ -485,4 +496,61 @@ writeFileSync(file, JSON.stringify(state));
     { option: matching, level: 2, env: { FIREWALL_FAIL: 'delete:1,list:2' }, listings: [2, 0], status: 1,
       errors: ['Lock wait timed out', 'Permission denied', 'iptables exited'] },
   ]) clear(scenario);
+
+  const a = '127.0.0.1:0';
+  const b = '127.0.0.2:0';
+  const families = ['iptables', 'ip6tables'];
+  const other = own('127.0.0.3:0', 'tobaru-rs@127.0.0.3:0', '-j', 'DROP');
+  const stale = own(b, 'tobaru-rs@' + b, '-j', 'DROP');
+  for (const name of families) {
+    writeFileSync(join(state, name + '.json'), JSON.stringify({ rules: [inserted, other, stale], owned: [] }));
+  }
+  const save = address => writeFileSync(config, JSON.stringify([{
+    address, transport: 'tcp', use_iptables: true, target: { allowlist: '127.0.0.1', location: '127.0.0.1:9' },
+  }]));
+  save(a);
+  const child = spawn(binary, ['-t', '1', config], {
+    timeout: 20000, killSignal: 'SIGKILL',
+    env: { ...process.env, PATH: bin, FIREWALL_LOG: log, FIREWALL_STATE: state, RUST_LOG: 'info' },
+  });
+  const closed = once(child, 'close');
+  let logs = '';
+  child.stdout.on('data', data => { logs += data; });
+  child.stderr.on('data', data => { logs += data; });
+  const waitFor = async message => {
+    while (!logs.includes(message)) {
+      assert(child.exitCode === null && child.signalCode === null, logs);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    logs = '';
+  };
+  try {
+    await waitFor('Listening (TCP): 127.0.0.1:');
+    const deletions = [];
+    for (const name of families) {
+      const rules = read(name);
+      assert.deepEqual(rules.slice(0, 3), [inserted, other, stale]);
+      assert.deepEqual(rules.slice(3).map(rule => rule.at(-1)), Array(2).fill('tobaru-rs@' + a));
+      for (const rule of rules.slice(2)) deletions.push(name + ' -D INPUT ' + rule.join(' '));
+    }
+    writeFileSync(log, '');
+    save('invalid');
+    await waitFor('Config reload rejected');
+    assert.equal(readFileSync(log, 'utf8'), '');
+    save(b);
+    await waitFor('Listening (TCP): 127.0.0.2:');
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => line.replace(/ --wait \d+ /, ' '));
+    const beforeAdd = calls.slice(0, calls.findIndex(line => line.includes(' -A ')));
+    assert.deepEqual(beforeAdd.filter(line => line.includes(' -D ')).sort(), deletions.sort());
+    for (const name of families) {
+      const [foreign, retained, ...rules] = read(name);
+      assert.deepEqual(foreign, inserted);
+      assert.deepEqual(retained, other);
+      assert.deepEqual(rules.map(rule => rule.at(-1)), Array(2).fill('tobaru-rs@' + b));
+      assert.deepEqual(rules.map(rule => rule[rule.indexOf('-j') + 1]), ['ACCEPT', 'DROP']);
+    }
+  } finally {
+    child.kill('SIGTERM');
+    await closed;
+  }
 }

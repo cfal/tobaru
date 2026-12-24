@@ -41,6 +41,10 @@ signal.addEventListener('abort', () => {
   for (const session of sessions) session.destroy(new Error('Smoke test deadline'));
 }, { once: true });
 
+// Separates log entries even when a reset lets the kernel reuse a source port.
+let nextClient = 2;
+const logAddress = () => `127.0.0.${nextClient++}`;
+
 async function listen(server, path) {
   servers.push(server);
   server.on('connection', socket => {
@@ -53,11 +57,13 @@ async function listen(server, path) {
   return server.address().port;
 }
 
-async function port() {
-  const server = net.createServer();
-  const value = await listen(server);
-  await new Promise(resolve => server.close(resolve));
-  return value;
+const reservations = [];
+let retry = false;
+
+async function reservePort() {
+  const server = net.createServer(socket => socket.destroy());
+  reservations.push(server);
+  return listen(server);
 }
 
 function track(session) {
@@ -311,8 +317,8 @@ try {
   unixBackend.on('session', track);
   unixBackend.on('stream', stream => { stream.respond({ ':status': 200 }); stream.end('unix h2'); });
   await listen(unixBackend, unixPath);
-  const tlsPort = await port();
-  const clearPort = await port();
+  const tlsPort = await reservePort();
+  const clearPort = await reservePort();
   let markPending;
   const pending = new Promise(resolve => { markPending = resolve; });
   const stalledPort = await listen(net.createServer(socket => {
@@ -344,13 +350,18 @@ try {
   const brokenPort = await listen(net.createServer(socket => {
     socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx'));
   }));
-  const deadAddress = `127.0.0.1:${await port()}`;
-  const authPort = await port();
-  const defaultPort = await port();
-  const autoPort = await port();
-  const h1OnlyPort = await port();
-  const h2OnlyPort = await port();
-  const selectionPort = await port();
+  // Keeps a source port occupied without a listener to accept backend connections.
+  const held = net.connect({ host: '127.0.0.1', port: stalledPort });
+  held.on('error', () => {});
+  sockets.add(held);
+  await once(held, 'connect', { signal });
+  const deadAddress = `127.0.0.1:${held.localPort}`;
+  const authPort = await reservePort();
+  const defaultPort = await reservePort();
+  const autoPort = await reservePort();
+  const h1OnlyPort = await reservePort();
+  const h2OnlyPort = await reservePort();
+  const selectionPort = await reservePort();
   const publicRoot = join(directory, 'public');
   mkdirSync(join(publicRoot, 'escape'), { recursive: true });
   writeFileSync(join(publicRoot, 'index.html'), 'public');
@@ -361,7 +372,7 @@ try {
   const configPath = join(directory, 'config.json');
   const config = [
     { address: `0.0.0.0:${tlsPort}`, transport: 'tcp', target: {
-      allowlist: '127.0.0.1/32',
+      allowlist: '127.0.0.0/8',
       server_tls: { cert: certPath, key: keyPath, alpn_protocols: ['h2', 'http/1.1', 'legacy-http', 'none'] },
       http2: { max_header_list_size: 1024 },
       http_protocols: ['http1', 'http2'],
@@ -376,7 +387,7 @@ try {
       },
     } },
     { address: `0.0.0.0:${clearPort}`, transport: 'tcp', target: {
-      allowlist: '127.0.0.1/32',
+      allowlist: '127.0.0.0/8',
       http_protocols: ['http1', 'http2'],
       http2: { max_backend_connections: 1, header_timeout_secs: 1 },
       default_http_action: { type: 'serve-message', status_code: 200, content: 'clear h2' },
@@ -421,6 +432,7 @@ try {
     })) },
   ];
   writeFileSync(configPath, JSON.stringify(config));
+  await Promise.all(reservations.map(server => new Promise(resolve => server.close(resolve))));
   child = spawn(binary, ['-t', '1', configPath]);
   childClosed = new Promise(resolve => child.once('close', resolve));
   child.on('error', error => { throw error; });
@@ -428,7 +440,13 @@ try {
   child.stdout.on('data', capture);
   child.stderr.on('data', capture);
   while ((logs.match(/Listening \(TCP\)/g) ?? []).length < config.length) {
-    assert.equal(child.exitCode, null, logs);
+    if (child.exitCode !== null) {
+      await childClosed;
+      retry = child.exitCode === 1 && !new URL(import.meta.url).search && !logs.includes('panicked')
+        && /Listener 0\.0\.0\.0:\d+ failed: Address already in use/.test(logs);
+      if (retry) console.warn('Listener address already in use, retrying once with fresh ports');
+      assert.fail(logs);
+    }
     await delay(25, undefined, { signal });
   }
   const client = track(http2.connect(`https://127.0.0.1:${tlsPort}`, {
@@ -483,9 +501,9 @@ try {
   for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'PRINT']) {
     assert.equal(await clearH1Get(clearPort, method), 'clear h2');
   }
-  const idle = tlsConnect({ host: '127.0.0.1', port: tlsPort, servername: 'localhost', ALPNProtocols: ['h2'], rejectUnauthorized: false, signal });
+  const idle = tlsConnect({ localAddress: logAddress(), host: '127.0.0.1', port: tlsPort, servername: 'localhost', ALPNProtocols: ['h2'], rejectUnauthorized: false, signal });
   await once(idle, 'secureConnect', { signal });
-  const idleClient = `127.0.0.1:${idle.localPort}`;
+  const idleClient = `${idle.localAddress}:${idle.localPort}`;
   idle.resume();
   idle.end();
   await once(idle, 'close', { signal });
@@ -522,16 +540,17 @@ try {
         if (repeat) headers['x-key'] = ['secret-header-value', 'secret-header-value'];
         const result = get(clear, url, 'GET', headers);
         if (name === 'ok') assert.equal((await result).body, 'clear h2');
-        else await assert.rejects(result);
+        else if (name === 'partial') await assert.rejects(result);
+        else await assert.rejects(result, malformed ? /NGHTTP2_PROTOCOL_ERROR/ : /NGHTTP2_INTERNAL_ERROR/, path);
       }
       expected.push({ path, level, outcome });
     }
   }
   const preface = Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0])]);
   async function rawH2(frame, timeout = false) {
-    const socket = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+    const socket = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port: clearPort, signal });
     await once(socket, 'connect', { signal });
-    const address = `127.0.0.1:${socket.localPort}`;
+    const address = `${socket.localAddress}:${socket.localPort}`;
     socket.resume();
     socket.write(Buffer.concat([preface, frame]));
     if (!timeout) socket.end();
@@ -539,9 +558,9 @@ try {
     return address;
   }
   // A PING round trip lets the server accept the POST before the truncated DATA frame.
-  const post = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+  const post = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port: clearPort, signal });
   await once(post, 'connect', { signal });
-  const postClient = `127.0.0.1:${post.localPort}`;
+  const postClient = `${post.localAddress}:${post.localPort}`;
   const ping = Buffer.from([0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
   const ack = Buffer.from(ping);
   ack[4] = 1;
@@ -561,12 +580,13 @@ try {
   const pathBytes = Buffer.from('/early-close');
   const block = Buffer.concat([Buffer.from([0x82, 0x86, 1, 1, 97, 4, pathBytes.length]), pathBytes]);
   await rawH2(Buffer.concat([Buffer.from([0, 0, block.length, 1, 5, 0, 0, 0, 1]), block]));
-  const leaving = track(http2.connect(`http://127.0.0.1:${clearPort}`));
+  const leaving = track(http2.connect(`http://127.0.0.1:${clearPort}`, { localAddress: logAddress() }));
   await once(leaving, 'remoteSettings', { signal });
-  const leavingClient = `127.0.0.1:${leaving.socket.localPort}`;
+  const leavingClient = `${leaving.socket.localAddress}:${leaving.socket.localPort}`;
   leaving.goaway(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM, 0, Buffer.from('frontend-marker'));
   await assert.rejects(get(clear, '/log-goaway/'));
   const closedByPeer = 'HTTP/2 connection closed by peer: ENHANCE_YOUR_CALM';
+  const leavingLine = `${leavingClient} connection ended: ${closedByPeer}`;
   expected.push({ path: '/log-goaway/', level: 'INFO', outcome: `no answer: ${closedByPeer}` });
   const abandoned = track(http2.connect(`http://127.0.0.1:${clearPort}`));
   const stream = abandoned.request({ ':path': '/log-stalled/' });
@@ -578,7 +598,7 @@ try {
   abandoned.destroy();
   expected.push({ path: '/log-stalled/', level: 'INFO', outcome: 'no answer:' });
   await get(clear, '/log-end');
-  for (let n = 0; n < 100 && (!logs.includes('GET /log-end ') || !logs.includes('GET /log-stalled/ ') || !logs.includes(leavingClient)); n++) await delay(10, undefined, { signal });
+  for (let n = 0; n < 100 && (!logs.includes('GET /log-end ') || !logs.includes('GET /log-stalled/ ') || !logs.includes(leavingLine)); n++) await delay(10, undefined, { signal });
   for (const address of incomplete) {
     const lines = logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
     const requests = lines.filter(line => line.includes('[http]'));
@@ -590,7 +610,7 @@ try {
   }
   assert(logs.split('\n').filter(line => line.includes(' GET /early-close ')).length <= 1);
   assert.doesNotMatch(logs, /frontend-marker|backend-marker/);
-  assert(logs.includes(`${leavingClient} connection ended: ${closedByPeer}`));
+  assert(logs.includes(leavingLine));
   for (const { path, level, outcome } of expected) {
     const lines = logs.split('\n').filter(line => line.includes(` GET ${path} `));
     assert.equal(lines.length, 1, path);
@@ -646,8 +666,10 @@ try {
   if (peerFailure) throw peerFailure;
   console.log('HTTP/2 smoke passed: plaintext detection, protocol allowlists, derived TLS ALPN, optional TLS replay, H1 fallback, H2/H1/H2 translation, independent bidirectional upload parsing, isolation, duplex, 1xx, trailers, reuse, Unix, pins, verification, mTLS.');
 } catch (error) {
-  console.error(logs);
-  throw error;
+  if (!retry) {
+    console.error(logs);
+    throw error;
+  }
 } finally {
   for (const session of sessions) session.destroy();
   for (const socket of sockets) socket.destroy();
@@ -656,3 +678,5 @@ try {
   await Promise.all(servers.filter(server => server.listening).map(server => new Promise(resolve => server.close(resolve))));
   rmSync(directory, { recursive: true, force: true });
 }
+
+if (retry) await import(import.meta.url + '?retry');
