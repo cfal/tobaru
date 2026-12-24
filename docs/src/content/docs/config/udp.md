@@ -7,12 +7,30 @@ UDP forwarding with round-robin load balancing and stateful association tracking
 UDP routes by longest matching source-IP prefix, with no TLS or HTTP inspection.
 Each source IP/port pair gets an association and a selected backend. Hostnames
 are resolved through the system resolver per association. Backends are not
-health-checked and requests are not automatically retried.
+health-checked and packets are not failed over to another backend. A send that
+fails on a pending socket error (such as an ICMP port unreachable) is retried
+once on the same target socket.
+
+Target socket errors (including ICMP errors) do not end an association, and only
+successful sends and receives count as activity. The kernel accepts sends to an
+unreachable port until ICMP errors arrive, so a client that keeps sending
+normally keeps its association active even while the target refuses. Idle
+cleanup frees capacity after `association_timeout_secs` without successful
+sends or receives.
 
 The optional listener-level `udp_max_associations` caps the total across all
 targets. Omitted or `null` means unlimited; configured values must be positive
 integers. At capacity, packets for new client addresses are dropped, while
 existing associations continue forwarding. Idle cleanup frees capacity.
+
+If an association cannot be set up (for example, because its backend hostname
+cannot be resolved), it keeps its place for one second and packets from its
+client are discarded during that time. During that second it still counts
+toward `udp_max_associations`. After the second, the next packet from that
+client starts a new association and is delivered through it, and at the
+association limit another client can also take the freed place. When a
+listener is configured with port `0`, the startup log (`Listening (UDP):`)
+prints the actual bound port.
 
 ```yaml
 - address: 0.0.0.0:53
