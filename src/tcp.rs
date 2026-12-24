@@ -9,14 +9,15 @@ use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use radix_trie::Trie;
 use rustls::pki_types::ServerName;
-use tokio::fs::File;
+#[cfg(test)]
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::{timeout, Duration};
 
 use crate::async_stream::AsyncStream;
 use crate::config::{
-    AlpnValue, HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
+    parse_fingerprints, read_client_identity, tls_error, tls_pair_error, AlpnValue,
+    HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
     HttpServeMessageConfig, HttpTcpActionConfig, HttpTimeouts, HttpValueMatch, IpMask,
     IpMaskSelection, Location, NetLocation, NoneOrOne, RawTcpActionConfig, TcpAction,
     TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
@@ -94,17 +95,11 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
     fn try_from(tcp_target_location: TcpTargetLocation) -> std::io::Result<Self> {
         let (location, client_tls) = tcp_target_location.into_components();
 
-        // Load client certificate if specified
         let client_cert = if client_tls.has_client_cert() {
-            let key_path = client_tls.key().unwrap();
-            let cert_path = client_tls.cert().unwrap();
-
-            // Read cert and key files synchronously during initialization
-            // This is OK since we're in the setup phase
-            let cert_bytes = std::fs::read(cert_path)?;
-            let key_bytes = std::fs::read(key_path)?;
-
-            Some((cert_bytes, key_bytes))
+            Some(read_client_identity(
+                client_tls.cert().unwrap(),
+                client_tls.key().unwrap(),
+            )?)
         } else {
             None
         };
@@ -118,8 +113,8 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
             .map(|s| s.into_bytes())
             .collect();
 
-        // Extract server fingerprints
         let server_fingerprints: Vec<String> = client_tls.server_fingerprints().clone().into_vec();
+        parse_fingerprints("client_tls.server_fingerprints", &server_fingerprints)?;
 
         // Determine if SNI should be enabled
         // Only disable SNI when explicitly set to None (via YAML null)
@@ -135,7 +130,11 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
                         alpn_protocols,
                         enable_sni,
                         server_fingerprints,
-                    )?
+                    )
+                    .map_err(|e| match (client_tls.cert(), client_tls.key()) {
+                        (Some(cert), Some(key)) => tls_pair_error("client_tls", cert, key)(e),
+                        _ => e,
+                    })?
                     .into(),
                     backend_server_name(&location, client_tls.sni_hostname())?,
                 ))
@@ -524,21 +523,28 @@ pub async fn prepare_tcp_server(
                     let cert = tls_config.cert.as_ref().unwrap();
                     let key = tls_config.key.as_ref().unwrap();
 
-                    let mut cert_file = File::open(cert).await?;
-                    let mut cert_bytes = vec![];
-                    cert_file.read_to_end(&mut cert_bytes).await?;
-                    let certs = load_certs(&cert_bytes)?;
-
-                    let mut key_file = File::open(key).await?;
-                    let mut key_bytes = vec![];
-                    key_file.read_to_end(&mut key_bytes).await?;
-                    let private_key = load_private_key(&key_bytes)?;
-
+                    let cert_bytes = tokio::fs::read(cert)
+                        .await
+                        .map_err(tls_error("server_tls.cert", cert))?;
+                    let certs =
+                        load_certs(&cert_bytes).map_err(tls_error("server_tls.cert", cert))?;
+                    let key_bytes = tokio::fs::read(key)
+                        .await
+                        .map_err(tls_error("server_tls.key", key))?;
+                    let private_key =
+                        load_private_key(&key_bytes).map_err(tls_error("server_tls.key", key))?;
                     let mut ca_cert_bytes_vec = vec![];
-                    for ca_path in tls_config.client_ca_certs.iter() {
-                        let mut f = File::open(ca_path).await?;
-                        let mut bytes = vec![];
-                        f.read_to_end(&mut bytes).await?;
+                    for (index, path) in tls_config.client_ca_certs.iter().enumerate() {
+                        let setting = format!("server_tls.client_ca_certs[{index}]");
+                        let bytes = tokio::fs::read(path)
+                            .await
+                            .map_err(tls_error(&setting, path))?;
+                        for ca in load_certs(&bytes).map_err(tls_error(&setting, path))? {
+                            rustls::RootCertStore::empty()
+                                .add(ca)
+                                .map_err(std::io::Error::other)
+                                .map_err(tls_error(&setting, path))?;
+                        }
                         ca_cert_bytes_vec.push(bytes);
                     }
 
@@ -548,7 +554,14 @@ pub async fn prepare_tcp_server(
                         &tls_config.alpn_protocols,
                         &tls_config.client_fingerprints,
                         &ca_cert_bytes_vec,
-                    )?;
+                    )
+                    .or_else(|error| {
+                        parse_fingerprints(
+                            "server_tls.client_fingerprints",
+                            &tls_config.client_fingerprints.clone().into_vec(),
+                        )?;
+                        Err(tls_pair_error("server_tls", cert, key)(error))
+                    })?;
 
                     TlsMode::Terminate {
                         alpn_tls_config,
@@ -1323,6 +1336,103 @@ pub async fn setup_http_target_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Files(std::path::PathBuf);
+
+    impl Files {
+        fn new() -> Self {
+            let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join("tmp")
+                .join(format!("tobaru-tls-files-{}", std::process::id()));
+            std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_file_errors_name_the_setting_and_path() {
+        let files = Files::new();
+        let unparsable = files.0.join("unparsable.pem");
+        std::fs::write(&unparsable, "not a PEM file").unwrap();
+        let first = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = files.0.join("cert.pem");
+        let key = files.0.join("key.pem");
+        std::fs::write(&cert, first.cert.pem()).unwrap();
+        std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut admissions = Admissions::default();
+        let admission = admissions.for_listener(address);
+        let prepare = |targets: Vec<TcpTargetConfig>| {
+            let admission = admission.clone();
+            async move {
+                prepare_tcp_server(
+                    address,
+                    false,
+                    true,
+                    TcpKeepaliveOption::default(),
+                    targets,
+                    None,
+                    admission,
+                    &crate::tunnel::Registry::default(),
+                )
+                .await
+            }
+        };
+        let target = |server_tls: serde_json::Value| {
+            serde_json::from_value::<TcpTargetConfig>(serde_json::json!({
+                "allowlist": "all", "server_tls": server_tls, "location": "127.0.0.1:9"
+            }))
+            .unwrap()
+        };
+        let missing = "/does/not/exist.pem";
+        for path in [missing, unparsable.to_str().unwrap()] {
+            for (setting, tls) in [
+                ("cert", serde_json::json!({"cert":path,"key":key})),
+                ("key", serde_json::json!({"cert":cert,"key":path})),
+                (
+                    "client_ca_certs[0]",
+                    serde_json::json!({"cert":cert,"key":key,"client_ca_certs":[path]}),
+                ),
+            ] {
+                let error = prepare(vec![target(tls.clone())])
+                    .await
+                    .err()
+                    .expect("accepted")
+                    .to_string();
+                assert!(
+                    error.contains(&format!("server_tls.{setting}")) && error.contains(path),
+                    "{error}"
+                );
+                if setting != "client_ca_certs[0]" {
+                    let location = serde_json::from_value::<TcpTargetLocation>(
+                        serde_json::json!({"address":"backend:443","client_tls":tls}),
+                    )
+                    .unwrap();
+                    let error = TargetLocationData::try_from(location)
+                        .err()
+                        .expect("accepted")
+                        .to_string();
+                    assert!(
+                        error.contains(&format!("client_tls.{setting}"))
+                            && error.contains(path)
+                            && !error.contains(if setting == "cert" {
+                                "client_tls.key"
+                            } else {
+                                "client_tls.cert"
+                            }),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn termination_times_out_when_the_peer_stops_after_client_hello() {

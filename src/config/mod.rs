@@ -1,6 +1,7 @@
 mod alpn_value;
 mod deprecation;
 mod ip_mask;
+mod keys;
 mod location;
 mod option_util;
 mod sni_value;
@@ -219,24 +220,30 @@ impl<'de> serde::de::Deserialize<'de> for Config {
         {
             return Err(serde::de::Error::custom("Conflicting configuration roles"));
         }
+        let context = keys::context(&map);
+        keys::check(&map, &context).map_err(serde::de::Error::custom)?;
         if map.contains_key("tunnel_server") {
             let config: tunnel::TunnelServerConfig =
                 serde_json::from_value(serde_json::Value::Object(map))
-                    .map_err(serde::de::Error::custom)?;
-            config.validate().map_err(serde::de::Error::custom)?;
+                    .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
+            config
+                .validate()
+                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
             return Ok(Config::TunnelServer(config));
         }
         if map.contains_key("tunnel_client") {
             let config: tunnel::TunnelClientConfig =
                 serde_json::from_value(serde_json::Value::Object(map))
-                    .map_err(serde::de::Error::custom)?;
-            config.validate().map_err(serde::de::Error::custom)?;
+                    .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
+            config
+                .validate()
+                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
             return Ok(Config::TunnelClient(config));
         }
 
         if map.contains_key("group") {
             let config = serde_json::from_value(serde_json::Value::Object(map))
-                .map_err(serde::de::Error::custom)?;
+                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
             Ok(Config::IpMaskGroup(config))
         } else {
             if !map.contains_key("transport") {
@@ -247,7 +254,7 @@ impl<'de> serde::de::Deserialize<'de> for Config {
             }
             let deprecated = deprecation::deprecated_keys(&map);
             let config = serde_json::from_value(serde_json::Value::Object(map))
-                .map_err(serde::de::Error::custom)?;
+                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
             for (old, new) in deprecated {
                 warn!("{old} is deprecated and has been renamed to {new}. This will be removed in future versions.");
             }
@@ -605,25 +612,8 @@ impl<'de> Deserialize<'de> for TcpAction {
     where
         D: serde::de::Deserializer<'de>,
     {
-        let mut map = serde_json::Map::deserialize(deserializer)?;
-
-        if !map.contains_key("protocol") {
-            map.insert(
-                "protocol".to_string(),
-                serde_json::Value::String(
-                    if map.contains_key("paths") || map.contains_key("default_http_action") {
-                        "http"
-                    } else {
-                        "raw"
-                    }
-                    .to_string(),
-                ),
-            );
-        }
-
-        let protocol = map
-            .get("protocol")
-            .and_then(serde_json::Value::as_str)
+        let map = serde_json::Map::deserialize(deserializer)?;
+        let protocol = keys::protocol(&map)
             .ok_or_else(|| serde::de::Error::custom("protocol must be a string"))?;
 
         match protocol {
@@ -878,7 +868,7 @@ impl<'de> Deserialize<'de> for HttpPathAction {
                     }
                     _ => Err(serde::de::Error::unknown_variant(
                         action_type,
-                        &["close", "serve-message", "serve-directory", "http-forward"],
+                        &["close", "serve-message", "serve-directory", "forward"],
                     )),
                 }
             }
@@ -926,7 +916,7 @@ impl<'de> Deserialize<'de> for TcpTargetLocation {
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str(
-                    "a string, an object with 'address' and 'port', or a location config",
+                    "a host:port or socket path string, or a mapping with address, path or tunnel",
                 )
             }
 
@@ -1323,28 +1313,60 @@ pub struct UdpTargetConfig {
     pub association_timeout_secs: Option<u32>,
 }
 
+pub(crate) fn tls_error<'a>(
+    setting: &'a str,
+    path: &'a str,
+) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
+    move |error| std::io::Error::new(error.kind(), format!("{setting} ({path}): {error}"))
+}
+
+pub(crate) fn read_client_identity(cert: &str, key: &str) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let cert_bytes = std::fs::read(cert).map_err(tls_error("client_tls.cert", cert))?;
+    crate::rustls_util::load_certs(&cert_bytes).map_err(tls_error("client_tls.cert", cert))?;
+    let key_bytes = std::fs::read(key).map_err(tls_error("client_tls.key", key))?;
+    crate::rustls_util::load_private_key(&key_bytes).map_err(tls_error("client_tls.key", key))?;
+    Ok((cert_bytes, key_bytes))
+}
+
+pub(crate) fn parse_fingerprints(
+    setting: &str,
+    pins: &[String],
+) -> std::io::Result<std::collections::BTreeSet<Vec<u8>>> {
+    crate::rustls_util::process_fingerprints(pins)
+        .map_err(|error| std::io::Error::new(error.kind(), format!("{setting}: {error}")))
+}
+
+pub(crate) fn tls_pair_error<'a>(
+    block: &'a str,
+    cert: &'a str,
+    key: &'a str,
+) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
+    move |error| {
+        // The signing key provider reports malformed DER as General, while a mismatched pair implicates both files.
+        let setting = match error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<rustls::Error>())
+        {
+            Some(rustls::Error::InvalidCertificate(_)) => format!("{block}.cert ({cert})"),
+            Some(rustls::Error::General(_)) => format!("{block}.key ({key})"),
+            _ => format!("{block}.cert ({cert}), {block}.key ({key})"),
+        };
+        std::io::Error::new(error.kind(), format!("{setting}: {error}"))
+    }
+}
+
 fn deserialize_configs(mut config_str: String, filename: &str) -> std::io::Result<Vec<Config>> {
     let path = std::path::Path::new(filename);
     let extension = path.extension().and_then(std::ffi::OsStr::to_str);
 
     let is_json = match extension {
-        Some("json") => {
-            let trimmed_str = config_str.trim();
-            if trimmed_str.starts_with('{') && trimmed_str.ends_with('}') {
-                config_str = format!("[\n{}\n]\n", config_str);
-            }
-            true
-        }
+        Some("json") => true,
         Some("yaml") | Some("yml") => false,
         _ => {
             let trimmed_str = config_str.trim();
-            if trimmed_str.starts_with("//") {
-                // if we detect a single-line comment as previously allowed in the
-                // JSON config.
-                true
-            } else if trimmed_str.starts_with('{') && trimmed_str.ends_with('}') {
-                // previously, a single config object was supported, convert into an array.
-                config_str = format!("[\n{}\n]\n", config_str);
+            if trimmed_str.starts_with("//")
+                || (trimmed_str.starts_with('{') && trimmed_str.ends_with('}'))
+            {
                 true
             } else if trimmed_str.starts_with('-') {
                 // yaml item in array
@@ -1359,26 +1381,44 @@ fn deserialize_configs(mut config_str: String, filename: &str) -> std::io::Resul
     if is_json {
         config_str = config_str
             .split('\n')
-            .filter(|s| !s.trim_start().starts_with("//"))
+            .map(|line| {
+                if line.trim_start().starts_with("//") {
+                    ""
+                } else {
+                    line
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
     }
 
-    if is_json {
-        serde_json::from_str(&config_str).map_err(|e| {
+    let value = if is_json {
+        if config_str.trim_start().starts_with('{') {
+            config_str = format!("[{config_str}]");
+        }
+        keys::parse_json(&config_str).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("failed to parse config JSON: {}", e),
+                format!("failed to parse config JSON file {filename}: {error}"),
             )
-        })
+        })?
     } else {
-        serde_yaml::from_str(&config_str).map_err(|e| {
+        keys::parse_yaml(&config_str).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("failed to parse config YAML: {}", e),
+                format!("failed to parse config YAML file {filename}: {error}"),
             )
-        })
+        })?
+    };
+    if !is_json && value.is_null() {
+        return Ok(Vec::new());
     }
+    serde_json::from_value(value).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid configuration in {filename}: {error}"),
+        )
+    })
 }
 
 #[derive(Default)]
@@ -1406,7 +1446,14 @@ pub async fn load_runtime_config(
     let mut runtime = RuntimeConfig::default();
 
     for config_path in config_paths {
-        let config_str = tokio::fs::read_to_string(&config_path).await?;
+        let config_str = tokio::fs::read_to_string(&config_path)
+            .await
+            .map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("cannot read config file {config_path}: {error}"),
+                )
+            })?;
         let configs =
             tokio::task::spawn_blocking(move || deserialize_configs(config_str, &config_path))
                 .await

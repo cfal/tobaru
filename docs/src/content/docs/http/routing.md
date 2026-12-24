@@ -5,12 +5,10 @@ title: HTTP routing
 HTTP path-based routing is available when TLS is terminated or for plain HTTP.
 An HTTP target requires `default_http_action`; `http_paths` is optional. Do not
 mix HTTP settings with target-level raw forwarding `location`/`locations`.
-The parser does not reject these mixed fields: with an inferred protocol,
-`default_http_action` selects HTTP and raw locations are ignored. With raw
-locations but no `default_http_action`, the target forwards raw bytes and
-`http_paths` is ignored. Path rules then provide no access restriction.
-Explicit `protocol: http` selects HTTP and requires `default_http_action`, but
-does not make unknown raw fields an error.
+Explicit `protocol: raw` or `protocol: http` selects the protocol. Otherwise,
+either `default_http_action` or `http_paths` selects HTTP. HTTP requires
+`default_http_action`. Put backend locations inside a `forward` action.
+A raw target cannot contain HTTP settings.
 
 ```yaml
 target:

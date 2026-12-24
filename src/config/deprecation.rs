@@ -15,6 +15,9 @@ pub(super) fn deprecated_keys(
     if config.contains_key("bindAddress") {
         keys.insert(("bindAddress", "address"));
     }
+    if config.get("transport").and_then(Value::as_str) == Some("udp") {
+        return keys;
+    }
     let Some(targets) = config.get("targets").or_else(|| config.get("target")) else {
         return keys;
     };

@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -33,6 +34,145 @@ try {
   const key = join(root, 'key.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
     '-out', cert, '-days', '1', '-subj', '/CN=localhost'], { stdio: 'ignore', timeout: 10_000 });
+
+  function checkStrictConfig() {
+    const target = { allowlist: 'all', location: 'localhost:80' };
+    const listener = { address: '127.0.0.1:8443', target };
+    for (const [config, expected] of [
+      [{ ...listener, target: { ...target, server_tls: { cert, key, client_fingerprnts: [] } } },
+        /client_fingerprnts.*target.server_tls.*127\.0\.0\.1:8443.*expected one of.*client_fingerprints/],
+      [{ ...listener, target: { ...target, location: 'bad host:80' } }, /Invalid net address/],
+      [{ ...listener, target: { allowlist: 'all', default_http_action: {
+        type: 'forward', location: 'localhost:80', replacement_path: '/a b',
+      } } }, /replacement_path.*whitespace/],
+      [{ ...listener, typo1: true, typo2: false }, /unknown key `typo1`.*; unknown key `typo2`/],
+      [{ ...listener, targets: [target] }, /target.*repeats.*targets/],
+      [{ ...listener, target: { ...target, http_paths: {} } }, /location.*expected one of.*default_http_action/],
+    ]) {
+      writeFileSync(configPath, JSON.stringify([config]));
+      const result = spawnSync(binary, ['--dry-run', configPath], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, expected);
+    }
+    writeFileSync(configPath, JSON.stringify([{ ...listener, transport: 'udp',
+      target: { allowlist: 'all', addresses: ['127.0.0.1:53'] } }]));
+    const result = spawnSync(binary, ['--dry-run', configPath], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /addresses is deprecated/);
+  }
+
+  function checkDuplicateAndTunnelErrors() {
+    const dryRun = input => {
+      writeFileSync(configPath, input);
+      const result = spawnSync(binary, ['-t', '1', '--dry-run', configPath], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 1, result.stderr);
+      return result.stderr;
+    };
+    const repeated = '[{"targets":[{"server_tls":{"cert":"a","cert":"b"}}],"address":"127.0.0.1:9443"}]';
+    assert.match(dryRun(repeated), /duplicate key `cert` at line 1 column \d+/);
+    const object = '{"address":"localhost:80",\n  "address":"localhost:81"}';
+    assert.match(dryRun(object), /duplicate key `address` at line 2 column 11/);
+    assert.match(dryRun(`// first\n[\n  // listener\n${object}\n]`), /duplicate key `address` at line 5 column 11/);
+    const invalid = join(root, 'invalid.pem');
+    for (const [field, contents] of [
+      ['cert', 'invalid'], ['key', 'invalid'],
+      ['cert', '-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n'],
+      ['key', '-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n'],
+    ]) {
+      writeFileSync(invalid, contents);
+      const tls = { cert, key, [field]: invalid };
+      for (const [block, config] of [
+        ['server_tls', { tunnel_server: 'edge', address: '127.0.0.1:7443', server_tls: tls,
+          peers: { home: { client_fingerprints: ['ab'.repeat(32)], services: ['web'] } } }],
+        ['client_tls', { tunnel_client: 'home', server: 'localhost:7443', client_tls: tls,
+          services: { web: { location: 'localhost:80' } } }],
+      ]) {
+        const error = dryRun(JSON.stringify([config]));
+        assert(error.includes(`${block}.${field} (${invalid})`), error);
+        assert(!error.includes(field === 'key' ? cert : key), error);
+      }
+    }
+  }
+
+  function checkFingerprintErrors() {
+    const target = { allowlist: 'all', location: 'localhost:80' };
+    const tls = { cert, key };
+    const listener = { address: '127.0.0.1:0' };
+    const client_tls = { ...tls, server_fingerprints: ['invalid'] };
+    for (const [field, config] of [
+      ['client_fingerprints', { ...listener, target: { ...target, server_tls: { ...tls, client_fingerprints: ['invalid'] } } }],
+      ['server_fingerprints', { ...listener, target: { ...target, location: { address: target.location, client_tls } } }],
+      ['client_fingerprints', { ...listener, tunnel_server: 'edge', server_tls: tls,
+        peers: { home: { client_fingerprints: ['invalid'], services: ['web'] } } }],
+      ['server_fingerprints', { tunnel_client: 'home', server: 'localhost:7443', client_tls,
+        services: { web: { location: 'localhost:80' } } }],
+    ]) {
+      writeFileSync(configPath, JSON.stringify([config]));
+      const result = spawnSync(binary, ['-t', '1', '--dry-run', configPath], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 1, result.stderr);
+      assert(result.stderr.includes(field), result.stderr);
+      assert(!result.stderr.includes(cert) && !result.stderr.includes(key), result.stderr);
+    }
+  }
+
+  async function checkRejectedReload() {
+    const save = (content, extra = {}) => writeFileSync(configPath, JSON.stringify([{ address: '127.0.0.1:0',
+      target: { allowlist: 'all', ...extra, default_http_action: { type: 'serve-message', status_code: 200, content } },
+    }]));
+    save('original');
+    const empty = join(root, 'empty.yml');
+    const missing = spawnSync(binary, ['-t', '1', configPath, empty], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(missing.status, 1, missing.stderr);
+    assert(missing.stderr.includes(empty), missing.stderr);
+    const nullJson = join(root, 'null.json');
+    writeFileSync(nullJson, 'null');
+    const rejected = spawnSync(binary, ['-t', '1', '--dry-run', configPath, nullJson], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr, /null\.json.*invalid type: null, expected a sequence/);
+    for (const text of ['', 'null', '~', '# optional entries\n', '---\n# empty\n', '\uFEFF# empty\n', '---\n# empty\n...\n']) {
+      writeFileSync(empty, text);
+      const result = spawnSync(binary, ['-t', '1', '--dry-run', configPath, empty], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 0, result.stderr);
+    }
+    const child = spawn(binary, ['-t', '1', configPath, empty], {
+      timeout: 15000, killSignal: 'SIGKILL', env: { ...process.env, RUST_LOG: 'info' },
+    });
+    const closed = once(child, 'close');
+    let logs = '';
+    const waitFor = async pattern => {
+      while (!pattern.test(logs)) {
+        assert(child.exitCode === null && child.signalCode === null, logs);
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    };
+    child.stdout.on('data', data => { logs += data; });
+    child.stderr.on('data', data => { logs += data; });
+    try {
+      const listening = /Listening \(TCP\): (127\.0\.0\.1:\d+)\r?\n/;
+      await waitFor(listening);
+      const [, address] = logs.match(listening);
+      const read = async () => (await fetch(`http://${address}/`, {
+        headers: { Connection: 'close' }, signal: AbortSignal.timeout(3000),
+      })).text();
+      assert.equal(await read(), 'original');
+      save('replacement', { http_pathz: {} });
+      await waitFor(/Config reload rejected/);
+      assert.match(logs, /http_pathz/);
+      logs = '';
+      rmSync(empty);
+      await waitFor(/Config reload rejected/);
+      assert(logs.includes(empty), logs);
+      assert.equal(await read(), 'original');
+    } finally {
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }
+
+  checkFingerprintErrors();
+  checkStrictConfig();
+  checkDuplicateAndTunnelErrors();
+  await checkRejectedReload();
 
   function check(config, duplicate = false) {
     writeFileSync(configPath, JSON.stringify(config));

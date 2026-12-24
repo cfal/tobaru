@@ -2,6 +2,60 @@
 title: Upgrading
 ---
 
+## Configuration checks since 0.9.6
+
+Run `tobaru --dry-run config.yml` with the new binary before upgrading.
+Include all your files and repeat after fixing errors until the check passes.
+
+### File structure and listeners
+
+- Correct unknown keys and move misplaced settings to the indicated block.
+  Keep TCP options on TCP listeners and UDP options on UDP listeners.
+  Write each configuration object as a mapping with named fields.
+- Replace numeric `transport` values from 0.9.6 with their names. Write
+  `tcp` for `0` and `udp` for `1`. Remove custom YAML tags such as
+  `!listener` from configuration entries.
+- Combine repeated YAML or JSON keys, including aliases such as `location`
+  and `locations`. Replace YAML merge keys (`<<`) with explicit settings.
+- Write network backends as `host:port` with a nonempty host and a port
+  made up of decimal digits. Remove spaces from hostnames and use brackets
+  only around IPv6 addresses, as in `[::1]:80`. Version 0.9.6 accepted
+  `:80`, `localhost:+80` and `a[b:80`. Supply the intended host and port,
+  for example `localhost:80`.
+- Keep only one of `address`, `path` and `tunnel` per location. Use separate
+  entries in `locations` for multiple destinations.
+
+### TLS and routing
+
+- Make sure `server_tls.key` is the private key that matches the certificate
+  in `server_tls.cert`. Version 0.9.6 could start with a mismatched pair.
+  Tobaru now rejects the pair at startup.
+- Supply both `client_tls.cert` and `client_tls.key`, or remove both. Use
+  SHA-256 fingerprints with exactly 64 hexadecimal digits. Colons and spaces
+  may separate the digits.
+- Remove `cert` and `key` from passthrough TLS. Use raw forwarding for
+  passthrough or terminate TLS before applying HTTP actions.
+- Choose one protocol per target. Either `http_paths` or `default_http_action`
+  implies HTTP unless `protocol` is explicit. Supply a default action for HTTP
+  and move raw locations into a `forward` action. Remove HTTP fields from raw targets.
+- HTTP/2 is opt-in. Include `http2` in `http_protocols` to advertise `h2`,
+  or remove `h2` from ALPN. Remove the `http2` settings block unless a client
+  or upstream connection uses HTTP/2.
+- Start each `http_paths` key with `/`. Remove query strings, fragments,
+  whitespace and control characters. Encode literal `?`, `#` and spaces as
+  `%3F`, `%23` and `%20`. Remove whitespace and controls from `replacement_path`.
+
+### HTTP responses and headers
+
+- Use a final status code from 200 through 599 for `serve-message`.
+  Remove control characters from `status_message` and header values.
+- Use valid HTTP header names without spaces or colons. Keep one spelling
+  of each name per header map, even when names differ only in case.
+- Remove `Connection`, `Content-Length`, `Transfer-Encoding`, `Trailer` and
+  `Upgrade` from local `response_headers`. Choose a dedicated ID header such
+  as `X-Request-ID` instead of any of these names. For `serve-message` and
+  `serve-directory`, also replace `Content-Type` as `response_id_header_name`.
+
 ## TLS key exchange
 
 With [rustls 0.23.49](https://github.com/rustls/rustls/releases/tag/v/0.23.49),
@@ -223,7 +277,7 @@ There are two breaking changes:
 ### Deprecations
 
 - Server configuration field `bindAddress` has been renamed to `address`.
-- Target object configuration field `address` (or `addresses`) has been renamed to `location` (or `locations`) due to the addition of UNIX domain socket support.
+- TCP target configuration field `address` (or `addresses`) has been renamed to `location` (or `locations`) due to the addition of UNIX domain socket support.
 - Target object configuration field `serverTls` has been renamed to `server_tls` for consistency with other snake-cased fields.
 
 ## Deprecated Fields
@@ -234,5 +288,5 @@ These fields are accepted with a deprecation warning and will be removed in a fu
 |------------|-------------|
 | `serverTls` | `server_tls` |
 | `bindAddress` | `address` |
-| `addresses` (in targets) | `locations` |
+| `addresses` (TCP targets and HTTP forward actions) | `locations` |
 | `optional` (in server_tls) | `true` auto-migrates to TLS and non-TLS targets; raw forwarding also accepts unmatched/malformed TLS. See [migration notes](/operations/upgrading/#tcp-target-routing). |
