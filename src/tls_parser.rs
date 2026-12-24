@@ -203,9 +203,8 @@ mod tests {
         client.shutdown().await.unwrap();
         let mut reader = TlsReader::new();
         let parsed = parse_client_hello(&mut reader, &mut server).await;
-        let (mut replay, _, end) = reader.into_inner();
-        assert!(end <= TLS_BUFFER_MAX_LEN);
-        replay.truncate(end);
+        let mut replay = reader.into_replay();
+        assert!(replay.len() <= TLS_BUFFER_MAX_LEN);
         server.read_to_end(&mut replay).await.unwrap();
         assert_eq!(replay, wire, "inspection must preserve every original byte");
         parsed

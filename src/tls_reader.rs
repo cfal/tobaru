@@ -70,7 +70,85 @@ impl TlsReader {
         Ok(slice)
     }
 
-    pub fn into_inner(self) -> (Vec<u8>, usize, usize) {
-        (self.buf, self.pos, self.end)
+    /// Returns all bytes read so far, including read-ahead, without spare capacity.
+    pub fn into_replay(mut self) -> Vec<u8> {
+        self.buf.truncate(self.end);
+        self.buf.shrink_to_fit();
+        self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn into_replay_includes_bytes_after_parser_position_without_spare_capacity() {
+        let (mut client, mut server) = pair().await;
+        let wire: Vec<u8> = (0..100u8)
+            .map(|b| b.wrapping_mul(37).wrapping_add(1))
+            .collect();
+        client.write_all(&wire).await.unwrap();
+
+        let mut reader = TlsReader::new();
+        reader.ensure_bytes(&mut server, 100).await.unwrap();
+        assert_eq!(reader.end, wire.len());
+        let consumed = reader.read_slice(30).unwrap();
+        assert_eq!(consumed, &wire[..30]);
+        assert_eq!(reader.pos, 30);
+        assert!(reader.pos < reader.end);
+
+        let replay = reader.into_replay();
+        assert_eq!(replay, wire);
+        assert_eq!(replay.capacity(), replay.len());
+        assert!(replay.capacity() < TLS_BUFFER_MAX_LEN);
+
+        client.shutdown().await.unwrap();
+        let mut remaining = Vec::new();
+        server.read_to_end(&mut remaining).await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "replayed bytes must not also stay in the stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn into_replay_after_parse_error_returns_all_read_ahead_bytes() {
+        let (mut client, mut server) = pair().await;
+        let mut wire = vec![0x16, 3, 3, 0, 0];
+        wire.extend([0x42; 256]);
+        client.write_all(&wire).await.unwrap();
+
+        let mut reader = TlsReader::new();
+        reader.ensure_bytes(&mut server, wire.len()).await.unwrap();
+        let error = crate::tls_parser::parse_client_hello(&mut reader, &mut server)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(reader.pos, 5);
+        assert_eq!(reader.end, wire.len());
+        assert!(reader.pos < reader.end);
+
+        let replay = reader.into_replay();
+        assert_eq!(replay, wire);
+        assert_eq!(replay.capacity(), replay.len());
+        assert!(replay.capacity() < TLS_BUFFER_MAX_LEN);
+    }
+
+    #[tokio::test]
+    async fn into_replay_on_empty_reader_is_empty_without_allocation() {
+        let reader = TlsReader::new();
+        let replay = reader.into_replay();
+        assert!(replay.is_empty());
+        assert_eq!(replay.capacity(), 0);
     }
 }

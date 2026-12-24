@@ -745,6 +745,9 @@ async fn handle_terminate_with_parsed(
             }
         });
 
+        // `accept_with` feeds synchronously; release the bytes before awaiting.
+        drop(client_hello_frame);
+
         if let Some(e) = accept_error {
             return Err(e);
         }
@@ -769,6 +772,15 @@ async fn handle_terminate_with_parsed(
         },
         target_data.target_data.clone(),
     ))
+}
+
+/// Takes ownership so the bytes are freed on return before bidirectional copy starts.
+async fn write_replay(
+    target_stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    data: Vec<u8>,
+) -> std::io::Result<usize> {
+    crate::util::write_all(target_stream, &data).await?;
+    Ok(data.len())
 }
 
 /// Handle passthrough stream - forward ClientHello + remaining data without decryption
@@ -818,13 +830,11 @@ async fn handle_passthrough_stream(
     .await?;
 
     // Forward the buffered ClientHello first
-    crate::util::write_all(&mut target_stream, &client_hello_frame).await?;
+    let client_hello_len = write_replay(&mut target_stream, client_hello_frame).await?;
 
     debug!(
         "Forwarded ClientHello ({} bytes) from {} to {}",
-        client_hello_frame.len(),
-        addr,
-        target_location.location,
+        client_hello_len, addr, target_location.location,
     );
 
     // Flush target_stream (contains ClientHello) before starting bidirectional copy
@@ -851,8 +861,7 @@ async fn run_buffered_fallback(
     target_data: Arc<TargetData>,
     reader: crate::tls_reader::TlsReader,
 ) -> std::io::Result<()> {
-    let (mut buf, _pos, end) = reader.into_inner();
-    buf.truncate(end);
+    let buf = reader.into_replay();
     let initial_data = if buf.is_empty() { None } else { Some(buf) };
     run_stream_action(Box::new(stream), addr, target_data, initial_data).await
 }
@@ -909,11 +918,9 @@ async fn process_tls_stream(
         return run_buffered_fallback(stream, addr, target, reader).await;
     }
 
-    let (mut buf, _pos, end) = reader.into_inner();
-    buf.truncate(end);
-
     // Selection is final: execution errors must not retry through another route.
     if let Some(SelectedTarget::Tls(target, alpn)) = selected {
+        let buf = reader.into_replay();
         let tls_config = match &target.tls_mode {
             TlsMode::Passthrough => {
                 return handle_passthrough_stream(stream, addr, buf, target).await;
@@ -992,13 +999,12 @@ async fn run_stream_action_with_protocol(
             };
 
             // Write initial data if present (passthrough-style approach)
-            if let Some(ref data) = initial_data {
-                crate::util::write_all(&mut target_stream, data).await?;
+            let has_initial_data = initial_data.is_some();
+            if let Some(data) = initial_data {
+                let len = write_replay(&mut target_stream, data).await?;
                 debug!(
                     "Forwarded initial data ({} bytes) from {} to {}",
-                    data.len(),
-                    addr,
-                    target_location.location,
+                    len, addr, target_location.location,
                 );
             }
 
@@ -1008,7 +1014,7 @@ async fn run_stream_action_with_protocol(
                 &mut source_stream,
                 &mut target_stream,
                 false,
-                initial_data.is_some(),
+                has_initial_data,
             )
             .await;
 
