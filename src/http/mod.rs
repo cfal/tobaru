@@ -30,7 +30,7 @@ use radix_trie::Trie;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::async_stream::AsyncStream;
+use crate::async_stream::{AsyncStream, ResponseStream};
 use crate::config::{HttpTimeouts, TcpKeepaliveConfig};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::tcp::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
@@ -47,7 +47,7 @@ struct CachedTarget<'a> {
 struct Session<'a> {
     h2: h2::Context,
     tls: bool,
-    stream: Box<dyn AsyncStream>,
+    stream: ResponseStream,
     reader: Option<line_reader::LineReader>,
     cached_target: Option<CachedTarget<'a>>,
     addr: &'a std::net::SocketAddr,
@@ -219,7 +219,7 @@ pub async fn handle_http_stream_with_tls(
     let mut session = Session {
         h2: h2::Context::new(*addr, tcp_nodelay, tcp_keepalive, http),
         tls,
-        stream,
+        stream: ResponseStream::new(stream),
         reader: Some(initial_data.map_or_else(
             line_reader::LineReader::new,
             line_reader::LineReader::new_with_data,
@@ -233,45 +233,52 @@ pub async fn handle_http_stream_with_tls(
     let stream_id = format!("{:x}", rand::rng().random::<u64>());
     let mut iteration = 0usize;
 
-    loop {
-        iteration = iteration.wrapping_add(1);
-        if iteration > 1 {
-            session.stream.flush().await?;
-        }
-        let data = session.read_request(iteration > 1).await?;
-        let request = Request::new(
-            data,
-            format!("{}#{}", stream_id, iteration),
-            &http.path_configs,
-            &http.default_http_action,
-        )?;
-        match session.dispatch(request).await? {
-            Outcome::Continue => {}
-            Outcome::Close => break,
-            Outcome::Tunnel(mut target, target_reader) => {
-                let reader = session
-                    .reader
-                    .take()
-                    .expect("upgrade must retain its reader");
-                tokio::try_join!(
-                    crate::util::write_all(&mut session.stream, target_reader.unparsed_data()),
-                    crate::util::write_all(&mut target, reader.unparsed_data()),
-                )?;
-                return copy_bidirectional(
-                    &mut session.stream,
-                    &mut target,
-                    true,
-                    !reader.unparsed_data().is_empty(),
-                )
-                .await
-                .map(|_| ());
+    let result = async {
+        loop {
+            iteration = iteration.wrapping_add(1);
+            if iteration > 1 {
+                session.stream.flush().await?;
+            }
+            session.stream.started = false;
+            let data = session.read_request(iteration > 1).await?;
+            let request = Request::new(
+                data,
+                format!("{}#{}", stream_id, iteration),
+                &http.path_configs,
+                &http.default_http_action,
+            )?;
+            match session.dispatch(request).await? {
+                Outcome::Continue => {}
+                Outcome::Close => break,
+                Outcome::Tunnel(mut target, target_reader) => {
+                    let reader = session
+                        .reader
+                        .take()
+                        .expect("upgrade must retain its reader");
+                    tokio::try_join!(
+                        crate::util::write_all(&mut session.stream, target_reader.unparsed_data()),
+                        crate::util::write_all(&mut target, reader.unparsed_data()),
+                    )?;
+                    return copy_bidirectional(
+                        &mut session.stream,
+                        &mut target,
+                        true,
+                        !reader.unparsed_data().is_empty(),
+                    )
+                    .await
+                    .map(|_| ());
+                }
             }
         }
-    }
 
-    session.stream.flush().await?;
-    let _ = session.stream.try_shutdown().await;
+        session.stream.flush().await
+    }
+    .await;
+    // A probing client must not learn whether a route exists from how the connection ends.
+    if result.is_ok() || !session.stream.started {
+        let _ = session.stream.try_shutdown().await;
+    }
     session.close_target().await;
     session.h2.clients.shutdown().await;
-    Ok(())
+    result
 }

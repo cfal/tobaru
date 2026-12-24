@@ -313,6 +313,7 @@ try {
   const tlsPort = await port();
   const clearPort = await port();
   const authPort = await port();
+  const defaultPort = await port();
   const autoPort = await port();
   const h1OnlyPort = await port();
   const h2OnlyPort = await port();
@@ -325,11 +326,12 @@ try {
   const tls = { verify: false, sni_hostname: 'localhost', server_fingerprint: fingerprint, cert: certPath, key: keyPath };
   const forward = { type: 'forward', upstream_protocol: 'http2', location: { address: `127.0.0.1:${backendPort}`, client_tls: tls } };
   const configPath = join(directory, 'config.json');
-  writeFileSync(configPath, JSON.stringify([
+  const config = [
     { address: `0.0.0.0:${tlsPort}`, transport: 'tcp', target: {
       allowlist: '127.0.0.1/32',
       server_tls: { cert: certPath, key: keyPath, alpn_protocols: ['h2', 'http/1.1', 'legacy-http', 'none'] },
       http2: { max_header_list_size: 1024 },
+      http_protocols: ['http1', 'http2'],
       default_http_action: forward,
       http_paths: {
         '/static/': { http_action: { type: 'serve-directory', path: publicRoot } },
@@ -342,15 +344,18 @@ try {
     } },
     { address: `0.0.0.0:${clearPort}`, transport: 'tcp', target: {
       allowlist: '127.0.0.1/32',
+      http_protocols: ['http1', 'http2'],
       default_http_action: { type: 'serve-message', status_code: 200, content: 'clear h2' },
     } },
     { address: `0.0.0.0:${authPort}`, transport: 'tcp', target: {
       allowlist: '127.0.0.1/32',
       server_tls: { cert: certPath, key: keyPath, alpn_protocols: ['h2'], client_fingerprints: [fingerprint] },
+      http_protocols: ['http1', 'http2'],
       default_http_action: { type: 'serve-message', status_code: 200, content: 'authenticated' },
     } },
     ...[
-      [autoPort, undefined, 'automatic'],
+      [defaultPort, undefined, 'default'],
+      [autoPort, ['http1', 'http2'], 'automatic'],
       [h1OnlyPort, ['http1'], 'h1 only'],
       [h2OnlyPort, ['http2'], 'h2 only'],
     ].map(([port, protocols, content]) => ({ address: `0.0.0.0:${port}`, transport: 'tcp', target: {
@@ -367,16 +372,18 @@ try {
     ].map(([allowlist, name, alpn, content]) => ({
       allowlist,
       server_tls: { cert: certPath, key: keyPath, sni_hostnames: [name], alpn_protocols: alpn },
+      http_protocols: ['http1', 'http2'],
       default_http_action: { type: 'serve-message', status_code: 200, content },
     })) },
-  ]));
+  ];
+  writeFileSync(configPath, JSON.stringify(config));
   child = spawn(binary, ['-t', '1', configPath]);
   childClosed = new Promise(resolve => child.once('close', resolve));
   child.on('error', error => { throw error; });
   const capture = bytes => { logs = (logs + bytes).slice(-65536); };
   child.stdout.on('data', capture);
   child.stderr.on('data', capture);
-  while ((logs.match(/Listening \(TCP\)/g) ?? []).length < 7) {
+  while ((logs.match(/Listening \(TCP\)/g) ?? []).length < config.length) {
     assert.equal(child.exitCode, null, logs);
     await delay(25, undefined, { signal });
   }
@@ -415,11 +422,8 @@ try {
   assert.equal(fileHead.headers['content-length'], '6');
   assert.equal(fileHead.body, '');
   assert.equal((await get(client, '/static/missing')).headers[':status'], 404);
-  const escaped = await get(client, '/static/escape/');
-  assert.equal(escaped.headers[':status'], 502);
-  assert.equal(escaped.body, '');
-  for (const path of ['/bad-pin/', '/untrusted/', '/bad-alpn/']) {
-    assert.equal((await get(client, path)).headers[':status'], 502, path);
+  for (const path of ['/static/escape/', '/bad-pin/', '/untrusted/', '/bad-alpn/']) {
+    await assert.rejects(get(client, path), /NGHTTP2_INTERNAL_ERROR/, path);
   }
   assert.equal(wrongAlpnBytes, 0);
   const fallback = await h1Get(tlsPort);
@@ -445,6 +449,9 @@ try {
     const denied = track(http2.connect(`${scheme}://127.0.0.1:${h1OnlyPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
     await assert.rejects(get(denied));
   }
+  assert.equal(await clearH1Get(defaultPort, 'PRI'), 'default');
+  assert.equal((await h1Get(defaultPort, { ALPNProtocols: ['h2', 'http/1.1'] })).alpn, false);
+  assert.equal((await h1Get(h1OnlyPort)).alpn, 'http/1.1');
   assert.equal(await clearH1Get(autoPort), 'automatic');
   assert.equal((await h1Get(autoPort)).body, 'automatic');
   assert.equal((await h1Get(autoPort, { ALPNProtocols: [] })).body, 'automatic');

@@ -2,10 +2,12 @@
 title: HTTP/2
 ---
 
-`http_protocols` is an ingress allowlist, default `[http1, http2]`. It must be a
-nonempty list without duplicates; select `[http1]` or `[http2]` to disable the
-other protocol. The old `http2.prior_knowledge` option is no longer accepted;
-replace `prior_knowledge: true` with target-level `http_protocols: [http2]`.
+HTTP targets accept only HTTP/1 by default. Omission skips plaintext detection
+and leaves TLS without a negotiated protocol unless you set `alpn_protocols`.
+Set `http_protocols: [http1, http2]` to enable both protocols, as `tobaru static`
+does. A single entry selects one protocol. The list must be nonempty and unique.
+An explicit `null` is invalid. The old `http2.prior_knowledge` option is no longer accepted.
+Replace `prior_knowledge: true` with target-level `http_protocols: [http2]`.
 
 With both protocols enabled, plaintext connections are detected incrementally:
 `PRI ` selects H2; the first mismatch selects H1. All consumed bytes, including
@@ -55,7 +57,7 @@ target:
       client_tls: true
 ```
 
-Protocol policy and limit values shown are defaults. Enabling H2 validates local
+Limit values shown are defaults. Enabling H2 validates local
 response statuses and headers for H2 compatibility, even when an explicit ALPN
 list restricts TLS to H1. Use `[http1]` for H1-only local response configurations.
 `max_concurrent_streams` is per ingress H2 connection (maximum 4096).
@@ -124,7 +126,23 @@ reused. If an early response is already in progress, upload failure half-closes
 the backend write side so an EOF-dependent response can finish.
 
 CONNECT, extended CONNECT/WebSocket, H3 and push are not supported on H2 paths.
-H1 upgrades directed to an H2-only action receive 501. Local H2 responses must be
-final statuses; HEAD/204/205/304 do not transmit payload. Custom reason phrases
-are H1-only. `close` intentionally closes the entire H2 connection and its siblings;
-ordinary local responses end only their stream.
+An H1 upgrade directed to an H2 backend closes without a response. Local H2
+responses require final statuses. HEAD, 204, 205 and 304 have no payload.
+
+## Unanswered streams
+
+Before the first final response head, `max_concurrent_streams` also limits the
+total requests admitted on the connection (64 by default). When the last active
+request ends without an answer, Tobaru sends GOAWAY and drains the connection.
+Already queued requests can still run if admission capacity remains. Requests
+during drain or beyond the limit receive `REFUSED_STREAM` and may need a new
+connection. A final response counts as an answer as soon as Tobaru queues its
+headers. Later misses leave the connection open even if the body fails.
+Informational responses do not count as answers. An immediate reset can discard
+headers waiting to be sent, including a forwarded 103 Early Hints.
+
+CONNECT and validation errors before routing reset the stream with
+`PROTOCOL_ERROR`. A `close` action or failure after routing starts resets only
+that stream with `INTERNAL_ERROR`, including backend overload and timeouts.
+Real backend responses pass through. The HTTP/2 library can independently
+reject malformed streams and enforce abuse limits.

@@ -93,6 +93,10 @@ impl<T: AsyncRead + tokio::io::AsyncWrite + Unpin> Peer<T> {
     }
 
     async fn read(&mut self) -> Option<Frame> {
+        self.read_with_ping_ack(true).await
+    }
+
+    async fn read_with_ping_ack(&mut self, ack: bool) -> Option<Frame> {
         loop {
             let mut header = [0; 9];
             if let Err(error) = self.0.read_exact(&mut header).await {
@@ -114,8 +118,17 @@ impl<T: AsyncRead + tokio::io::AsyncWrite + Unpin> Peer<T> {
             };
             match (frame.kind, frame.flags) {
                 (4, 0) => self.frame(4, 1, 0, &[]).await,
-                (6, 0) => self.frame(6, 1, 0, &frame.payload).await,
+                (6, 0) if ack => self.frame(6, 1, 0, &frame.payload).await,
                 _ => return Some(frame),
+            }
+        }
+    }
+
+    async fn next_non_window(&mut self) -> Frame {
+        loop {
+            let frame = self.read().await.expect("missing frame");
+            if frame.kind != 8 {
+                return frame;
             }
         }
     }
@@ -171,15 +184,15 @@ async fn wire_harness_distinguishes_success_reset_and_connection_closure() {
 async fn raw_frontend(
     action: TargetHttpActionData,
 ) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
+    raw_target(runtime(action, Http2Config::default(), None)).await
+}
+
+async fn raw_target(http: HttpTargetData) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
     let (client, proxy) = UnixStream::pair().unwrap();
     let target = Arc::new(TargetData {
         tcp_nodelay: true,
         tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(runtime(
-            action,
-            Http2Config::default(),
-            None,
-        ))),
+        action_data: TargetActionData::Http(Box::new(http)),
     });
     let task = Task(tokio::spawn(handle(
         Box::new(proxy),
@@ -190,20 +203,32 @@ async fn raw_frontend(
     let mut peer = Peer(client);
     peer.0.write_all(PREFACE).await.unwrap();
     peer.frame(4, 0, 0, &[]).await;
-    let ack = peer.read().await.unwrap();
+    let ack = peer.next_non_window().await;
     assert_eq!((ack.kind, ack.flags), (4, 1));
     (peer, task)
 }
 
-async fn rejects_head(name: &str, fields: Fields, end: bool) {
+enum Rejection {
+    Reset,
+    GoAway,
+    TooLarge,
+}
+
+async fn rejects_head(name: &str, fields: Fields, end: bool, expected: Rejection) {
     checked(async {
         let (listener, addr) = backend().await;
         let (mut peer, _server) = raw_frontend(action(json!({"type":"forward", "location":addr.to_string()}))).await;
         peer.headers(1, &fields, end).await;
-        tokio::select! {
+        let frame=tokio::select! {
             biased;
             accepted = listener.accept() => panic!("{name}: invalid head reached backend: {accepted:?}"),
-            _ = peer.ended(1) => {},
+            frame = peer.next_non_window() => frame,
+        };
+        match expected {
+            Rejection::Reset=>assert_eq!((frame.kind,frame.stream,frame.payload),(3,1,1u32.to_be_bytes().to_vec()),"{name}"),
+            Rejection::GoAway=>assert_eq!((frame.kind,frame.stream,&frame.payload[..8]),(7,0,&[0,0,0,0,0,0,0,1][..]),"{name}"),
+            // HPACK encodes the library's lone :status 431 field.
+            Rejection::TooLarge=>assert_eq!((frame.kind,frame.stream,frame.flags,frame.payload),(1,1,5,vec![72,131,105,144,255]),"{name}"),
         }
         assert!(listener.accept().now_or_never().is_none(), "{name}: backend connection queued");
     }).await;
@@ -273,13 +298,22 @@ async fn invalid_heads_never_connect_to_h1() {
         b"bad:name",
         b"",
     ] {
-        cases.push((format!("name {name:?}"), request(&[(name, b"value")])));
+        rejects_head(
+            &format!("name {name:?}"),
+            request(&[(name, b"value")]),
+            false,
+            Rejection::GoAway,
+        )
+        .await;
     }
     for byte in (0..=31u8).filter(|b| *b != b'\t').chain([127]) {
-        cases.push((
-            format!("value control {byte}"),
+        rejects_head(
+            &format!("value control {byte}"),
             request(&[(b"x-value", &[b'a', byte, b'b'])]),
-        ));
+            false,
+            Rejection::GoAway,
+        )
+        .await;
     }
     for (name, value) in [
         (b":method".as_slice(), b"GE T".as_slice()),
@@ -300,7 +334,17 @@ async fn invalid_heads_never_connect_to_h1() {
     ] {
         let mut fields = request(&[]);
         fields.iter_mut().find(|(n, _)| n == name).unwrap().1 = value.to_vec();
-        cases.push((format!("pseudo {name:?} {value:?}"), fields));
+        rejects_head(
+            &format!("pseudo {name:?} {value:?}"),
+            fields,
+            false,
+            if name == b":method" {
+                Rejection::GoAway
+            } else {
+                Rejection::Reset
+            },
+        )
+        .await;
     }
     for name in [b":method".as_slice(), b":scheme", b":authority", b":path"] {
         let fields = request(&[]);
@@ -321,20 +365,24 @@ async fn invalid_heads_never_connect_to_h1() {
             field(b":path", b"*"),
         ],
     ));
-    cases.push((
-        "oversize head".into(),
+    rejects_head(
+        "oversize head",
         request(&[(b"x-large", &vec![b'a'; 66000])]),
-    ));
+        false,
+        Rejection::TooLarge,
+    )
+    .await;
     let mut many = request(&[]);
     many.extend((0..129).map(|_| field(b"x-repeat", b"v")));
     cases.push(("too many fields".into(), many));
     for (name, fields) in cases {
-        rejects_head(&name, fields, false).await;
+        rejects_head(&name, fields, false, Rejection::Reset).await;
     }
     rejects_head(
         "nonzero length with END_STREAM",
         request(&[(b"content-length", b"1")]),
         true,
+        Rejection::Reset,
     )
     .await;
 }
@@ -352,13 +400,14 @@ async fn rejected_request_heads_do_not_affect_forwarded_siblings() {
                 json!({"type":"forward", "location":addr.to_string()}),
             ))
             .await;
-            peer.headers(1, &fields, false).await;
+            forwarded_sibling(&mut peer, &listener, 1).await;
+            peer.headers(3, &fields, false).await;
             tokio::select! {
                 biased;
                 _ = listener.accept() => panic!("invalid head reached backend"),
-                result = peer.ended(1) => assert_ne!(result, Ending::ConnectionClosed),
+                result = peer.ended(3) => assert_ne!(result, Ending::ConnectionClosed),
             }
-            forwarded_sibling(&mut peer, &listener, 3).await;
+            forwarded_sibling(&mut peer, &listener, 5).await;
         })
         .await;
     }
@@ -480,15 +529,16 @@ async fn incomplete_upload(
             json!({"type":"forward", "location":addr.to_string()}),
         ))
         .await;
-        peer.headers(1, &fields, false).await;
+        forwarded_sibling(&mut peer, &listener, 1).await;
+        peer.headers(3, &fields, false).await;
         let (mut io, _) = listener.accept().await.unwrap();
         assert_h1_head(&head(&mut io).await, true);
-        peer.frame(0, u8::from(end_data), 1, data).await;
+        peer.frame(0, u8::from(end_data), 3, data).await;
         if let Some(trailers) = trailers {
-            peer.headers(1, &trailers, true).await;
+            peer.headers(3, &trailers, true).await;
         }
         if reset {
-            peer.frame(3, 0, 1, &8u32.to_be_bytes()).await;
+            peer.frame(3, 0, 3, &8u32.to_be_bytes()).await;
         }
         let mut wire = Vec::new();
         loop {
@@ -507,10 +557,10 @@ async fn incomplete_upload(
             !wire.windows(5).any(|part| part == b"0\r\n\r\n"),
             "{name}: terminal chunk"
         );
-        if !reset && peer.ended(1).await == Ending::ConnectionClosed {
+        if !reset && peer.ended(3).await == Ending::ConnectionClosed {
             return;
         }
-        forwarded_sibling(&mut peer, &listener, 3).await;
+        forwarded_sibling(&mut peer, &listener, 5).await;
     })
     .await;
 }
@@ -627,13 +677,14 @@ async fn request_trailer_limit_is_inclusive_and_preserves_all_fields() {
                 json!({"type":"forward", "location":addr.to_string()}),
             ))
             .await;
-            peer.headers(1, &request(&[]), false).await;
+            forwarded_sibling(&mut peer, &listener, 1).await;
+            peer.headers(3, &request(&[]), false).await;
             let (mut io, _) = listener.accept().await.unwrap();
             assert_h1_head(&head(&mut io).await, true);
             // RFC header-list accounting includes 32 bytes per field.
             let value = vec![b'a'; 65536 - (7 + 4 + 32) - (6 + 32) + usize::from(over)];
             peer.headers(
-                1,
+                3,
                 &vec![field(b"x-first", b"kept"), field(b"x-last", &value)],
                 true,
             )
@@ -642,7 +693,7 @@ async fn request_trailer_limit_is_inclusive_and_preserves_all_fields() {
             if over {
                 io.read_to_end(&mut wire).await.unwrap();
                 assert!(wire.is_empty(), "overflow must not complete H1 framing");
-                assert_eq!(peer.ended(1).await, Ending::Reset(1));
+                assert_eq!(peer.ended(3).await, Ending::Reset(1));
             } else {
                 let mut expected = b"0\r\nx-first: kept\r\nx-last: ".to_vec();
                 expected.extend_from_slice(&value);
@@ -653,9 +704,9 @@ async fn request_trailer_limit_is_inclusive_and_preserves_all_fields() {
                 io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
                     .await
                     .unwrap();
-                assert_eq!(peer.completed(1).await, b"OK");
+                assert_eq!(peer.completed(3).await, b"OK");
             }
-            forwarded_sibling(&mut peer, &listener, 3).await;
+            forwarded_sibling(&mut peer, &listener, 5).await;
         })
         .await;
     }
@@ -669,28 +720,29 @@ async fn rejected_trailers_preserve_hpack_state_for_forwarded_siblings() {
             json!({"type":"forward", "location":addr.to_string()}),
         ))
         .await;
-        peer.headers(1, &request(&[]), false).await;
+        forwarded_sibling(&mut peer, &listener, 1).await;
+        peer.headers(3, &request(&[]), false).await;
         let (mut first, _) = listener.accept().await.unwrap();
         let _ = head(&mut first).await;
         let mut oversized = block(&vec![field(b"x-large", &vec![b'a'; 66000])]);
         let mut indexed = block(&vec![field(b"x-indexed", b"kept")]);
         indexed[0] = 0x40; // Literal with incremental indexing, after the limit was exceeded.
         oversized.extend(indexed);
-        peer.sections(1, &oversized, true, 16384).await;
+        peer.sections(3, &oversized, true, 16384).await;
         let mut remainder = Vec::new();
         first.read_to_end(&mut remainder).await.unwrap();
         assert!(remainder.is_empty());
         loop {
             let frame = peer.read().await.unwrap();
             assert_ne!(frame.kind, 7, "oversize trailer killed connection");
-            if frame.kind == 3 && frame.stream == 1 {
+            if frame.kind == 3 && frame.stream == 3 {
                 assert_eq!(frame.payload, 1u32.to_be_bytes()); // PROTOCOL_ERROR
                 break;
             }
         }
         let mut next = block(&request(&[]));
         next.push(0xbe); // Dynamic table index 62, the first slot after the static table.
-        peer.frame(1, 5, 3, &next).await;
+        peer.frame(1, 5, 5, &next).await;
         let (mut sibling, _) = listener.accept().await.unwrap();
         let head = head(&mut sibling).await;
         assert!(head.windows(17).any(|part| part == b"x-indexed: kept\r\n"));
@@ -698,7 +750,7 @@ async fn rejected_trailers_preserve_hpack_state_for_forwarded_siblings() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
             .await
             .unwrap();
-        assert_eq!(peer.completed(3).await, b"OK");
+        assert_eq!(peer.completed(5).await, b"OK");
     })
     .await;
 }
@@ -824,10 +876,6 @@ async fn rejected_response(response: h2::client::ResponseFuture, name: &str) {
             return;
         }
     };
-    if response.status() == 502 {
-        assert!(collect(response.into_body()).await.0.is_empty(), "{name}");
-        return;
-    }
     assert_eq!(response.status(), 200, "{name}");
     let mut body = body::H2Body::new(response.into_body());
     loop {
@@ -956,14 +1004,14 @@ async fn framing_and_hop_patches_cannot_bypass_validation() {
             tokio::select! {
                 biased;
                 _ = listener.accept() => panic!("request patch {name} reached backend"),
-                _ = peer.ended(1) => {},
+                result = peer.ended(1) => assert_eq!(result,Ending::Reset(2)),
             }
             let (mut client, _driver, _server) = frontend(action(json!({"type":"forward", "location":addr.to_string(), "response_header_patch":{"overwrite_headers":{name:value}}}))).await;
             let (response, _) = client.send_request(Request::builder().uri("http://example.test/").body(()).unwrap(), true).unwrap();
             let (mut io, _) = listener.accept().await.unwrap();
             let _ = head(&mut io).await;
             io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-            assert_eq!(response.await.unwrap().status(), 502, "response patch {name}");
+            assert_eq!(response.await.unwrap_err().reason(), Some(h2::Reason::INTERNAL_ERROR), "response patch {name}");
             assert_eq!(io.read(&mut [0; 1]).await.unwrap(), 0);
         }).await;
     }
@@ -1141,7 +1189,7 @@ async fn path_fragments_are_rejected_before_uri_normalization() {
     ] {
         let mut fields = request(&[]);
         fields[3].1 = path.to_vec();
-        rejects_head("path fragment", fields, true).await;
+        rejects_head("path fragment", fields, true, Rejection::Reset).await;
     }
 }
 
@@ -1165,17 +1213,16 @@ async fn upstream_goaway_never_replays_or_discards_completed_responses() {
                             true,
                         ).unwrap();
                         reset_rx.await.unwrap();
+                        if !completed { assert_eq!(response.await.unwrap_err().reason(),Some(h2::Reason::INTERNAL_ERROR));return; }
                         let response = response.await.unwrap();
-                        assert_eq!(response.status(), if completed { 200 } else { 502 });
+                        assert_eq!(response.status(), 200);
                         let data = collect(response.into_body()).await.0;
-                        assert_eq!(data, if completed { b"complete".as_slice() } else { b"" });
+                        assert_eq!(data, b"complete");
                     } else {
                         let (mut client, mut session) = super::forwarding::h1_frontend(http);
                         client.write_all(b"GET /once HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n").await.unwrap();
                         reset_rx.await.unwrap();
-                        let response = head(&mut client).await;
-                        assert!(response.starts_with(if completed { b"HTTP/1.1 200" } else { b"HTTP/1.1 502" }));
-                        if completed {
+                        if completed { let response = head(&mut client).await; assert!(response.starts_with(b"HTTP/1.1 200"));
                             assert_eq!(super::forwarding::chunked(&mut client).await.0, b"complete");
                         }
                         let mut rest = Vec::new();
@@ -1313,4 +1360,345 @@ async fn upstream_h2_trailers_enforce_validation_and_inclusive_limit() {
         })
         .await;
     }
+}
+
+async fn drained(peer: &mut Peer<UnixStream>, mut server: Task<std::io::Result<()>>) {
+    let frame = peer.next_non_window().await;
+    assert_eq!(
+        (frame.kind, frame.stream, &frame.payload[4..8]),
+        (7, 0, &[0; 4][..])
+    );
+    while let Some(frame) = peer.read().await {
+        assert_eq!(frame.kind, 7);
+        assert_eq!(&frame.payload[4..8], &[0; 4]);
+    }
+    (&mut server.0).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unanswered_requests_share_reset_and_goaway() {
+    checked(async {
+        let (listener, addr) = backend().await;
+        drop(listener);
+        let (_stalled, stall_addr) = backend().await;
+        for (case, value) in [
+            ("miss", json!("close")),
+            ("host", json!({"type":"serve-message","status_code":200})),
+            (
+                "duplicate",
+                json!({"type":"serve-message","status_code":200}),
+            ),
+            ("static", json!({"type":"serve-directory","path":"."})),
+            (
+                "timeout",
+                json!({"type":"forward","location":stall_addr.to_string()}),
+            ),
+            (
+                "limit",
+                json!({"type":"forward","location":stall_addr.to_string()}),
+            ),
+            (
+                "http1",
+                json!({"type":"forward","location":addr.to_string()}),
+            ),
+            (
+                "http2",
+                json!({"type":"forward","location":addr.to_string(),"upstream_protocol":"http2"}),
+            ),
+            (
+                "patch",
+                json!({"type":"forward","location":addr.to_string(),
+                "request_header_patch":{"overwrite_headers":{"connection":"bad"}}}),
+            ),
+        ] {
+            let mut http = runtime(action(value), Http2Config::default(), None);
+            let mut fields = request(&[]);
+            fields[0].1 = b"GET".to_vec();
+            match case {
+                "static" => fields[3].1 = b"/../escape".to_vec(),
+                "duplicate" | "host" => {
+                    use crate::config::HttpValueMatch;
+                    let (key, rule) = if case == "host" {
+                        fields[2].1 = b"example.test.".to_vec();
+                        (
+                            "host",
+                            HttpValueMatch::Hostnames(vec!["example.test".into()]),
+                        )
+                    } else {
+                        fields.extend([field(b"x-key", b"a"), field(b"x-key", b"b")]);
+                        ("x-key", HttpValueMatch::Any)
+                    };
+                    http.path_configs.insert(
+                        "/".into(),
+                        vec![crate::tcp::TargetHttpPathData {
+                            required_request_headers: std::collections::HashMap::from([(
+                                key.into(),
+                                rule,
+                            )]),
+                            http_action: action(json!({"type":"serve-message","status_code":200})),
+                        }],
+                    );
+                }
+                "timeout" => {
+                    http.http_timeouts.response_header_timeout_secs = std::num::NonZeroU64::new(1)
+                }
+                "limit" => http.h2_admission.backends.close(),
+                _ => {}
+            }
+            let (mut peer, server) = raw_target(http).await;
+            peer.headers(1, &fields, true).await;
+            let frame = peer.next_non_window().await;
+            assert_eq!(
+                (frame.kind, frame.stream, frame.payload),
+                (3, 1, 2u32.to_be_bytes().to_vec()),
+                "{case}"
+            );
+            drained(&mut peer, server).await;
+        }
+    })
+    .await;
+}
+
+fn page_target() -> HttpTargetData {
+    let mut http = runtime(action(json!("close")), Http2Config::default(), None);
+    http.path_configs.insert(
+        "/ok".into(),
+        vec![crate::tcp::TargetHttpPathData {
+            required_request_headers: Default::default(),
+            http_action: action(json!({"type":"serve-message","status_code":200,"content":"ok"})),
+        }],
+    );
+    http
+}
+
+#[tokio::test]
+async fn draining_refuses_an_otherwise_answerable_request() {
+    checked(async {
+        let (mut peer, _server) = raw_target(page_target()).await;
+        peer.headers(1, &request(&[]), true).await;
+        let mut reset = false;
+        let mut goaway = false;
+        let mut ping = false;
+        while !(reset && goaway && ping) {
+            let f = peer.read_with_ping_ack(false).await.unwrap();
+            match f.kind {
+                8 => continue,
+                3 => {
+                    assert_eq!((f.stream, f.payload), (1, 2u32.to_be_bytes().to_vec()));
+                    reset = true;
+                }
+                7 => {
+                    assert_eq!(&f.payload[4..8], &[0; 4]);
+                    goaway = true;
+                }
+                6 => {
+                    assert_eq!(f.flags, 0);
+                    ping = true;
+                }
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+        let mut fields = request(&[]);
+        fields[0].1 = b"GET".to_vec();
+        fields[3].1 = b"/ok".to_vec();
+        peer.headers(3, &fields, true).await;
+        let f = peer.next_non_window().await;
+        assert_eq!(
+            (f.kind, f.stream, f.payload),
+            (3, 3, 7u32.to_be_bytes().to_vec())
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_page_survives_first_miss() {
+    checked(async {
+        let http = page_target();
+        let (mut peer, _server) = raw_target(http).await;
+        let mut batch = Peer(std::io::Cursor::new(Vec::new()));
+        for id in (1..16).step_by(2) {
+            let mut fields = request(&[]);
+            fields[0].1 = b"GET".to_vec();
+            if id != 1 {
+                fields[3].1 = b"/ok".to_vec();
+            }
+            batch.headers(id, &fields, true).await;
+        }
+        peer.0.write_all(batch.0.get_ref()).await.unwrap();
+        let mut done = std::collections::HashSet::new();
+        let mut bodies = std::collections::HashMap::<u32, Vec<u8>>::new();
+        while done.len() < 8 {
+            let f = peer.next_non_window().await;
+            if f.stream == 1 {
+                assert_eq!((f.kind, f.payload), (3, 2u32.to_be_bytes().to_vec()));
+            } else {
+                assert!(matches!(f.kind, 0 | 1));
+                if f.kind == 0 {
+                    bodies
+                        .entry(f.stream)
+                        .or_default()
+                        .extend_from_slice(&f.payload);
+                }
+                if f.flags & 1 == 0 {
+                    continue;
+                }
+                assert_eq!(bodies[&f.stream], b"ok");
+            }
+            assert!(done.insert(f.stream));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_admission_is_cumulative_until_goaway() {
+    checked(async {
+        for mode in ["batch", "separate", "staggered", "cancel"] {
+            let (listener, addr) = backend().await;
+            let config = Http2Config {
+                max_concurrent_streams: 3.try_into().unwrap(),
+                drain_timeout_secs: 1.try_into().unwrap(),
+                ..Default::default()
+            };
+            let (mut peer, server) = raw_target(runtime(
+                action(json!({"type":"forward","location":addr.to_string()})),
+                config,
+                None,
+            ))
+            .await;
+            let mut batch = Peer(std::io::Cursor::new(Vec::new()));
+            for id in [1, 3, 5] {
+                if mode == "batch" {
+                    batch.headers(id, &request(&[]), true).await;
+                } else {
+                    peer.headers(id, &request(&[]), true).await;
+                    if mode == "staggered" && id == 3 {
+                        let (mut io, _) = listener.accept().await.unwrap();
+                        head(&mut io).await;
+                        drop(io);
+                        let f = peer.next_non_window().await;
+                        assert_eq!((f.kind, f.payload), (3, 2u32.to_be_bytes().to_vec()));
+                    }
+                }
+            }
+            peer.0.write_all(batch.0.get_ref()).await.unwrap();
+            let mut running = Vec::new();
+            for _ in 0..if mode == "staggered" { 2 } else { 3 } {
+                let (mut io, _) = listener.accept().await.unwrap();
+                head(&mut io).await;
+                running.push(io);
+            }
+            if mode == "cancel" {
+                for id in [1, 3, 5] {
+                    peer.frame(3, 0, id, &8u32.to_be_bytes()).await;
+                }
+                drained(&mut peer, server).await;
+            } else {
+                drop(running.pop());
+                let f = peer.next_non_window().await;
+                assert_eq!((f.kind, f.payload), (3, 2u32.to_be_bytes().to_vec()));
+                for id in (7..21).step_by(2) {
+                    peer.headers(id, &request(&[]), true).await;
+                    let f = peer.next_non_window().await;
+                    assert_eq!(
+                        (f.kind, f.stream, f.payload),
+                        (3, id, 7u32.to_be_bytes().to_vec())
+                    );
+                }
+                let mut extra = Peer(std::io::Cursor::new(Vec::new()));
+                for id in (21..121).step_by(2) {
+                    extra.headers(id, &request(&[]), true).await;
+                }
+                drop(running);
+                peer.0.write_all(extra.0.get_ref()).await.unwrap();
+                loop {
+                    let f = peer.read_with_ping_ack(false).await.unwrap();
+                    if f.kind == 6 {
+                        continue;
+                    }
+                    if f.kind == 7 {
+                        assert_eq!(&f.payload[4..8], &[0; 4]);
+                        break;
+                    }
+                    let reason: u32 = if f.stream >= 21 { 7 } else { 2 };
+                    assert_eq!((f.kind, f.payload), (3, reason.to_be_bytes().to_vec()));
+                }
+                keep_refusing_until_drain_deadline(peer, server).await;
+            }
+            assert!(listener.accept().now_or_never().is_none());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn informational_head_does_not_prevent_unanswered_drain() {
+    checked(async {
+        let (listener, addr) = backend().await;
+        let (mut peer, server) = raw_frontend(action(
+            json!({"type":"forward","location":addr.to_string()}),
+        ))
+        .await;
+        peer.headers(1, &request(&[]), true).await;
+        let (mut io, _) = listener.accept().await.unwrap();
+        head(&mut io).await;
+        io.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n")
+            .await
+            .unwrap();
+        let info = peer.next_non_window().await;
+        assert_eq!((info.kind, info.stream, info.flags), (1, 1, 4));
+        drop(io);
+        let reset = peer.next_non_window().await;
+        assert_eq!(
+            (reset.kind, reset.stream, reset.payload),
+            (3, 1, 2u32.to_be_bytes().to_vec())
+        );
+        drained(&mut peer, server).await;
+    })
+    .await;
+}
+
+async fn keep_refusing_until_drain_deadline(
+    mut peer: Peer<UnixStream>,
+    mut server: Task<std::io::Result<()>>,
+) {
+    let mut refused = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let requests = async {
+        for id in (121..).step_by(2) {
+            let mut request_bytes = Peer(std::io::Cursor::new(Vec::new()));
+            request_bytes.headers(id, &request(&[]), true).await;
+            if peer.0.write_all(request_bytes.0.get_ref()).await.is_err() {
+                break;
+            }
+            loop {
+                let Some(frame) = peer.read_with_ping_ack(false).await else {
+                    return;
+                };
+                if frame.kind == 6 {
+                    continue;
+                }
+                let reason: u32 = if frame.stream >= 21 { 7 } else { 2 };
+                assert_eq!(
+                    (frame.kind, frame.payload),
+                    (3, reason.to_be_bytes().to_vec())
+                );
+                if frame.stream == id {
+                    refused += 1;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    tokio::time::timeout_at(deadline, requests)
+        .await
+        .expect("refused streams prolonged the drain");
+    tokio::time::timeout_at(deadline, &mut server.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(refused >= 2);
 }

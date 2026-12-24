@@ -495,13 +495,24 @@ pub enum HttpProtocol {
 pub struct HttpProtocols {
     pub http1: bool,
     pub http2: bool,
+    /// An omitted list leaves ALPN alone, while explicit `[http1]` derives HTTP/1.1 ALPN.
+    pub explicit: bool,
+}
+
+impl HttpProtocols {
+    pub const BOTH: Self = Self {
+        http1: true,
+        http2: true,
+        explicit: true,
+    };
 }
 
 impl Default for HttpProtocols {
     fn default() -> Self {
         Self {
             http1: true,
-            http2: true,
+            http2: false,
+            explicit: false,
         }
     }
 }
@@ -516,6 +527,7 @@ impl TryFrom<Vec<HttpProtocol>> for HttpProtocols {
         let mut result = Self {
             http1: false,
             http2: false,
+            explicit: true,
         };
         for protocol in protocols {
             let enabled = match protocol {
@@ -1529,7 +1541,7 @@ pub async fn static_http_server(
         tcp_nodelay: true,
         tcp_keepalive: TcpKeepaliveOption::default(),
         action: TcpAction::Http(Box::new(HttpTcpActionConfig {
-            http_protocols: HttpProtocols::default(),
+            http_protocols: HttpProtocols::BOTH,
             http2: Box::default(),
             http_timeouts: HttpTimeouts::default(),
             http_paths: HashMap::new(),

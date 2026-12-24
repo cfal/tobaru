@@ -6,6 +6,7 @@ use super::{
 use crate::config::{Http2Config, HttpProtocol, HttpTimeouts, TcpKeepaliveConfig};
 use crate::http::{
     bridge,
+    header_map::rewrite_location,
     line_reader::LineReader,
     message::{self, invalid, io_error, progress, ReceiveBody, Respond},
     string_util,
@@ -106,7 +107,7 @@ impl Plan<'_> {
         message::normalize_request(request, limit)
     }
 
-    fn response(&self, response: &mut Response<()>, limit: usize) -> io::Result<()> {
+    pub(super) fn response(&self, response: &mut Response<()>, limit: usize) -> io::Result<()> {
         let TargetHttpActionData::Forward {
             response_header_patch,
             response_id_header_name,
@@ -126,14 +127,15 @@ impl Plan<'_> {
             limit,
         )?;
         if let Some(prefix) = replacement_path {
-            if let Some(value) = response.headers().get_all("location").iter().next_back() {
-                if let Ok(value) = value.to_str() {
-                    if value.starts_with(prefix) {
-                        let replacement =
-                            string_util::update_base_path(value, prefix, self.base_path);
-                        message::set(response.headers_mut(), "location", &replacement)?;
-                    }
-                }
+            let replacement = response
+                .headers()
+                .get_all("location")
+                .iter()
+                .next_back()
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| rewrite_location(value, prefix, self.base_path));
+            if let Some(location) = replacement {
+                message::set(response.headers_mut(), "location", &location)?;
             }
         }
         message::validate_response(response, limit)
@@ -149,16 +151,11 @@ pub(super) async fn forward(
     has_body: bool,
 ) -> io::Result<bool> {
     let activity = message::Activity::new(context.config.body_progress_timeout_secs.get());
-    let _exchange = match context.backends.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            output.early_final();
-            activity
-                .wait(output.head(Response::builder().status(503).body(()).unwrap(), true))
-                .await?;
-            return Ok(false);
-        }
-    };
+    let _exchange = context
+        .backends
+        .clone()
+        .try_acquire_owned()
+        .map_err(message::io_error)?;
     let config = context.config;
     let limit = config.max_header_list_size.get() as usize;
     plan.prepare(&mut request, limit)?;

@@ -21,7 +21,10 @@ use crate::tcp::{HttpTargetData, TargetActionData, TargetData, TargetHttpActionD
 use body::{H2Body, H2Response};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Semaphore};
@@ -183,7 +186,9 @@ pub(crate) async fn handle(
         _ = retired(&mut reload) => return Ok(()),
     };
     let mut tasks = JoinSet::new();
-    let (close_tx, mut close_rx) = tokio::sync::mpsc::channel(1);
+    let answered = Arc::new(AtomicBool::new(false));
+    let mut admitted = 0;
+    let limit = config.max_concurrent_streams.get();
     let idle_timeout = http.http_timeouts.keepalive_idle_timeout_secs;
     let idle_wait = || {
         crate::tokio_util::with_timeout(
@@ -197,40 +202,44 @@ pub(crate) async fn handle(
     let mut draining = false;
     let mut deadline = tokio::time::Instant::now();
     let result = loop {
+        let unanswered =
+            !draining && admitted != 0 && tasks.is_empty() && !answered.load(Ordering::Acquire);
         tokio::select! {
             biased;
             error = &mut watchdog => break Err(error),
-            _ = retired(&mut reload), if !draining => {
-                draining = true;
-                deadline = tokio::time::Instant::now() + Duration::from_secs(config.drain_timeout_secs.get());
-                connection.graceful_shutdown();
-            }
-            Some(()) = close_rx.recv() => { connection.abrupt_shutdown(h2::Reason::NO_ERROR); break Ok(()); }
+            _ = retired(&mut reload), if !draining => {}
             _ = tokio::time::sleep_until(deadline), if draining => { connection.abrupt_shutdown(h2::Reason::CANCEL); break Ok(()); }
-            _ = &mut idle, if tasks.is_empty() && !draining => {
-                draining = true;
-                deadline = tokio::time::Instant::now() + Duration::from_secs(config.drain_timeout_secs.get());
-                connection.graceful_shutdown();
-            }
+            _ = &mut idle, if tasks.is_empty() && !draining => {}
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(error) = result { log::warn!("[h2] stream task failed: {error}"); }
                 idle.set(idle_wait());
+                continue;
             }
-            next = connection.accept() => match next {
+            // Refused requests cannot postpone GOAWAY after the budget is spent.
+            next = connection.accept(), if !unanswered || admitted < limit => match next {
                 Some(Ok((request, mut response))) => {
-                    if draining || tasks.len() >= config.max_concurrent_streams.get() as usize {
+                    let pending = !answered.load(Ordering::Acquire);
+                    if draining || tasks.len() >= limit as usize || (pending && admitted == limit) {
                         response.send_reset(h2::Reason::REFUSED_STREAM);
                         continue;
                     }
                     let context = context.clone();
                     let target = target.clone();
-                    let close = close_tx.clone();
-                    tasks.spawn(async move { serve_stream(request, response, context, target, close).await; });
+                    if pending { admitted += 1; }
+                    let answered = answered.clone();
+                    tasks.spawn(async move { serve_stream(request, response, context, target, answered).await; });
+                    continue;
                 }
                 Some(Err(error)) => break Err(io_error(error)),
                 None => break Ok(()),
-            }
+            },
+            // Gives already queued requests priority over closing after a miss.
+            _ = std::future::ready(()), if unanswered => {}
         }
+        draining = true;
+        deadline =
+            tokio::time::Instant::now() + Duration::from_secs(config.drain_timeout_secs.get());
+        connection.graceful_shutdown();
     };
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -243,25 +252,21 @@ async fn serve_stream(
     response: h2::server::SendResponse<Bytes>,
     context: Arc<Context>,
     target: Arc<TargetData>,
-    close: tokio::sync::mpsc::Sender<()>,
+    answered: Arc<AtomicBool>,
 ) {
     let stream_id = request.body().stream_id();
     let (parts, body) = request.into_parts();
     let mut request = Request::from_parts(parts, ());
-    let mut response = H2Response::new(response);
+    let mut response = H2Response::new(response, answered);
     let monitor = response.clone();
     let limit = context.config.max_header_list_size.get() as usize;
     if request.method() == http::Method::CONNECT {
-        let _ = response
-            .head(Response::builder().status(501).body(()).unwrap(), true)
-            .await;
+        response.reset(h2::Reason::PROTOCOL_ERROR);
         return;
     }
     if let Err(error) = message::normalize_request(&mut request, limit) {
         log::debug!("[h2] invalid request: {error}");
-        let _ = response
-            .head(Response::builder().status(400).body(()).unwrap(), true)
-            .await;
+        response.reset(h2::Reason::PROTOCOL_ERROR);
         return;
     }
     let has_body = !body.is_end_stream();
@@ -289,7 +294,7 @@ async fn serve_stream(
         let request_id = format!("{:x}#{}", rand::random::<u64>(), stream_id.as_u32());
         match action {
             TargetHttpActionData::CloseConnection => {
-                let _ = close.try_send(());
+                response.reset(h2::Reason::INTERNAL_ERROR);
             }
             TargetHttpActionData::Forward { .. } => {
                 exchange::forward(
@@ -323,13 +328,7 @@ async fn serve_stream(
     let result = tokio::select! { biased; result = monitor.cancelled() => result, result = operation => result };
     if let Err(error) = result {
         log::debug!("[h2] stream {}: {}", stream_id.as_u32(), error);
-        if !response.final_sent() {
-            let _ = response
-                .head(Response::builder().status(502).body(()).unwrap(), true)
-                .await;
-        } else {
-            response.reset(h2::Reason::INTERNAL_ERROR);
-        }
+        response.reset(h2::Reason::INTERNAL_ERROR);
     }
 }
 

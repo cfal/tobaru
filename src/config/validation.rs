@@ -8,7 +8,7 @@ impl HttpProtocols {
         let Some(tls) = tls else {
             return Ok(protocols);
         };
-        if matches!(tls.alpn_protocols, NoneOrSome::Unspecified) {
+        if protocols.explicit && matches!(tls.alpn_protocols, NoneOrSome::Unspecified) {
             let mut alpn = Vec::new();
             if protocols.http2 {
                 alpn.push(AlpnValue::Specified("h2".into()));
@@ -23,14 +23,15 @@ impl HttpProtocols {
             return Err(std::io::Error::other("HTTP/2-only TLS requires ALPN h2"));
         }
         for value in tls.alpn_protocols.iter() {
-            let enabled = match value {
-                AlpnValue::Specified(name) if name == "h2" => protocols.http2,
-                // Custom ALPN and wildcard/no-ALPN fallbacks retain H1 semantics.
-                _ => protocols.http1,
-            };
-            if !enabled {
+            if matches!(value, AlpnValue::Specified(name) if name == "h2") {
+                if !protocols.http2 {
+                    return Err(std::io::Error::other(
+                        "server_tls.alpn_protocols lists h2, but http_protocols does not enable http2",
+                    ));
+                }
+            } else if !protocols.http1 {
                 return Err(std::io::Error::other(
-                    "server_tls.alpn_protocols permits a protocol disabled by http_protocols",
+                    "server_tls.alpn_protocols permits HTTP/1, but http_protocols does not enable http1",
                 ));
             }
         }
@@ -179,7 +180,8 @@ mod tests {
             config.http_protocols,
             HttpProtocols {
                 http1: true,
-                http2: true
+                http2: false,
+                explicit: false
             }
         );
         assert_eq!(config.http2.max_concurrent_streams.get(), 64);
@@ -231,19 +233,41 @@ mod tests {
             (json!(["http2", "http1"]), true, true),
         ] {
             let protocols: HttpProtocols = serde_json::from_value(value).unwrap();
-            assert_eq!(protocols, HttpProtocols { http1, http2 });
+            assert_eq!(
+                protocols,
+                HttpProtocols {
+                    http1,
+                    http2,
+                    explicit: true
+                }
+            );
             assert_eq!(HttpProtocols::resolve(protocols, None).unwrap(), protocols);
         }
     }
 
     #[test]
     fn http_tls_derives_alpn_only_when_unspecified() {
+        let mut tls: ServerTlsConfig = serde_json::from_value(json!({})).unwrap();
+        HttpProtocols::resolve(HttpProtocols::default(), Some(&mut tls)).unwrap();
+        assert!(matches!(tls.alpn_protocols, NoneOrSome::Unspecified));
+        let mut tls: ServerTlsConfig =
+            serde_json::from_value(json!({"alpn_protocols":["h2"]})).unwrap();
+        assert!(
+            HttpProtocols::resolve(HttpProtocols::default(), Some(&mut tls))
+                .unwrap_err()
+                .to_string()
+                .contains("lists h2, but http_protocols does not enable http2")
+        );
         for (http1, http2, expected) in [
             (true, true, vec!["h2", "http/1.1", "none"]),
             (true, false, vec!["http/1.1", "none"]),
             (false, true, vec!["h2"]),
         ] {
-            let protocols = HttpProtocols { http1, http2 };
+            let protocols = HttpProtocols {
+                http1,
+                http2,
+                explicit: true,
+            };
             let mut tls: ServerTlsConfig = serde_json::from_value(json!({})).unwrap();
             assert_eq!(
                 HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap(),
@@ -260,18 +284,32 @@ mod tests {
                 .collect();
             assert_eq!(names, expected);
         }
-        for alpn in [
-            json!([]),
-            json!(null),
-            json!(["legacy-http", "none"]),
-            json!(["any", "none"]),
-            json!(["http/1.1"]),
+        let protocols = serde_json::from_value(json!(["http2"])).unwrap();
+        let mut tls: ServerTlsConfig =
+            serde_json::from_value(json!({"alpn_protocols":["h2"]})).unwrap();
+        HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
+        assert_eq!(
+            tls.alpn_protocols.into_vec(),
+            vec![AlpnValue::Specified("h2".into())]
+        );
+        for protocols in [
+            HttpProtocols::default(),
+            HttpProtocols::BOTH,
+            serde_json::from_value(json!(["http1"])).unwrap(),
         ] {
-            let mut tls: ServerTlsConfig =
-                serde_json::from_value(json!({"alpn_protocols":alpn})).unwrap();
-            let before = tls.alpn_protocols.clone().into_vec();
-            HttpProtocols::resolve(HttpProtocols::default(), Some(&mut tls)).unwrap();
-            assert_eq!(tls.alpn_protocols.into_vec(), before);
+            for alpn in [
+                json!([]),
+                json!(null),
+                json!(["legacy-http", "none"]),
+                json!(["any", "none"]),
+                json!(["http/1.1"]),
+            ] {
+                let mut tls: ServerTlsConfig =
+                    serde_json::from_value(json!({"alpn_protocols":alpn})).unwrap();
+                let before = tls.alpn_protocols.clone().into_vec();
+                HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
+                assert_eq!(tls.alpn_protocols.into_vec(), before);
+            }
         }
     }
 

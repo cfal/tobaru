@@ -316,9 +316,6 @@ impl<W> H1Response<W> {
     pub fn reusable(&self) -> bool {
         !self.close
     }
-    pub fn final_sent(&self) -> bool {
-        self.final_sent
-    }
     pub fn new(io: W, method: Method, close: bool) -> Self {
         Self {
             body: H1Send::new(io, false),

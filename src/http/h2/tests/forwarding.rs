@@ -270,9 +270,6 @@ async fn h1_to_h2_invalid_upload_resets_without_parsing_surplus() {
                     .unwrap();
             }
             client.shutdown().await.unwrap();
-            let header = head(&mut client).await;
-            assert!(header.starts_with(b"HTTP/1.1 502"));
-            assert_eq!(values(&header, "connection"), ["close"]);
             eof(&mut client).await;
             assert!((&mut session.0).await.unwrap().is_err());
             let reason = result.recv().await.unwrap();

@@ -272,7 +272,7 @@ async fn transport_is_idle<R: AsyncRead + Unpin>(stream: &mut R) -> bool {
 }
 
 async fn exchange(
-    client: &mut Box<dyn AsyncStream>,
+    client: &mut super::ResponseStream,
     target: &mut Box<dyn AsyncStream>,
     request_reader: LineReader,
     response_reader: LineReader,

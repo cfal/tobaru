@@ -32,7 +32,9 @@ The `address`, `addresses`, and `location` field names are accepted as aliases f
 `replacement_path` replaces the selected route's mount prefix, preserving the
 remaining path and query. For example, a `/api/` route with `replacement_path: /v1/`
 maps `/api/users?active=1` to `/v1/users?active=1`. It does not decode or normalize
-path segments.
+path segments. Tobaru reverses this mapping for backend `Location` paths that
+match the replacement prefix on a path boundary. A redirect such as
+`//other.example/x` names a host and stays unchanged, even with `replacement_path: /`.
 
 Backend reuse is local to a client connection and the selected HTTP action.
 Changing Host/header rules to select another action opens a different backend
@@ -110,7 +112,7 @@ http_action:
 
 ## close
 
-Immediately closes the connection.
+Closes HTTP/1 without a response. On HTTP/2 it resets the stream. See [unanswered streams](/http/http2/#unanswered-streams).
 
 ```yaml
 http_action:

@@ -68,7 +68,7 @@ panicking; accept failures must leave the process running and recover after
 file descriptors are released.
 
 The HTTP/2 test additionally requires `openssl` for ephemeral certificates. Its
-independent Node HTTP/2 peers cover default plaintext H1/H2 detection, protocol
+independent Node HTTP/2 peers cover opt-in plaintext H1/H2 detection, protocol
 allowlists, derived and explicit TLS ALPN (including empty/null lists), competing
 TLS targets selected by source IP/SNI/ALPN, optional-TLS read-ahead replay,
 no-ALPN H1 fallback, rejection of invalid prefaces without fallback, H2-to-H1 and

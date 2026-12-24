@@ -140,17 +140,23 @@ enum ResponseState {
 }
 
 #[derive(Clone)]
-pub(super) struct H2Response(Arc<Mutex<ResponseState>>);
+pub(super) struct H2Response {
+    state: Arc<Mutex<ResponseState>>,
+    answered: Arc<super::AtomicBool>,
+}
 
 impl H2Response {
-    pub fn new(response: h2::server::SendResponse<Bytes>) -> Self {
-        Self(Arc::new(Mutex::new(ResponseState::Head(response))))
-    }
-    pub fn final_sent(&self) -> bool {
-        !matches!(*self.0.lock(), ResponseState::Head(_))
+    pub fn new(
+        response: h2::server::SendResponse<Bytes>,
+        answered: Arc<super::AtomicBool>,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ResponseState::Head(response))),
+            answered,
+        }
     }
     pub fn reset(&self, reason: h2::Reason) {
-        match &mut *self.0.lock() {
+        match &mut *self.state.lock() {
             ResponseState::Head(head) => head.send_reset(reason),
             ResponseState::Body { stream, .. } => {
                 stream.reserve_capacity(0);
@@ -159,7 +165,7 @@ impl H2Response {
         }
     }
     pub async fn cancelled(&self) -> io::Result<()> {
-        poll_fn(|cx| match &mut *self.0.lock() {
+        poll_fn(|cx| match &mut *self.state.lock() {
             ResponseState::Head(head) => head.poll_reset(cx),
             ResponseState::Body { stream, .. } => stream.poll_reset(cx),
         })
@@ -175,7 +181,7 @@ impl H2Response {
 #[async_trait]
 impl Respond for H2Response {
     async fn head(&mut self, response: Response<()>, end: bool) -> io::Result<()> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let ResponseState::Head(head) = &mut *state else {
             return Err(invalid("Response after final head"));
         };
@@ -183,6 +189,7 @@ impl Respond for H2Response {
             return head.send_informational(response).map_err(io_error);
         }
         let body = head.send_response(response, end).map_err(io_error)?;
+        self.answered.store(true, super::Ordering::Release);
         *state = ResponseState::Body {
             stream: body,
             finished: end,
@@ -197,7 +204,7 @@ impl SendBody for H2Response {
         while !data.is_empty() {
             let requested = data.len().min(CHUNK_SIZE);
             poll_fn(|cx| {
-                let mut state = self.0.lock();
+                let mut state = self.state.lock();
                 let ResponseState::Body {
                     stream: send,
                     finished: false,
@@ -228,7 +235,7 @@ impl SendBody for H2Response {
         Ok(())
     }
     async fn trailers(&mut self, trailers: HeaderMap) -> io::Result<()> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let ResponseState::Body {
             stream: send,
             finished,
@@ -244,7 +251,7 @@ impl SendBody for H2Response {
         Ok(())
     }
     async fn finish(&mut self) -> io::Result<()> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if let ResponseState::Body {
             stream: send,
             finished,

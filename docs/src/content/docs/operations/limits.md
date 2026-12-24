@@ -113,9 +113,9 @@ behavior is unchanged. There is no added graceful signal-shutdown facility.
 Use `RUST_LOG=info` for agent registration/reconnect and reload diagnostics. Channel
 failures require `RUST_LOG=debug` and a debug-enabled build, such as `cargo build`.
 Release binaries compile out these debug messages regardless of `RUST_LOG`.
-A connected agent is not an origin health check. Existing HTTP
-failure behavior remains: H1 paths may close a connection while H2-related paths can
-produce gateway errors. There is no automatic fallback to another destination.
+A connected agent is not an origin health check. Failures before a response
+close HTTP/1 or reset the HTTP/2 stream. There is no automatic fallback to
+another destination.
 
 ## HTTP and TLS Timeouts
 

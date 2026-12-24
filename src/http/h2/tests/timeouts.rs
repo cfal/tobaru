@@ -429,6 +429,9 @@ async fn explicit_header_budget_expires_during_expect_and_interim_responses() {
             status
         );
         elapse(3).await;
-        assert_eq!(response.await.unwrap().status(), 502);
+        assert_eq!(
+            response.await.unwrap_err().reason(),
+            Some(h2::Reason::INTERNAL_ERROR)
+        );
     }
 }

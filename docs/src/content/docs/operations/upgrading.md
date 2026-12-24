@@ -21,6 +21,11 @@ passthrough still forwards the client's own handshake unchanged.
 
 ## HTTP/2 interoperability
 
+HTTP targets still default to HTTP/1. If your 0.9.6 configuration lists `h2`
+in `server_tls.alpn_protocols`, enable it with `http_protocols: [http1, http2]`
+or remove `h2` before upgrading. Otherwise configuration validation fails.
+Explicit `[http1]` derives HTTP/1.1 ALPN when the TLS list is omitted.
+
 Tobaru now accepts mixed-case `:scheme` values for HTTP and HTTPS and forwards
 them in lowercase. Peers must send valid field names: a double quote in an
 HTTP/2 field name is now rejected rather than forwarded. Configured UTF-8

@@ -37,10 +37,7 @@ fn runtime(
     reload: Option<watch::Receiver<()>>,
 ) -> HttpTargetData {
     HttpTargetData {
-        http_protocols: crate::config::HttpProtocols {
-            http1: true,
-            http2: true,
-        },
+        http_protocols: crate::config::HttpProtocols::BOTH,
         path_configs: radix_trie::Trie::new(),
         default_http_action: action,
         http_timeouts: HttpTimeouts::default(),
@@ -505,6 +502,16 @@ async fn reset_cancels_backend_and_keeps_sibling_alive() {
             }],
         );
         let (mut client, _driver, _server) = configured_frontend(http).await;
+        let (warm, _) = client
+            .send_request(
+                Request::builder()
+                    .uri("http://example.test/")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(warm.await.unwrap().status(), 200);
         let (response, mut send) = client
             .send_request(
                 Request::builder()
@@ -554,6 +561,13 @@ async fn blocked_response_does_not_starve_sibling() {
                 ),
             }],
         );
+        http.path_configs.insert(
+            "/miss".into(),
+            vec![crate::tcp::TargetHttpPathData {
+                required_request_headers: Default::default(),
+                http_action: action(json!("close")),
+            }],
+        );
         let (mut client, _driver, _server) = configured_frontend(http).await;
         let (slow, _unfinished_upload) = client
             .send_request(
@@ -571,6 +585,25 @@ async fn blocked_response_does_not_starve_sibling() {
         assert!(tokio::time::timeout(Duration::from_millis(30), slow.data())
             .await
             .is_err());
+        for _ in 0..80 {
+            let (miss, mut upload) = client
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("http://example.test/miss")
+                        .body(())
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+            upload
+                .send_data(Bytes::from_static(b"body"), false)
+                .unwrap();
+            assert_eq!(
+                miss.await.unwrap_err().reason(),
+                Some(h2::Reason::INTERNAL_ERROR)
+            );
+        }
         let (fast, _) = client
             .send_request(
                 Request::builder()
@@ -675,6 +708,16 @@ async fn request_validation_is_stream_local() {
             json!({"type":"serve-message", "status_code":200, "content":"ok"}),
         ))
         .await;
+        let (warm, _) = client
+            .send_request(
+                Request::builder()
+                    .uri("http://example.test/")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(warm.await.unwrap().status(), 200);
         for host in ["different.test", "example.test:bad"] {
             let (response, _) = client
                 .send_request(
@@ -686,7 +729,10 @@ async fn request_validation_is_stream_local() {
                     true,
                 )
                 .unwrap();
-            assert_eq!(response.await.unwrap().status(), 400);
+            assert_eq!(
+                response.await.unwrap_err().reason(),
+                Some(h2::Reason::PROTOCOL_ERROR)
+            );
         }
         let (response, _) = client
             .send_request(
@@ -698,7 +744,10 @@ async fn request_validation_is_stream_local() {
                 true,
             )
             .unwrap();
-        assert_eq!(response.await.unwrap().status(), 501);
+        assert_eq!(
+            response.await.unwrap_err().reason(),
+            Some(h2::Reason::PROTOCOL_ERROR)
+        );
         let (response, _) = client
             .send_request(
                 Request::builder()
@@ -763,7 +812,10 @@ async fn backend_push_is_disabled_and_violations_fail_the_exchange() {
             )
             .unwrap();
         assert!(settings.await.unwrap());
-        assert_eq!(response.await.unwrap().status(), 502);
+        assert_eq!(
+            response.await.unwrap_err().reason(),
+            Some(h2::Reason::INTERNAL_ERROR)
+        );
     })
     .await;
 }
@@ -804,12 +856,16 @@ async fn goaway_drains_accepted_streams_without_replay() {
                     true,
                 )
                 .unwrap();
-            let response = response.await.unwrap();
-            if response.status() == 200 {
+            let response = response.await;
+            if let Ok(response) = response {
+                assert_eq!(response.status(), 200);
                 assert_eq!(collect(response.into_body()).await.0, b"accepted");
                 completed += 1;
             } else {
-                assert_eq!(response.status(), 502);
+                assert_eq!(
+                    response.unwrap_err().reason(),
+                    Some(h2::Reason::INTERNAL_ERROR)
+                );
             }
             if completed == 2 {
                 break;
@@ -842,12 +898,31 @@ async fn backend_admission_is_bounded_and_recovers_after_reset() {
             max_backend_connections: 1.try_into().unwrap(),
             ..Default::default()
         };
-        let (mut client, _driver, _server) = configured_frontend(runtime(
-            action(json!({"type":"forward", "location":addr.to_string()})),
+        let mut http = runtime(
+            action(json!({"type":"forward","location":addr.to_string()})),
             config,
             None,
-        ))
-        .await;
+        );
+        http.path_configs.insert(
+            "/warm".into(),
+            vec![crate::tcp::TargetHttpPathData {
+                required_request_headers: Default::default(),
+                http_action: action(
+                    json!({"type":"serve-message","status_code":200,"content":"ok"}),
+                ),
+            }],
+        );
+        let (mut client, _driver, _server) = configured_frontend(http).await;
+        let (warm, _) = client
+            .send_request(
+                Request::builder()
+                    .uri("http://example.test/warm")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(warm.await.unwrap().status(), 200);
         let request = || {
             Request::builder()
                 .uri("http://example.test/")
@@ -857,39 +932,24 @@ async fn backend_admission_is_bounded_and_recovers_after_reset() {
         let (first, mut cancel) = client.send_request(request(), true).unwrap();
         accept.await.unwrap();
         let (overloaded, _) = client.send_request(request(), true).unwrap();
-        assert_eq!(overloaded.await.unwrap().status(), 503);
+        assert_eq!(
+            overloaded.await.unwrap_err().reason(),
+            Some(h2::Reason::INTERNAL_ERROR)
+        );
         cancel.send_reset(h2::Reason::CANCEL);
         drop(first);
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let (response, _) = client.send_request(request(), true).unwrap();
-            let response = response.await.unwrap();
-            if response.status() == 200 {
-                return;
+            match response.await {
+                Ok(response) => {
+                    assert_eq!(response.status(), 200);
+                    return;
+                }
+                Err(e) => assert_eq!(e.reason(), Some(h2::Reason::INTERNAL_ERROR)),
             }
-            assert_eq!(response.status(), 503);
         }
         panic!("backend permit was not released");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn literal_close_terminates_the_frontend_connection() {
-    checked(async {
-        let (mut client, _driver, mut server) = frontend(action(json!("close"))).await;
-        let (response, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
-            .unwrap();
-        assert!(response.await.is_err());
-        assert!((&mut server.0).await.unwrap().is_ok());
-        assert!(client.ready().await.is_err());
     })
     .await;
 }
@@ -1065,6 +1125,16 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
             }],
         );
         let (mut client, _driver, _server) = configured_frontend(http).await;
+        let (warm, _) = client
+            .send_request(
+                Request::builder()
+                    .uri("http://example.test/")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(warm.await.unwrap().status(), 200);
         for include_other in [false, true] {
             for values in [
                 ["wrong", "secret"],
@@ -1081,9 +1151,10 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
                 let (response, _) = client
                     .send_request(request.body(()).unwrap(), true)
                     .unwrap();
-                let response = response.await.unwrap();
-                assert_eq!(response.status(), 502);
-                assert!(collect(response.into_body()).await.0.is_empty());
+                assert_eq!(
+                    response.await.unwrap_err().reason(),
+                    Some(h2::Reason::INTERNAL_ERROR)
+                );
             }
         }
         assert!(
@@ -1243,14 +1314,14 @@ async fn cold_connect_waiters_share_an_absolute_setup_deadline() {
             responses.push(client.send_request(Request::builder().uri("http://example.test/").body(()).unwrap(), true).unwrap().0);
         }
         tokio::time::timeout(Duration::from_secs(3), async {
-            for response in responses { assert_eq!(response.await.unwrap().status(), 502); }
+            for response in responses { assert_eq!(response.await.unwrap_err().reason(), Some(h2::Reason::INTERNAL_ERROR)); }
         }).await.expect("slot waiters exceeded their connect deadline");
         assert!(start.elapsed() < Duration::from_secs(3));
     }).await;
 }
 
 #[tokio::test]
-async fn h1_overload_response_advertises_close() {
+async fn h1_overload_writes_nothing() {
     let mut context = Context::testing();
     context.backends = Arc::new(Semaphore::new(0));
     let action =
@@ -1262,7 +1333,7 @@ async fn h1_overload_response_advertises_close() {
         crate::http::bridge::Framing::Empty,
         65536,
     );
-    assert!(!exchange::forward(
+    assert!(exchange::forward(
         &context,
         exchange::Plan {
             action: &action,
@@ -1278,8 +1349,41 @@ async fn h1_overload_response_advertises_close() {
         false
     )
     .await
-    .unwrap());
-    let wire = String::from_utf8(output.body.io).unwrap();
-    assert!(wire.starts_with("HTTP/1.1 503"));
-    assert!(wire.contains("connection: close\r\n"));
+    .is_err());
+    assert!(output.body.io.is_empty());
+}
+
+#[test]
+fn redirect_requires_path_boundary() {
+    for (base_path, prefix, input, expected) in [
+        (
+            "/public",
+            "/internal",
+            "/internal-other/x",
+            "/internal-other/x",
+        ),
+        ("/public", "/internal", "/internal/x", "/public/x"),
+        ("/public", "/", "//other.example/x", "//other.example/x"),
+        ("/public", "/", "/next", "/public/next"),
+        (
+            "/",
+            "/internal",
+            "/internal//other.example/x/",
+            "/other.example/x/",
+        ),
+    ] {
+        let action =
+            action(json!({"type":"forward","location":"localhost:80","replacement_path":prefix}));
+        let plan = exchange::Plan {
+            action: &action,
+            base_path,
+            request_id: "test",
+        };
+        let mut response = Response::builder()
+            .header("location", input)
+            .body(())
+            .unwrap();
+        plan.response(&mut response, 8192).unwrap();
+        assert_eq!(response.headers()["location"], expected);
+    }
 }
