@@ -94,6 +94,9 @@ try {
     default_http_action: { type: 'serve-message', status_code: 200, content: 'http-shadow' },
   };
 
+  const deadPort = await freePort();
+  const deadRaw = await listener([raw(deadPort)]);
+  const deadPass = await listener([{ ...pass('dead.example'), location: `127.0.0.1:${deadPort}` }]);
   const mainPort = await listener([
     raw(), pass('specific.example', ['h2']), terminate('secure.example'),
   ]);
@@ -113,6 +116,7 @@ try {
   ]);
   const modeTiePort = await listener([terminate('secure.example'), pass('secure.example')]);
   const rawTiePort = await listener([raw(plainPort, '127.0.0.1/32'), raw(rawPort, '127.0.0.1/32')]);
+  const halfClosePort = await listener([raw(plainPort), pass('specific.example')]);
   const malformedPort = await listener([raw(fallbackPort), pass('specific.example')]);
   const optionalPort = await listener([{
     ...terminate('secure.example', { optional: true }), location: `127.0.0.1:${fallbackPort}`,
@@ -175,6 +179,9 @@ try {
     socket.setTimeout(1000, () => socket.destroy(new Error('raw route waited for ClientHello')));
     assert.equal(await response(socket), 'plain');
   }
+  const halfClosed = track(net.connect(halfClosePort, '127.0.0.1'));
+  halfClosed.end();
+  assert.equal(await response(halfClosed), 'plain', 'empty half-close must reach the raw fallback');
   const httpSocket = track(net.connect(httpShadowPort, '127.0.0.1'));
   httpSocket.write('GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
   assert.match(await response(httpSocket), /http-shadow/);
@@ -189,10 +196,38 @@ try {
   assert.equal(fallbackFirstBytes.length, beforeOptional + 1);
   assert.equal(fallbackFirstBytes.at(-1), 0x16, 'optional raw target did not receive the unmatched ClientHello');
   const before = rawConnections;
-  await assert.rejects(tlsResponse(authPort, 'secure.example'));
+  const failedTls = track(tls.connect({ host: '127.0.0.1', port: authPort, servername: 'secure.example', rejectUnauthorized: false }));
+  await once(failedTls, 'connect', { signal });
+  const failedTlsClient = `127.0.0.1:${failedTls.localPort}`;
+  await assert.rejects(response(failedTls));
   await delay(50, undefined, { signal });
   assert.equal(rawConnections, before, 'failed client authentication reached raw fallback');
 
+  assert.equal(await response(track(net.connect(deadRaw, '127.0.0.1'))), '');
+  await tlsResponse(deadPass, 'dead.example').then(body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
+  const reset = track(net.connect(deadPass, '127.0.0.1'));
+  await once(reset, 'connect', { signal });
+  const resetClient = `127.0.0.1:${reset.localPort}`;
+  reset.resetAndDestroy();
+  await once(reset, 'close', { signal });
+  await tlsResponse(deadPass, 'unmatched.example', ['h2', 'test-protocol\n' + 'a'.repeat(200)]).then(
+    body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
+  await tlsResponse(deadPass, 'no-alpn.example').then(
+    body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
+  const warning = `cannot reach 127.0.0.1:${deadPort}:`;
+  for (let n = 0; n < 100 && (logs.split(warning).length < 3 || !logs.includes('unmatched.example') || !logs.includes('no-alpn.example')); n++) await delay(10, undefined, { signal });
+  const failures = logs.split('\n').filter(line => line.includes(warning));
+  assert.equal(failures.length, 2);
+  for (const line of failures) assert.match(line, / WARN .*127\.0\.0\.1:\d+ /);
+  assert.equal(logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(resetClient)).length, 0);
+  const failedTlsLines = logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(failedTlsClient));
+  assert.equal(failedTlsLines.length, 1);
+  assert.match(failedTlsLines[0], / INFO .*TLS handshake failed:/);
+  assert.match(logs, / INFO .*no matching TLS target for SNI: no-alpn\.example, ALPN: -$/m);
+  const unmatched = logs.split('\n').find(line => line.includes('unmatched.example'));
+  assert.match(unmatched, / INFO .*no matching TLS target for SNI: unmatched\.example, ALPN: h2, test-protocol\\na+$/);
+  assert.equal(unmatched.slice(unmatched.indexOf('SNI:')).length, 200);
+  assert.doesNotMatch(logs, / ERROR /);
   console.log('TCP routing smoke passed: raw TLS fallback, specific routes, competing catch-alls, IP/SNI/ALPN precedence, mixed-family catch-alls, absent SNI/ALPN, wildcard fallback, HTTP isolation, server-first raw overrides, optional TLS migration, byte replay, and terminal authentication failure.');
 } catch (error) {
   console.error(logs);

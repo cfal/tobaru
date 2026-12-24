@@ -1,6 +1,5 @@
-use crate::http::message::{
-    invalid, io_error, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE,
-};
+use super::h2_error;
+use crate::http::message::{invalid, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, Response};
@@ -37,11 +36,11 @@ impl ReceiveBody for H2Body {
         }
         if !self.data_done {
             if let Some(data) = self.stream.data().await {
-                return Ok(Some(BodyFrame::Data(data.map_err(io_error)?)));
+                return Ok(Some(BodyFrame::Data(data.map_err(h2_error)?)));
             }
             self.data_done = true;
         }
-        let trailers = self.stream.trailers().await.map_err(io_error)?;
+        let trailers = self.stream.trailers().await.map_err(h2_error)?;
         self.finished = true;
         Ok(trailers.map(BodyFrame::Trailers))
     }
@@ -49,7 +48,7 @@ impl ReceiveBody for H2Body {
         self.stream
             .flow_control()
             .release_capacity(bytes)
-            .map_err(io_error)
+            .map_err(h2_error)
     }
 }
 
@@ -88,14 +87,14 @@ async fn send_data(
                 }
                 match send.poll_capacity(cx) {
                     Poll::Ready(Some(Ok(0))) | Poll::Pending => Poll::Pending,
-                    Poll::Ready(Some(result)) => Poll::Ready(result.map_err(io_error)),
+                    Poll::Ready(Some(result)) => Poll::Ready(result.map_err(h2_error)),
                     Poll::Ready(None) => Poll::Ready(Err(invalid("HTTP/2 send stream closed"))),
                 }
             }),
         )
         .await?;
         let n = capacity.min(data.len()).min(CHUNK_SIZE);
-        send.send_data(data.split_to(n), false).map_err(io_error)?;
+        send.send_data(data.split_to(n), false).map_err(h2_error)?;
     }
     send.reserve_capacity(0);
     Ok(())
@@ -107,7 +106,7 @@ impl SendBody for H2Send {
         send_data(&mut self.stream, data, self.timeout).await
     }
     async fn trailers(&mut self, trailers: HeaderMap) -> io::Result<()> {
-        self.stream.send_trailers(trailers).map_err(io_error)?;
+        self.stream.send_trailers(trailers).map_err(h2_error)?;
         self.finished = true;
         Ok(())
     }
@@ -115,7 +114,7 @@ impl SendBody for H2Send {
         if !self.finished {
             self.stream
                 .send_data(Bytes::new(), true)
-                .map_err(io_error)?;
+                .map_err(h2_error)?;
             self.finished = true;
         }
         Ok(())
@@ -155,6 +154,9 @@ impl H2Response {
             answered,
         }
     }
+    pub fn started(&self) -> bool {
+        matches!(*self.state.lock(), ResponseState::Body { .. })
+    }
     pub fn reset(&self, reason: h2::Reason) {
         match &mut *self.state.lock() {
             ResponseState::Head(head) => head.send_reset(reason),
@@ -170,7 +172,7 @@ impl H2Response {
             ResponseState::Body { stream, .. } => stream.poll_reset(cx),
         })
         .await
-        .map_err(io_error)?;
+        .map_err(h2_error)?;
         Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "Frontend reset HTTP/2 stream",
@@ -186,9 +188,9 @@ impl Respond for H2Response {
             return Err(invalid("Response after final head"));
         };
         if response.status().is_informational() {
-            return head.send_informational(response).map_err(io_error);
+            return head.send_informational(response).map_err(h2_error);
         }
-        let body = head.send_response(response, end).map_err(io_error)?;
+        let body = head.send_response(response, end).map_err(h2_error)?;
         self.answered.store(true, super::Ordering::Release);
         *state = ResponseState::Body {
             stream: body,
@@ -219,14 +221,14 @@ impl SendBody for H2Response {
                     match send.poll_capacity(cx) {
                         Poll::Pending | Poll::Ready(Some(Ok(0))) => return Poll::Pending,
                         Poll::Ready(Some(Ok(n))) => n,
-                        Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(io_error(error))),
+                        Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(h2_error(error))),
                         Poll::Ready(None) => {
                             return Poll::Ready(Err(invalid("HTTP/2 stream closed")))
                         }
                     }
                 };
                 let n = capacity.min(requested);
-                let result = send.send_data(data.split_to(n), false).map_err(io_error);
+                let result = send.send_data(data.split_to(n), false).map_err(h2_error);
                 send.reserve_capacity(0);
                 Poll::Ready(result)
             })
@@ -246,7 +248,7 @@ impl SendBody for H2Response {
         if *finished {
             return Err(invalid("Trailers after response completion"));
         }
-        send.send_trailers(trailers).map_err(io_error)?;
+        send.send_trailers(trailers).map_err(h2_error)?;
         *finished = true;
         Ok(())
     }
@@ -258,7 +260,7 @@ impl SendBody for H2Response {
         } = &mut *state
         {
             if !*finished {
-                send.send_data(Bytes::new(), true).map_err(io_error)?;
+                send.send_data(Bytes::new(), true).map_err(h2_error)?;
                 *finished = true;
             }
         }

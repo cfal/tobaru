@@ -1,3 +1,4 @@
+mod access;
 mod body;
 mod body_io;
 mod bridge;
@@ -25,7 +26,7 @@ mod test_io;
 #[cfg(test)]
 mod timeout_tests;
 
-use log::info;
+use access::Access;
 use radix_trie::Trie;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,6 +39,10 @@ use crate::tokio_util::with_timeout;
 use header_map::HeaderMap;
 use routing::find_matching_action;
 
+pub(crate) fn log_incomplete_request(addr: &std::net::SocketAddr, error: &std::io::Error) {
+    Access::default().finish(addr, false, Some(error));
+}
+
 struct CachedTarget<'a> {
     action: &'a TargetHttpActionData,
     stream: Box<dyn AsyncStream>,
@@ -45,6 +50,7 @@ struct CachedTarget<'a> {
 }
 
 struct Session<'a> {
+    access: Access,
     h2: h2::Context,
     tls: bool,
     stream: ResponseStream,
@@ -122,6 +128,7 @@ impl<'a> Session<'a> {
         &mut self,
         keepalive: bool,
     ) -> std::io::Result<http_parser::ParsedHttpData> {
+        self.access = Access::default();
         let mut reader = self
             .reader
             .take()
@@ -146,7 +153,11 @@ impl<'a> Session<'a> {
                     .request_header_timeout_secs
                     .resolve(std::num::NonZeroU64::new(10)),
                 "HTTP request headers",
-                http_parser::ParsedHttpData::parse(&mut self.stream, reader),
+                http_parser::ParsedHttpData::parse_request(
+                    &mut self.stream,
+                    reader,
+                    &mut self.access,
+                ),
             )
             .await
         };
@@ -172,11 +183,7 @@ impl<'a> Session<'a> {
     async fn dispatch(&mut self, request: Request<'a>) -> std::io::Result<Outcome> {
         match request.action {
             TargetHttpActionData::CloseConnection => {
-                info!(
-                    "[http] {} {} [close]",
-                    request.verb,
-                    string_util::log_path(&request.path)
-                );
+                self.access.outcome = "close".into();
                 Ok(Outcome::Close)
             }
             TargetHttpActionData::ServeMessage { .. } => self.serve_message(request).await,
@@ -217,6 +224,7 @@ pub async fn handle_http_stream_with_tls(
     tls: bool,
 ) -> std::io::Result<()> {
     let mut session = Session {
+        access: Access::default(),
         h2: h2::Context::new(*addr, tcp_nodelay, tcp_keepalive, http),
         tls,
         stream: ResponseStream::new(stream),
@@ -240,14 +248,31 @@ pub async fn handle_http_stream_with_tls(
                 session.stream.flush().await?;
             }
             session.stream.started = false;
-            let data = session.read_request(iteration > 1).await?;
-            let request = Request::new(
-                data,
-                format!("{}#{}", stream_id, iteration),
-                &http.path_configs,
-                &http.default_http_action,
-            )?;
-            match session.dispatch(request).await? {
+            let data = match session.read_request(iteration > 1).await {
+                Ok(data) => data,
+                Err(error) if !session.access.received && crate::tcp::idle_end(&error) => {
+                    log::debug!("[http] {addr} idle connection ended");
+                    break;
+                }
+                Err(error) => {
+                    session.access.finish(addr, false, Some(&error));
+                    return Err(crate::tcp::reported(error));
+                }
+            };
+            let result = async {
+                let request = Request::new(
+                    data,
+                    format!("{}#{}", stream_id, iteration),
+                    &http.path_configs,
+                    &http.default_http_action,
+                )?;
+                session.dispatch(request).await
+            }
+            .await;
+            session
+                .access
+                .finish(addr, session.stream.started, result.as_ref().err());
+            match result.map_err(crate::tcp::reported)? {
                 Outcome::Continue => {}
                 Outcome::Close => break,
                 Outcome::Tunnel(mut target, target_reader) => {

@@ -3,15 +3,20 @@ use std::collections::HashMap;
 use super::string_util::{path_prefix_matches, update_base_path};
 use crate::config::HttpHeaderPatch;
 
+// Browsers ignore tabs and treat a backslash like a slash in the authority prefix.
+fn names_host(value: &str) -> bool {
+    value
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.trim_start_matches('\t').starts_with(['/', '\\']))
+}
+
 pub(super) fn rewrite_location(value: &str, prefix: &str, base_path: &str) -> Option<String> {
-    // A leading double slash introduces an authority, even when the backend prefix is root.
-    if value.starts_with("//") || !path_prefix_matches(value, prefix) {
+    if names_host(value) || !path_prefix_matches(value, prefix) {
         return None;
     }
     let mut rewritten = update_base_path(value, prefix, base_path);
-    // A path rewrite must not introduce an authority either.
-    if rewritten.starts_with("//") {
-        let slashes = rewritten.len() - rewritten.trim_start_matches('/').len();
+    if names_host(&rewritten) {
+        let slashes = rewritten.len() - rewritten.trim_start_matches(['/', '\\', '\t']).len();
         rewritten.drain(1..slashes);
     }
     Some(rewritten)
@@ -179,6 +184,11 @@ mod tests {
         use super::HeaderMap;
         for (location, expected) in [
             ("//other.example/x", "//other.example/x"),
+            ("/\\other.example/x", "/\\other.example/x"),
+            ("/\tnext", "/public/\tnext"),
+            ("/\t/other.example", "/\t/other.example"),
+            ("/\t\\other.example", "/\t\\other.example"),
+            ("/\t\t/other.example", "/\t\t/other.example"),
             ("?step=2", "?step=2"),
             ("#section", "#section"),
             ("", ""),
@@ -200,6 +210,8 @@ mod tests {
             ("/public", "/internal?x=1", "/public?x=1"),
             ("/public", "/internal-other", "/internal-other"),
             ("/", "/internal//other.example/x/", "/other.example/x/"),
+            ("/", "/internal/\\other.example/x/", "/other.example/x/"),
+            ("/", "/internal/\t/\\other.example/x/", "/other.example/x/"),
             (
                 "/public",
                 "https://example.com/internal",

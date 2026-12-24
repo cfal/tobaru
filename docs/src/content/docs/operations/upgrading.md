@@ -19,6 +19,13 @@ These preferences are not configurable.
 Certificate verification, pins, and mTLS settings are unchanged. TLS
 passthrough still forwards the client's own handshake unchanged.
 
+## HTTP logs
+
+Review your log filters when upgrading. HTTP/1 and HTTP/2 request lines now
+include the client address before the method, and unanswered requests include
+the reason. Ordinary connection closes no longer produce
+`ERROR ... finished with error` lines.
+
 ## HTTP/2 interoperability
 
 HTTP targets still default to HTTP/1. If your 0.9.6 configuration lists `h2`

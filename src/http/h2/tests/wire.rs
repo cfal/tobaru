@@ -1472,6 +1472,73 @@ fn page_target() -> HttpTargetData {
 }
 
 #[tokio::test]
+async fn abort_before_first_poll_logs_the_accepted_request_once() {
+    checked(async {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut peer = Peer(client);
+        peer.0.write_all(PREFACE).await.unwrap();
+        peer.frame(4, 0, 0, &[]).await;
+        let mut fields = request(&[]);
+        fields[3].1 = b"/abort-before-poll".to_vec();
+        peer.headers(1, &fields, true).await;
+        let mut connection = h2::server::handshake(server).await.unwrap();
+        let (request, response) = connection.accept().await.unwrap().unwrap();
+        let target = Arc::new(TargetData {
+            tcp_nodelay: true,
+            tcp_keepalive: None,
+            action_data: TargetActionData::Http(Box::new(page_target())),
+        });
+        let lines = Arc::new(AtomicUsize::new(0));
+        let count = lines.clone();
+        let previous = log::max_level();
+        env_logger::Builder::new()
+            .filter_module("tobaru::http::access", log::LevelFilter::Info)
+            .format(move |_, record| {
+                if record
+                    .args()
+                    .to_string()
+                    .contains(" POST /abort-before-poll [no answer:")
+                {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .init();
+        let mut tasks = JoinSet::new();
+        spawn_stream(
+            &mut tasks,
+            request,
+            response,
+            Arc::new(Context::testing()),
+            target,
+            Arc::new(AtomicBool::new(false)),
+        );
+        // The current-thread runtime cannot poll the spawned task before this abort.
+        tasks.abort_all();
+        let result = tasks.join_next().await.unwrap();
+        log::set_max_level(previous);
+        assert!(result.unwrap_err().is_cancelled());
+        assert_eq!(lines.load(Ordering::Relaxed), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drain_deadline_does_not_report_an_incomplete_frame() {
+    checked(async {
+        let mut target = page_target();
+        target.http2.drain_timeout_secs = 1.try_into().unwrap();
+        let (mut peer, mut server) = raw_target(target).await;
+        peer.headers(1, &request(&[]), true).await;
+        while peer.read_with_ping_ack(false).await.unwrap().kind != 6 {}
+        // Leaves the PING acknowledgement unfinished until the server closes.
+        peer.0.write_all(&[0, 0, 8, 6, 1]).await.unwrap();
+        (&mut server.0).await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn draining_refuses_an_otherwise_answerable_request() {
     checked(async {
         let (mut peer, _server) = raw_target(page_target()).await;

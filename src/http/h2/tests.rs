@@ -1364,6 +1364,23 @@ fn redirect_requires_path_boundary() {
         ),
         ("/public", "/internal", "/internal/x", "/public/x"),
         ("/public", "/", "//other.example/x", "//other.example/x"),
+        ("/public", "/", "/\\other.example/x", "/\\other.example/x"),
+        ("/public", "/", "/\tnext", "/public/\tnext"),
+        ("/public", "/", "/\t/other.example", "/\t/other.example"),
+        ("/public", "/", "/\t\\other.example", "/\t\\other.example"),
+        ("/public", "/", "/\t\t/other.example", "/\t\t/other.example"),
+        (
+            "/",
+            "/internal",
+            "/internal/\\other.example/x/",
+            "/other.example/x/",
+        ),
+        (
+            "/",
+            "/internal",
+            "/internal/\t/\\other.example/x/",
+            "/other.example/x/",
+        ),
         ("/public", "/", "/next", "/public/next"),
         (
             "/",

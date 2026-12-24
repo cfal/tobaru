@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -668,7 +669,11 @@ pub async fn prepare_tcp_server(
                     process_tls_stream(stream, &addr, ip, ip_targets, &routes).await
                 };
                 if let Err(e) = result {
-                    error!("{} finished with error: {:?}", addr, e);
+                    if let Some(backend) = BackendFailure::get(&e) {
+                        warn!("{addr} {backend}");
+                    } else if !e.get_ref().is_some_and(|error| error.is::<Reported>()) {
+                        log::info!("{addr} connection ended: {}", log_detail(&e));
+                    }
                 } else {
                     debug!("{} finished successfully", addr);
                 }
@@ -891,20 +896,30 @@ async fn process_tls_stream(
                 );
                 return run_buffered_fallback(stream, addr, target, reader).await;
             }
-            return Err(e);
+            if idle_end(&e) && reader.is_empty() {
+                return Ok(());
+            }
+            log::info!("{addr} TLS ClientHello failed: {}", log_detail(&e));
+            return Err(reported(e));
         }
         Err(elapsed) => {
             if let Some(target) = ip_targets.fallback(reader.starts_with_tls()) {
-                warn!(
-                    "TLS ClientHello parse timed out for {}, using fallback target",
-                    addr
-                );
+                if reader.starts_with_tls() {
+                    log::info!("{addr} TLS ClientHello timed out, using fallback target");
+                } else {
+                    debug!("{addr} idle connection, using fallback target");
+                }
                 return run_buffered_fallback(stream, addr, target, reader).await;
             }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("TLS ClientHello parse timed out: {}", elapsed),
-            ));
+            let error = io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("TLS ClientHello parse timed out: {elapsed}"),
+            );
+            if reader.is_empty() {
+                debug!("{addr} idle TLS connection timed out");
+                return Err(reported(error));
+            }
+            return Err(error);
         }
     };
 
@@ -934,7 +949,12 @@ async fn process_tls_stream(
             },
         };
         let (tls_stream, target_data) =
-            handle_terminate_with_parsed(stream, addr, buf, target, tls_config).await?;
+            handle_terminate_with_parsed(stream, addr, buf, target, tls_config)
+                .await
+                .map_err(|error| {
+                    log::info!("{addr} TLS handshake failed: {}", log_detail(&error));
+                    reported(error)
+                })?;
         return run_stream_action_with_protocol(
             tls_stream.io,
             addr,
@@ -947,10 +967,24 @@ async fn process_tls_stream(
     }
 
     // No matching target found
-    Err(std::io::Error::other(format!(
-        "No matching TLS target for {} with SNI: {:?}, ALPN: {:?}",
-        addr, parsed.server_name, parsed.alpn_protocols
-    )))
+    let mut names = format!(
+        "SNI: {}, ALPN: ",
+        parsed.server_name.as_deref().unwrap_or("-")
+    );
+    if parsed.alpn_protocols.is_empty() {
+        names.push('-');
+    }
+    for (index, protocol) in parsed.alpn_protocols.iter().enumerate() {
+        if names.chars().count() >= LOG_DETAIL_LIMIT {
+            break;
+        }
+        if index != 0 {
+            names.push_str(", ");
+        }
+        names.push_str(&String::from_utf8_lossy(protocol));
+    }
+    log::info!("{addr} no matching TLS target for {}", log_detail(names));
+    Err(reported(io::Error::other("No matching TLS target")))
 }
 
 async fn run_stream_action(
@@ -1040,12 +1074,25 @@ async fn run_stream_action_with_protocol(
                     .http_timeouts
                     .request_header_timeout_secs
                     .resolve(Some(http.http2.header_timeout_secs));
-                crate::http::detect::protocol(
+                let detected = crate::http::detect::protocol(
                     &mut source_stream,
                     &mut initial_data,
                     seconds.map(|seconds| Duration::from_secs(seconds.get())),
                 )
-                .await?
+                .await;
+                match detected {
+                    Err(error)
+                        if initial_data.as_ref().is_none_or(Vec::is_empty) && idle_end(&error) =>
+                    {
+                        debug!("{addr} idle HTTP connection ended");
+                        return Err(reported(error));
+                    }
+                    Err(error) => {
+                        crate::http::log_incomplete_request(addr, &error);
+                        return Err(reported(error));
+                    }
+                    Ok(protocol) => protocol,
+                }
             } else if http.http_protocols.http2 {
                 HttpProtocol::Http2
             } else {
@@ -1129,6 +1176,73 @@ async fn maybe_wrap_tls<S: AsyncStream + 'static>(
     }
 }
 
+pub(crate) fn idle_end(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+const LOG_DETAIL_LIMIT: usize = 200;
+
+pub(crate) fn log_detail(value: impl std::fmt::Display) -> String {
+    value
+        .to_string()
+        .escape_debug()
+        .take(LOG_DETAIL_LIMIT)
+        .collect()
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendFailure {
+    location: String,
+    cause: io::Error,
+}
+
+impl BackendFailure {
+    pub(crate) fn at(target: &TargetLocationData, cause: io::Error) -> io::Error {
+        io::Error::new(
+            cause.kind(),
+            Self {
+                location: target.location.to_string(),
+                cause,
+            },
+        )
+    }
+
+    pub(crate) fn get(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for BackendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot reach {}: ", self.location.escape_debug())?;
+        f.write_str(&log_detail(&self.cause))
+    }
+}
+
+impl std::error::Error for BackendFailure {}
+
+// Preserves the result for callers without logging an already reported request again.
+#[derive(Debug)]
+struct Reported(io::Error);
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Reported {}
+
+pub(crate) fn reported(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Reported(error))
+}
+
 pub async fn setup_target_stream(
     addr: &std::net::SocketAddr,
     target_location: &TargetLocationData,
@@ -1137,7 +1251,8 @@ pub async fn setup_target_stream(
 ) -> std::io::Result<Box<dyn AsyncStream>> {
     Ok(
         setup_http_target_stream(addr, target_location, tcp_nodelay, tcp_keepalive)
-            .await?
+            .await
+            .map_err(|error| BackendFailure::at(target_location, error))?
             .io,
     )
 }

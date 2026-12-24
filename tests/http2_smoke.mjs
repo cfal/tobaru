@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import http2 from 'node:http2';
 import net from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
@@ -209,7 +210,7 @@ try {
   const certPath = join(directory, 'cert.pem');
   const generated = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
     '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=localhost',
-    '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
+    '-addext', 'basicConstraints=CA:FALSE', '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
   assert.equal(generated.status, 0, generated.stderr);
   const cert = readFileSync(certPath);
   const key = readFileSync(keyPath);
@@ -312,6 +313,38 @@ try {
   await listen(unixBackend, unixPath);
   const tlsPort = await port();
   const clearPort = await port();
+  let markPending;
+  const pending = new Promise(resolve => { markPending = resolve; });
+  const stalledPort = await listen(net.createServer(socket => {
+    socket.once('data', () => markPending());
+  }));
+  const closingPort = await listen(net.createServer(socket => {
+    socket.on('error', () => {});
+    socket.write(Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]));
+    // Waits for HEADERS before rejecting the request with last stream ID zero.
+    let wire = Buffer.alloc(0);
+    let offset = 24;
+    socket.on('data', function readFrames(bytes) {
+      wire = Buffer.concat([wire, bytes]);
+      while (offset + 9 <= wire.length) {
+        if (wire[offset + 3] === 1) {
+          socket.off('data', readFrames);
+          const marker = Buffer.from('backend-marker');
+          const goaway = Buffer.alloc(17);
+          goaway[2] = 8 + marker.length;
+          goaway[3] = 7;
+          goaway.writeUInt32BE(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM, 13);
+          socket.end(Buffer.concat([goaway, marker]));
+          return;
+        }
+        offset += 9 + wire.readUIntBE(offset, 3);
+      }
+    });
+  }));
+  const brokenPort = await listen(net.createServer(socket => {
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx'));
+  }));
+  const deadAddress = `127.0.0.1:${await port()}`;
   const authPort = await port();
   const defaultPort = await port();
   const autoPort = await port();
@@ -345,7 +378,18 @@ try {
     { address: `0.0.0.0:${clearPort}`, transport: 'tcp', target: {
       allowlist: '127.0.0.1/32',
       http_protocols: ['http1', 'http2'],
+      http2: { max_backend_connections: 1, header_timeout_secs: 1 },
       default_http_action: { type: 'serve-message', status_code: 200, content: 'clear h2' },
+      http_paths: {
+        '/log-goaway/': { http_action: { type: 'forward', upstream_protocol: 'http2', location: `127.0.0.1:${closingPort}` } },
+        '/log-stalled/': { http_action: { type: 'forward', location: `127.0.0.1:${stalledPort}` } },
+        '/log-repeat/': { required_request_headers: { 'x-key': 'secret' }, http_action: 'close' },
+        '/log-close/': { http_action: 'close' },
+        '/log-dead/': { http_action: { type: 'forward', location: deadAddress } },
+        '/log-dead-h2/': { http_action: { type: 'forward', location: deadAddress, upstream_protocol: 'http2' } },
+        '/log-patch/': { http_action: { type: 'forward', location: `127.0.0.1:${brokenPort}`, response_header_patch: { remove_headers: ['content-length'] } } },
+        '/log-partial/': { http_action: { type: 'forward', location: `127.0.0.1:${brokenPort}` } },
+      },
     } },
     { address: `0.0.0.0:${authPort}`, transport: 'tcp', target: {
       allowlist: '127.0.0.1/32',
@@ -439,6 +483,123 @@ try {
   for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'PRINT']) {
     assert.equal(await clearH1Get(clearPort, method), 'clear h2');
   }
+  const idle = tlsConnect({ host: '127.0.0.1', port: tlsPort, servername: 'localhost', ALPNProtocols: ['h2'], rejectUnauthorized: false, signal });
+  await once(idle, 'secureConnect', { signal });
+  const idleClient = `127.0.0.1:${idle.localPort}`;
+  idle.resume();
+  idle.end();
+  await once(idle, 'close', { signal });
+  const outcomes = [
+    ['ok', 'INFO', 'serve message: 200'],
+    ['close', 'INFO', 'close'],
+    ['malformed', 'INFO', 'no answer:'],
+    ['repeat', 'INFO', 'no answer: Multiple fields for required request header: x-key'],
+    ['dead', 'WARN', `no answer: cannot reach ${deadAddress}:`],
+    ['dead-h2', 'WARN', `no answer: cannot reach ${deadAddress}:`],
+    ['partial', 'INFO', 'response failed after start:'],
+  ];
+  const patch = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+  patch.end('GET /log-patch/ HTTP/1.1\r\nHost: example.test\r\n\r\n');
+  for await (const chunk of patch) assert.fail(chunk.toString());
+  const expected = [{ path: '/log-patch/', level: 'INFO', outcome: 'no answer: Response header patch changes body framing]' }];
+  for (const [name, level, outcome] of outcomes) {
+    for (const protocol of ['h1', 'h2']) {
+      const path = `/log-${name}/${protocol}`;
+      const url = `${path}?q=secret-query-value`;
+      const malformed = name === 'malformed';
+      const repeat = name === 'repeat';
+      if (protocol === 'h1') {
+        const socket = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+        let extra = malformed ? 'Host: secret-header-value\r\n' : '';
+        if (repeat) extra = 'X-Key: secret-header-value\r\nX-Key: secret-header-value\r\n';
+        socket.write(`GET ${url} HTTP/1.1\r\nHost: example.test\r\n${extra}Connection: close\r\n\r\n`);
+        const chunks = [];
+        for await (const chunk of socket) chunks.push(chunk);
+        if (name === 'ok' || name === 'partial') assert.match(Buffer.concat(chunks).toString(), /HTTP\/1.1 200/);
+        else assert.equal(chunks.length, 0);
+      } else {
+        const headers = malformed ? { ':authority': 'example.test', host: 'secret-header-value' } : {};
+        if (repeat) headers['x-key'] = ['secret-header-value', 'secret-header-value'];
+        const result = get(clear, url, 'GET', headers);
+        if (name === 'ok') assert.equal((await result).body, 'clear h2');
+        else await assert.rejects(result);
+      }
+      expected.push({ path, level, outcome });
+    }
+  }
+  const preface = Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0])]);
+  async function rawH2(frame, timeout = false) {
+    const socket = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+    await once(socket, 'connect', { signal });
+    const address = `127.0.0.1:${socket.localPort}`;
+    socket.resume();
+    socket.write(Buffer.concat([preface, frame]));
+    if (!timeout) socket.end();
+    await once(socket, 'close', { signal });
+    return address;
+  }
+  // A PING round trip lets the server accept the POST before the truncated DATA frame.
+  const post = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+  await once(post, 'connect', { signal });
+  const postClient = `127.0.0.1:${post.localPort}`;
+  const ping = Buffer.from([0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  const ack = Buffer.from(ping);
+  ack[4] = 1;
+  post.write(Buffer.concat([preface, Buffer.from([0, 0, 6, 1, 4, 0, 0, 0, 1, 0x83, 0x86, 1, 1, 97, 0x84]), ping]));
+  let reply = Buffer.alloc(0);
+  while (!reply.includes(ack)) reply = Buffer.concat([reply, (await once(post, 'data', { signal }))[0]]);
+  post.end(Buffer.from([0, 0, 2, 0, 1, 0, 0, 0, 1, 97]));
+  await once(post, 'close', { signal });
+  const incomplete = [
+    postClient,
+    await rawH2(ping.subarray(0, 10)),
+    await rawH2(Buffer.from([0, 0, 1, 1])),
+    await rawH2(Buffer.from([0, 0, 1, 1, 1, 0, 0, 0, 1, 0x82])),
+    await rawH2(Buffer.from([0, 0, 1, 1]), true),
+  ];
+  // h2 may discard a decoded request on EOF before handing it to tobaru.
+  const pathBytes = Buffer.from('/early-close');
+  const block = Buffer.concat([Buffer.from([0x82, 0x86, 1, 1, 97, 4, pathBytes.length]), pathBytes]);
+  await rawH2(Buffer.concat([Buffer.from([0, 0, block.length, 1, 5, 0, 0, 0, 1]), block]));
+  const leaving = track(http2.connect(`http://127.0.0.1:${clearPort}`));
+  await once(leaving, 'remoteSettings', { signal });
+  const leavingClient = `127.0.0.1:${leaving.socket.localPort}`;
+  leaving.goaway(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM, 0, Buffer.from('frontend-marker'));
+  await assert.rejects(get(clear, '/log-goaway/'));
+  const closedByPeer = 'HTTP/2 connection closed by peer: ENHANCE_YOUR_CALM';
+  expected.push({ path: '/log-goaway/', level: 'INFO', outcome: `no answer: ${closedByPeer}` });
+  const abandoned = track(http2.connect(`http://127.0.0.1:${clearPort}`));
+  const stream = abandoned.request({ ':path': '/log-stalled/' });
+  stream.on('error', () => {});
+  stream.end();
+  await Promise.race([pending, once(signal, 'abort').then(() => signal.throwIfAborted())]);
+  await assert.rejects(get(clear, '/log-dead/limited'));
+  expected.push({ path: '/log-dead/limited', level: 'INFO', outcome: 'no answer: max_backend_connections reached' });
+  abandoned.destroy();
+  expected.push({ path: '/log-stalled/', level: 'INFO', outcome: 'no answer:' });
+  await get(clear, '/log-end');
+  for (let n = 0; n < 100 && (!logs.includes('GET /log-end ') || !logs.includes('GET /log-stalled/ ') || !logs.includes(leavingClient)); n++) await delay(10, undefined, { signal });
+  for (const address of incomplete) {
+    const lines = logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
+    const requests = lines.filter(line => line.includes('[http]'));
+    assert.equal(requests.length, address === postClient ? 1 : 0, lines.join('\n'));
+    if (address === postClient) assert.match(requests[0], / INFO .* POST \/ \[/);
+    const connections = lines.filter(line => line.includes(' connection ended: '));
+    assert.equal(connections.length, 1, lines.join('\n'));
+    assert.match(connections[0], / INFO .*(Incomplete HTTP\/2 frame or header block|bytes remaining on stream)/);
+  }
+  assert(logs.split('\n').filter(line => line.includes(' GET /early-close ')).length <= 1);
+  assert.doesNotMatch(logs, /frontend-marker|backend-marker/);
+  assert(logs.includes(`${leavingClient} connection ended: ${closedByPeer}`));
+  for (const { path, level, outcome } of expected) {
+    const lines = logs.split('\n').filter(line => line.includes(` GET ${path} `));
+    assert.equal(lines.length, 1, path);
+    assert.match(lines[0], /\[http\] 127\.0\.0\.1:\d+ GET /);
+    assert(lines[0].includes(` ${level} `) && lines[0].includes(` [${outcome}`), lines[0]);
+  }
+  assert.match(logs, / WARN .* GET \/untrusted\/ \[no answer: cannot reach .*invalid peer certificate: UnknownIssuer/);
+  assert.doesNotMatch(logs, /secret-query-value|secret-header-value| ERROR /);
+  assert.equal(logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(idleClient)).length, 0, idleClient);
   // The same listener accepts TLS and plaintext; ClientHello read-ahead must replay intact.
   for (const scheme of ['http', 'https']) {
     const automatic = track(http2.connect(`${scheme}://127.0.0.1:${autoPort}`, { rejectUnauthorized: false, servername: 'localhost' }));

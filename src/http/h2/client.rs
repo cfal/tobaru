@@ -1,6 +1,7 @@
+use super::h2_error;
 use super::io::{SectionLease, Sections, TimedIo};
-use crate::http::message::{invalid, io_error, progress};
-use crate::tcp::{setup_http_target_stream, TargetHttpActionData};
+use crate::http::message::{invalid, progress};
+use crate::tcp::{setup_http_target_stream, TargetHttpActionData, TargetLocationData};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -63,19 +64,25 @@ impl Clients {
         end: bool,
         context: &super::Context,
     ) -> io::Result<OpenRequest> {
-        progress(
+        let mut connecting = None;
+        let result = progress(
             context.config.connect_timeout_secs.get(),
-            self.open_inner(action, request, end, context),
+            self.open_inner(action, request, end, context, &mut connecting),
         )
-        .await
+        .await;
+        match (result, connecting) {
+            (Err(error), Some(target)) => Err(crate::tcp::BackendFailure::at(target, error)),
+            (result, _) => result,
+        }
     }
 
-    async fn open_inner(
+    async fn open_inner<'a>(
         &self,
-        action: &TargetHttpActionData,
+        action: &'a TargetHttpActionData,
         request: http::Request<()>,
         end: bool,
         context: &super::Context,
+        connecting: &mut Option<&'a TargetLocationData>,
     ) -> io::Result<OpenRequest> {
         let TargetHttpActionData::Forward {
             id,
@@ -121,11 +128,15 @@ impl Clients {
                     .physical_backends
                     .clone()
                     .try_acquire_owned()
-                    .map_err(io_error)?;
-                let frontend_permit = self.live.clone().try_acquire_owned().map_err(io_error)?;
+                    .map_err(|_| io::Error::other("max_backend_connections reached"))?;
+                let frontend_permit = self.live.clone().try_acquire_owned().map_err(|_| {
+                    io::Error::other("Per-frontend limit of 16 HTTP/2 backend connections reached")
+                })?;
                 let index =
                     next_address_index.fetch_add(1, Ordering::Relaxed) % location_data.len();
                 let location = &location_data[index];
+                // The outer deadline can cancel setup before the inner timeout fires.
+                *connecting = Some(location);
                 let connect = async {
                     let transport = setup_http_target_stream(
                         &context.addr,
@@ -157,7 +168,7 @@ impl Clients {
                         .max_send_buffer_size(16384)
                         .handshake(io)
                         .await
-                        .map_err(io_error)?;
+                        .map_err(h2_error)?;
                     let healthy = Arc::new(AtomicBool::new(true));
                     let flag = healthy.clone();
                     let mut drivers = self.drivers.lock();
@@ -166,7 +177,7 @@ impl Clients {
                         let _permit = permit;
                         let _frontend_permit = frontend_permit;
                         let result = tokio::select! {
-                            result = connection => result.map_err(io_error),
+                            result = connection => result.map_err(h2_error),
                             error = watchdog => Err(error),
                         };
                         if let Err(error) = result {
@@ -182,11 +193,12 @@ impl Clients {
                     }))
                 };
                 *slot = Some(progress(config.connect_timeout_secs.get(), connect).await?);
+                *connecting = None;
             }
             slot.as_ref().unwrap().clone()
         };
         let mut sender = match progress(config.connect_timeout_secs.get(), async {
-            client.sender.clone().ready().await.map_err(io_error)
+            client.sender.clone().ready().await.map_err(h2_error)
         })
         .await
         {
@@ -212,7 +224,7 @@ impl Clients {
             }
             Err(error) => {
                 client.healthy.store(false, Ordering::Release);
-                Err(io_error(error))
+                Err(h2_error(error))
             }
         }
     }

@@ -16,13 +16,30 @@ struct HeadLimits {
 }
 
 impl ParsedHttpData {
+    #[cfg(test)]
     pub async fn parse<T>(stream: &mut T, line_reader: LineReader) -> std::io::Result<Self>
     where
         T: AsyncRead + Unpin,
     {
+        Self::parse_request(stream, line_reader, &mut Default::default()).await
+    }
+
+    pub async fn parse_request<T: AsyncRead + Unpin>(
+        stream: &mut T,
+        mut line_reader: LineReader,
+        access: &mut super::Access,
+    ) -> std::io::Result<Self> {
+        if line_reader.unparsed_data().is_empty() && line_reader.read_more(stream).await? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF while reading",
+            ));
+        }
+        access.received = true;
         Self::parse_bounded(
             stream,
             line_reader,
+            Some(access),
             HeadLimits {
                 max_line_bytes: 4095,
                 max_lines: 39,
@@ -39,6 +56,7 @@ impl ParsedHttpData {
         Self::parse_bounded(
             stream,
             line_reader,
+            None,
             HeadLimits {
                 max_line_bytes: 16384,
                 max_lines: super::message::MAX_FIELDS + 1,
@@ -51,6 +69,7 @@ impl ParsedHttpData {
     async fn parse_bounded<T>(
         stream: &mut T,
         mut line_reader: LineReader,
+        mut access: Option<&mut super::Access>,
         limits: HeadLimits,
     ) -> std::io::Result<Self>
     where
@@ -81,6 +100,9 @@ impl ParsedHttpData {
                         std::io::ErrorKind::InvalidData,
                         "Invalid HTTP start line",
                     ));
+                }
+                if let Some(access) = access.take() {
+                    access.request_line(line);
                 }
                 first_line = Some(line.to_string());
             } else {

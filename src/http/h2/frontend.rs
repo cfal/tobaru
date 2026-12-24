@@ -68,6 +68,7 @@ impl Session<'_> {
             framing != bridge::Framing::Empty,
         )
         .await?;
+        self.access.outcome = "forward".into();
         self.reader = Some(source.reader);
         Ok(if close || !result || !response.reusable() {
             Outcome::Close

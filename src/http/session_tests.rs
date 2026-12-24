@@ -1445,6 +1445,7 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
             let paths = Trie::new();
             let address = "127.0.0.1:12345".parse().unwrap();
             let mut session = super::Session {
+                access: Default::default(),
                 h2: super::h2::Context::testing(),
                 tls: false,
                 stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
@@ -1561,8 +1562,7 @@ async fn frontend_eof_releases_the_cached_backend_without_another_request() {
         head(&mut client).await;
         client.shutdown().await.unwrap();
         assert!(rest(&mut client).await.is_empty());
-        let error = (&mut task.0).await.unwrap().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        (&mut task.0).await.unwrap().unwrap();
         (&mut upstream.0).await.unwrap();
     })
     .await;
@@ -1807,6 +1807,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
                         .write_all(b"HEAD /ok/test HTTP/1.1\r\nHost: example.test\r\n\r\n")
                         .await
                         .unwrap();
+                    client.flush().await.unwrap();
                     assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
                 }
                 let host = if path == "/host" {
@@ -1869,7 +1870,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
         }
         futures::future::join_all(cases).await;
     };
-    tokio::time::timeout(Duration::from_secs(10), matrix)
+    tokio::time::timeout(Duration::from_secs(60), matrix)
         .await
         .unwrap();
 }

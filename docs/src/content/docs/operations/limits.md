@@ -193,10 +193,12 @@ Legacy H1 chunked trailers permit at most 128 fields and 64 KiB of field lines i
 their CRLFs, excluding the final empty line. Over-limit fields are rejected before being
 forwarded. H2 and translation paths retain their separate bounded field-list accounting.
 
-H1 access logs omit query strings and escape control characters in paths. Request-line
-and malformed-header errors do not echo raw contents. Paths may still contain sensitive
-application identifiers; use appropriate log access controls, filters, rotation, and
-deployment rate limits. Startup/configuration errors are not suppressed.
+HTTP/1 and HTTP/2 access logs omit queries and header values. They record up to
+64 characters of the method and 256 characters of the path after escaping control
+characters. Error details are escaped and limited to 200 characters. Unmatched
+TLS connections include the requested SNI and ALPN names with the same combined
+limit. Paths can still contain sensitive identifiers. Restrict log access and
+configure rotation, retention and rate limits.
 
 ## Deployment Contracts
 

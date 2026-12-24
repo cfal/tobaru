@@ -21,6 +21,10 @@ impl TlsReader {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.end == 0
+    }
+
     pub fn starts_with_tls(&self) -> bool {
         self.end > 0 && matches!(self.buf[0], 0x14..=0x17)
     }

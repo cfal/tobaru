@@ -179,7 +179,7 @@ impl ChunkTransfer {
                             {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
-                                    format!("invalid hex size ('{trimmed_hex_str}')"),
+                                    "invalid hex size",
                                 ));
                             }
 
@@ -188,7 +188,7 @@ impl ChunkTransfer {
                                 Err(e) => {
                                     return Err(std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
-                                        format!("invalid hex size ('{}'): {}", trimmed_hex_str, e),
+                                        format!("invalid hex size: {e}"),
                                     ));
                                 }
                             };
@@ -822,7 +822,12 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("invalid hex size ('G')"));
+        assert_eq!(err.to_string(), "invalid hex size");
+        let overflow = b"ffffffffffffffffffff\r\n";
+        let (result, _, _) = run_transfer_fragmented(&[overflow], true).await;
+        let reason = result.unwrap_err().to_string();
+        assert!(reason.starts_with("invalid hex size: "));
+        assert!(!reason.contains("ffff"));
         assert!(!transfer.is_done()); // Should not be done on error
     }
 
