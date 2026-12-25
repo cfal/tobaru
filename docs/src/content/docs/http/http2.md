@@ -141,8 +141,12 @@ headers. Later misses leave the connection open even if the body fails.
 Informational responses do not count as answers. An immediate reset can discard
 headers waiting to be sent, including a forwarded 103 Early Hints.
 
-CONNECT and validation errors before routing reset the stream with
-`PROTOCOL_ERROR`. A `close` action or failure after routing starts resets only
-that stream with `INTERNAL_ERROR`, including backend overload and timeouts.
+CONNECT, headers above `max_header_list_size`, and other validation errors before
+routing reset the stream with `PROTOCOL_ERROR`, without an answer. The library
+counts resets it sends for errors it finds itself, not Tobaru's own resets;
+after 1,024 on one connection, the next one closes it with
+`ENHANCE_YOUR_CALM`, including requests that are still running. A `close` action
+or failure after routing starts resets only that stream with `INTERNAL_ERROR`,
+including backend overload and timeouts.
 Real backend responses pass through. The HTTP/2 library can independently
 reject malformed streams and enforce abuse limits.

@@ -449,7 +449,7 @@ dependencies = [
 [[package]]
 name = "h2"
 version = "0.4.20"
-source = "git+https://github.com/cfal/h2?rev=6d1f3d6e44aca39ce977feeb7f08fa686cd28e8f#6d1f3d6e44aca39ce977feeb7f08fa686cd28e8f"
+source = "git+https://github.com/cfal/h2?rev=7d85aa1034e661ea42ba67b115c41f9f4f914f64#7d85aa1034e661ea42ba67b115c41f9f4f914f64"
 dependencies = [
  "atomic-waker",
  "bytes",
