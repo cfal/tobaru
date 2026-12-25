@@ -1,13 +1,14 @@
 use super::*;
-use crate::config::{HttpProtocols, NoneOrOne};
+use crate::config::{HttpProtocols, IpMask, NoneOrOne};
 use crate::test_util::pair;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
-pub(super) fn target(protocols: HttpProtocols) -> Arc<Target> {
+pub(in crate::tcp) fn target(protocols: HttpProtocols) -> Arc<Target> {
     let action = crate::http::h2::tests::action(json!({
         "type":"serve-message", "status_code":200, "content":"selected"
     }));
@@ -239,38 +240,4 @@ async fn detection_uses_the_request_header_timeout_override() {
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(start.elapsed(), Duration::from_secs(1));
-}
-
-#[tokio::test]
-async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
-    for (protocols, allowed) in [
-        (None, true),
-        (Some(json!(["http1", "http2"])), false),
-        (Some(json!(["http2"])), false),
-        (Some(json!(["http1"])), true),
-    ] {
-        let mut value = json!({
-            "allowlist":"127.0.0.1/32",
-            "default_http_action":{
-                "type":"serve-message", "status_code":200,
-                "response_headers":{"proxy-connection":"keep-alive"}
-            }
-        });
-        if let Some(protocols) = protocols {
-            value["http_protocols"] = protocols;
-        }
-        let config = serde_json::from_value(value).unwrap();
-        let result = prepare_tcp_server(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            false,
-            true,
-            TcpKeepaliveOption::default(),
-            vec![config],
-            std::num::NonZeroUsize::new(256),
-            Arc::new(Counter::default()),
-            &crate::tunnel::Registry::default(),
-        )
-        .await;
-        assert_eq!(result.is_ok(), allowed);
-    }
 }

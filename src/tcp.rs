@@ -1,136 +1,37 @@
-use std::collections::HashSet;
-use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{timeout, Duration};
+use tokio::net::TcpListener;
+use tokio::time::Duration;
 
-use crate::backend::{connect_named, Backend, BackendFailure, BackendOptions};
+use crate::backend::{Backend, BackendFailure, BackendOptions};
 use crate::config::{
-    parse_fingerprints, AlpnValue, IpMask, IpMaskSelection, RawTcpActionConfig, TcpAction,
-    TcpKeepaliveOption, TcpTargetConfig,
+    parse_fingerprints, IpMask, IpMaskSelection, RawTcpActionConfig, TcpAction, TcpKeepaliveOption,
+    TcpTargetConfig,
 };
 use crate::firewall::{configure_iptables, Protocol};
 use crate::http::target::HttpTarget;
 use crate::http::Transport;
 use crate::net::accept_retry;
-use crate::net::copy::copy_bidirectional;
 use crate::net::counter::Counter;
 use crate::net::destinations::Destinations;
-use crate::net::failure::{idle_end, is_reported, log_detail, reported, LOG_DETAIL_LIMIT};
-use crate::net::stream::{AsyncStream, EstablishedStream};
+use crate::net::failure::{is_reported, log_detail};
 use crate::tls::files::{tls_error, tls_pair_error};
-use crate::tls::{create_server_config, load_certs, load_private_key};
+use crate::tls::{load_certs, load_private_key};
 
+mod connection;
 mod routing;
-use routing::{AlpnMatch, RoutingTable, SelectedTarget};
+mod tls;
 
-#[cfg(test)]
-pub(crate) mod destinations_tests;
-#[cfg(test)]
-mod preparation_tests;
-#[cfg(test)]
-mod protocol_tests;
-#[cfg(test)]
-mod routing_tests;
-#[cfg(test)]
-mod security_tests;
-
-const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+use connection::{process_tls_stream, run_stream_action};
+use routing::RoutingTable;
+use tls::{build_rustls_configs, parse_alpn_config, TlsMode, TlsTarget};
 
 enum Target {
     Raw { destinations: Destinations<Backend> },
     Http(Arc<HttpTarget>),
-}
-
-enum TlsMode {
-    Terminate {
-        alpn_tls_config: Arc<rustls::ServerConfig>,
-        no_alpn_tls_config: Arc<rustls::ServerConfig>,
-    },
-    Passthrough,
-}
-
-struct TlsTarget {
-    pub config_order: usize,
-    pub handshake_timeout_secs: Option<std::num::NonZeroU64>,
-    pub allow_no_alpn: bool,
-    pub allow_any_alpn: bool,
-    pub alpn_protocols: HashSet<Vec<u8>>,
-    pub ip_lookup_table: IpLookupTable<Ipv6Addr, bool>,
-    pub tls_mode: TlsMode,
-    pub target_data: Arc<Target>,
-}
-
-/// Parse ALPN configuration into flags and exact protocol identifiers.
-fn parse_alpn_config(
-    alpn_protocols: &crate::config::NoneOrSome<AlpnValue>,
-) -> (bool, bool, HashSet<Vec<u8>>) {
-    let mut allow_no_alpn = false;
-    let mut allow_any_alpn = false;
-    let mut protocols = HashSet::new();
-
-    let alpn_list = if alpn_protocols.is_empty() {
-        vec![AlpnValue::Any, AlpnValue::None]
-    } else {
-        alpn_protocols.clone().into_vec()
-    };
-
-    for alpn_protocol in alpn_list {
-        match alpn_protocol {
-            AlpnValue::None => allow_no_alpn = true,
-            AlpnValue::Any => allow_any_alpn = true,
-            AlpnValue::Specified(s) => {
-                protocols.insert(s.into_bytes());
-            }
-        }
-    }
-
-    (allow_no_alpn, allow_any_alpn, protocols)
-}
-
-/// Build rustls configs for terminate mode
-fn build_rustls_configs(
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    private_key: &rustls::pki_types::PrivateKeyDer<'static>,
-    alpn_protocols: &crate::config::NoneOrSome<AlpnValue>,
-    client_fingerprints: &crate::config::NoneOrSome<String>,
-    client_ca_certs: &[Vec<u8>],
-) -> std::io::Result<(Arc<rustls::ServerConfig>, Arc<rustls::ServerConfig>)> {
-    let mut alpn_protocol_bytes = vec![];
-    for proto in alpn_protocols.iter() {
-        if let AlpnValue::Specified(s) = proto {
-            alpn_protocol_bytes.push(s.as_bytes().to_vec());
-        }
-    }
-
-    let client_fingerprint_vec: Vec<String> = client_fingerprints.clone().into_vec();
-
-    if alpn_protocol_bytes.is_empty() {
-        let tls_config = Arc::new(create_server_config(
-            certs,
-            private_key,
-            alpn_protocol_bytes,
-            &client_fingerprint_vec,
-            client_ca_certs,
-        )?);
-        Ok((tls_config.clone(), tls_config))
-    } else {
-        let alpn_tls_config = create_server_config(
-            certs,
-            private_key,
-            alpn_protocol_bytes.clone(),
-            &client_fingerprint_vec,
-            client_ca_certs,
-        )?;
-        let mut no_alpn_tls_config = alpn_tls_config.clone();
-        no_alpn_tls_config.alpn_protocols = vec![];
-        Ok((Arc::new(alpn_tls_config), Arc::new(no_alpn_tls_config)))
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -360,318 +261,19 @@ pub async fn prepare_tcp_server(
     })
 }
 
-/// Feed data into rustls ServerConnection
-fn feed_server_connection(
-    server_conn: &mut rustls::ServerConnection,
-    data: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Cursor;
-
-    let mut cursor = Cursor::new(data);
-    let mut i = 0;
-    while i < data.len() {
-        let n = server_conn.read_tls(&mut cursor).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Failed to feed server connection: {e}"),
-            )
-        })?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "TLS replay made no progress",
-            ));
-        }
-        i += n;
-        server_conn
-            .process_new_packets()
-            .map_err(std::io::Error::other)?;
-    }
-    Ok(())
-}
-
-/// Handle terminate mode with parsed ClientHello - use TlsAcceptor directly
-async fn handle_terminate_with_parsed(
-    stream: TcpStream,
-    addr: &std::net::SocketAddr,
-    client_hello_frame: Vec<u8>,
-    target_data: Arc<TlsTarget>,
-    tls_config: Arc<rustls::ServerConfig>,
-) -> std::io::Result<(EstablishedStream, Arc<Target>)> {
-    use tokio_rustls::TlsAcceptor;
-
-    debug!("Terminate TLS for {}", addr);
-
-    // Use TlsAcceptor directly - no need for LazyConfigAcceptor since we've already
-    // parsed the ClientHello and selected the correct config
-    let tls_acceptor = TlsAcceptor::from(tls_config);
-
-    let accept_future = {
-        let mut accept_error: Option<std::io::Error> = None;
-
-        let accept_future = tls_acceptor.accept_with(stream, |server_conn| {
-            server_conn.set_buffer_limit(Some(32768));
-
-            // Feed the ClientHello we already parsed for routing
-            if let Err(e) = feed_server_connection(server_conn, &client_hello_frame) {
-                let _ = accept_error.insert(std::io::Error::other(format!(
-                    "Failed to feed ClientHello to server connection: {e}"
-                )));
-                return;
-            }
-
-            // Process the fed data
-            if let Err(e) = server_conn.process_new_packets() {
-                let _ = accept_error.insert(std::io::Error::other(format!(
-                    "Failed to process new packets: {e}"
-                )));
-            }
-        });
-
-        // `accept_with` feeds synchronously; release the bytes before awaiting.
-        drop(client_hello_frame);
-
-        if let Some(e) = accept_error {
-            return Err(e);
-        }
-
-        accept_future
-    };
-
-    let tls_stream = crate::net::with_timeout(
-        target_data.handshake_timeout_secs,
-        "TLS handshake",
-        accept_future,
-    )
-    .await?;
-    let negotiated_alpn = tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-
-    debug!("Completed TLS handshake for {}", addr);
-
-    Ok((
-        EstablishedStream {
-            io: Box::new(tls_stream),
-            negotiated_alpn,
-        },
-        target_data.target_data.clone(),
-    ))
-}
-
-/// Takes ownership so the bytes are freed on return before bidirectional copy starts.
-async fn write_replay(
-    target_stream: &mut (impl tokio::io::AsyncWrite + Unpin),
-    data: Vec<u8>,
-) -> std::io::Result<usize> {
-    tokio::io::AsyncWriteExt::write_all(target_stream, &data).await?;
-    Ok(data.len())
-}
-
-/// Replays `initial_data` to `target`, copies in both directions and shuts both streams down
-/// within one limit, so that a peer which stops reading cannot hold the connection. Returns the
-/// first error.
-async fn relay(
-    mut source: Box<dyn AsyncStream>,
-    mut target: Box<dyn AsyncStream>,
-    initial_data: Option<Vec<u8>>,
-) -> std::io::Result<()> {
-    let has_initial_data = initial_data.is_some();
-    let result = async {
-        if let Some(data) = initial_data {
-            let len = write_replay(&mut target, data).await?;
-            debug!("Forwarded initial data ({len} bytes)");
-        }
-        copy_bidirectional(&mut source, &mut target, false, has_initial_data).await
-    }
-    .await;
-    let _ = timeout(SHUTDOWN_TIMEOUT, async {
-        tokio::join!(source.try_shutdown(), target.try_shutdown())
-    })
-    .await;
-    result
-}
-
-/// Replay all wire bytes read ahead during protocol detection, including TLS.
-async fn run_buffered_fallback(
-    stream: TcpStream,
-    addr: &std::net::SocketAddr,
-    target_data: Arc<Target>,
-    reader: crate::tls::reader::TlsReader,
-) -> std::io::Result<()> {
-    let buf = reader.into_replay();
-    let initial_data = if buf.is_empty() { None } else { Some(buf) };
-    run_stream_action(
-        Box::new(stream),
-        addr,
-        target_data,
-        initial_data,
-        Transport::Plain,
-    )
-    .await
-}
-
-async fn process_tls_stream(
-    stream: TcpStream,
-    addr: &std::net::SocketAddr,
-    ip: Ipv6Addr,
-    ip_targets: routing::IpTargets,
-    routes: &RoutingTable,
-) -> std::io::Result<()> {
-    process_tls_stream_with_timeout(stream, addr, ip, ip_targets, routes, CLIENT_HELLO_TIMEOUT)
-        .await
-}
-
-async fn process_tls_stream_with_timeout(
-    mut stream: TcpStream,
-    addr: &std::net::SocketAddr,
-    ip: Ipv6Addr,
-    ip_targets: routing::IpTargets,
-    routes: &RoutingTable,
-    client_hello_timeout: Duration,
-) -> std::io::Result<()> {
-    let mut reader = crate::tls::reader::TlsReader::new();
-
-    // Try to parse ClientHello with timeout
-    let parse_timeout = timeout(
-        client_hello_timeout,
-        crate::tls::client_hello::parse_client_hello(&mut reader, &mut stream),
-    );
-
-    let parsed = match parse_timeout.await {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(e)) => {
-            if let Some(target) = ip_targets.fallback(reader.starts_with_tls()) {
-                debug!(
-                    "Failed to parse TLS ClientHello from {}: {}, using fallback target",
-                    addr, e
-                );
-                return run_buffered_fallback(stream, addr, target, reader).await;
-            }
-            if idle_end(&e) && reader.is_empty() {
-                return Ok(());
-            }
-            log::info!("{addr} TLS ClientHello failed: {}", log_detail(&e));
-            return Err(reported(e));
-        }
-        Err(elapsed) => {
-            if let Some(target) = ip_targets.fallback(reader.starts_with_tls()) {
-                if reader.starts_with_tls() {
-                    log::info!("{addr} TLS ClientHello timed out, using fallback target");
-                } else {
-                    debug!("{addr} idle connection, using fallback target");
-                }
-                return run_buffered_fallback(stream, addr, target, reader).await;
-            }
-            let error = io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("TLS ClientHello parse timed out: {elapsed}"),
-            );
-            if reader.is_empty() {
-                debug!("{addr} idle TLS connection timed out");
-                return Err(reported(error));
-            }
-            return Err(error);
-        }
-    };
-
-    debug!(
-        "Parsed ClientHello from {} - SNI: {:?}, ALPN: {:?}",
-        addr, parsed.server_name, parsed.alpn_protocols
-    );
-
-    let selected = routes.select(ip, &parsed, &ip_targets);
-    if let Some(SelectedTarget::Raw(target)) = selected {
-        return run_buffered_fallback(stream, addr, target, reader).await;
-    }
-
-    // Selection is final: execution errors must not retry through another route.
-    if let Some(SelectedTarget::Tls(target, alpn)) = selected {
-        let tls_config = match &target.tls_mode {
-            TlsMode::Passthrough => {
-                return run_buffered_fallback(stream, addr, target.target_data.clone(), reader)
-                    .await;
-            }
-            TlsMode::Terminate {
-                alpn_tls_config,
-                no_alpn_tls_config,
-            } => match alpn {
-                AlpnMatch::Exact => alpn_tls_config.clone(),
-                AlpnMatch::Any | AlpnMatch::Absent => no_alpn_tls_config.clone(),
-            },
-        };
-        let buf = reader.into_replay();
-        let (tls_stream, target_data) =
-            handle_terminate_with_parsed(stream, addr, buf, target, tls_config)
-                .await
-                .map_err(|error| {
-                    log::info!("{addr} TLS handshake failed: {}", log_detail(&error));
-                    reported(error)
-                })?;
-        return run_stream_action(
-            tls_stream.io,
-            addr,
-            target_data,
-            None,
-            Transport::Tls(tls_stream.negotiated_alpn.as_deref()),
-        )
-        .await;
-    }
-
-    // No matching target found
-    let mut names = format!(
-        "SNI: {}, ALPN: ",
-        parsed.server_name.as_deref().unwrap_or("-")
-    );
-    if parsed.alpn_protocols.is_empty() {
-        names.push('-');
-    }
-    for (index, protocol) in parsed.alpn_protocols.iter().enumerate() {
-        if names.chars().count() >= LOG_DETAIL_LIMIT {
-            break;
-        }
-        if index != 0 {
-            names.push_str(", ");
-        }
-        names.push_str(&String::from_utf8_lossy(protocol));
-    }
-    log::info!("{addr} no matching TLS target for {}", log_detail(names));
-    Err(reported(io::Error::other("No matching TLS target")))
-}
-
-async fn run_stream_action(
-    mut source_stream: Box<dyn AsyncStream>,
-    addr: &std::net::SocketAddr,
-    target_data: Arc<Target>,
-    initial_data: Option<Vec<u8>>,
-    transport: Transport<'_>,
-) -> std::io::Result<()> {
-    match target_data.as_ref() {
-        Target::Raw { destinations } => {
-            let backend = destinations.next();
-            let target_stream = match connect_named(addr, backend).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = source_stream.try_shutdown().await;
-                    return Err(e);
-                }
-            };
-
-            debug!("Copying: {} to {}", addr, backend,);
-
-            relay(source_stream, target_stream, initial_data).await
-        }
-        Target::Http(http) => {
-            crate::http::handle(source_stream, http, addr, initial_data, transport).await
-        }
-    }
-}
-
+#[cfg(test)]
+pub(crate) use connection::destinations_tests;
+#[cfg(test)]
+mod preparation_tests;
+#[cfg(test)]
+mod routing_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::config::TcpTargetLocation;
     use crate::net::counter::Counters;
-    use crate::test_util::{identity, pair, Files};
+    use crate::test_util::{identity, Files};
 
     #[tokio::test]
     async fn tls_file_errors_name_the_setting_and_path() {
@@ -754,55 +356,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn termination_times_out_when_the_peer_stops_after_client_hello() {
-        let identity = identity("localhost");
-        let tls_config = Arc::new(
-            create_server_config(
-                load_certs(identity.cert.pem().as_bytes()).unwrap(),
-                &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-                vec![],
-                &[],
-                &[],
-            )
-            .unwrap(),
-        );
-        let client_config =
-            crate::tls::create_client_config_with_cert(false, None, vec![], true, vec![]).unwrap();
-        let mut client_tls = rustls::ClientConnection::new(
-            client_config,
-            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut hello = Vec::new();
-        client_tls.write_tls(&mut hello).unwrap();
-        let mut fragmented = Vec::new();
-        for payload in hello[5..].chunks(7) {
-            fragmented.extend([0x16, 3, 3]);
-            fragmented.extend((payload.len() as u16).to_be_bytes());
-            fragmented.extend(payload);
-        }
-        let (_client, server, peer) = pair().await;
-        let target = Arc::new(TlsTarget {
-            config_order: 0,
-            handshake_timeout_secs: std::num::NonZeroU64::new(1),
-            allow_no_alpn: true,
-            allow_any_alpn: true,
-            alpn_protocols: HashSet::new(),
-            ip_lookup_table: IpLookupTable::new(),
-            tls_mode: TlsMode::Terminate {
-                alpn_tls_config: tls_config.clone(),
-                no_alpn_tls_config: tls_config.clone(),
-            },
-            target_data: security_tests::raw_target("127.0.0.1:9".parse().unwrap()),
-        });
-        let error = handle_terminate_with_parsed(server, &peer, fragmented, target, tls_config)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert_eq!(error.to_string(), "TLS handshake timed out");
     }
 }

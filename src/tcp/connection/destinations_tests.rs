@@ -1,10 +1,11 @@
 use super::*;
 use crate::config::{Http2Config, HttpProtocol};
 use crate::http::h2::tests::{action, collect, h2_backend, is_proxy_reset, runtime};
+use crate::net::destinations::Destinations;
 use crate::test_util::{checked, closed_port, listener, pair, Task};
 use bytes::Bytes;
 use serde_json::json;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UdpSocket, UnixStream};
 use tokio::task::JoinSet;

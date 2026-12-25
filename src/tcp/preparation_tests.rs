@@ -1,6 +1,7 @@
 //! Checks backend validation during HTTP target preparation.
 use super::*;
 use serde_json::{json, Value};
+use std::io;
 
 async fn prepare(target: Value) -> io::Result<impl std::future::Future<Output = io::Result<()>>> {
     prepare_tcp_server(
@@ -86,4 +87,38 @@ async fn http2_backend_rejects_http1_alpn() {
     .err()
     .expect("HTTP/1.1 ALPN accepted for HTTP/2 backend");
     assert_eq!(error.to_string(), "HTTP/2 backend requires ALPN h2 only");
+}
+
+#[tokio::test]
+async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
+    for (protocols, allowed) in [
+        (None, true),
+        (Some(json!(["http1", "http2"])), false),
+        (Some(json!(["http2"])), false),
+        (Some(json!(["http1"])), true),
+    ] {
+        let mut value = json!({
+            "allowlist":"127.0.0.1/32",
+            "default_http_action":{
+                "type":"serve-message", "status_code":200,
+                "response_headers":{"proxy-connection":"keep-alive"}
+            }
+        });
+        if let Some(protocols) = protocols {
+            value["http_protocols"] = protocols;
+        }
+        let config = serde_json::from_value(value).unwrap();
+        let result = prepare_tcp_server(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            false,
+            true,
+            TcpKeepaliveOption::default(),
+            vec![config],
+            std::num::NonZeroUsize::new(256),
+            Arc::new(Counter::default()),
+            &crate::tunnel::Registry::default(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), allowed);
+    }
 }

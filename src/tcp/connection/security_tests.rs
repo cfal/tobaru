@@ -1,6 +1,13 @@
 use super::*;
-use crate::config::{HttpProtocols, TcpTargetLocation};
+use crate::backend::BackendFailure;
+use crate::config::{HttpProtocols, IpMask, TcpTargetLocation};
+use crate::net::destinations::Destinations;
+use crate::tcp::tls::{build_rustls_configs, TlsTarget};
 use crate::test_util::{closed_port, identity, listener, pair, ReadStep, ScriptedIo};
+use crate::tls::{load_certs, load_private_key};
+use ip_network_table_deps_treebitmap::IpLookupTable;
+use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -32,13 +39,13 @@ pub(super) fn backend(address: SocketAddr) -> crate::backend::Backend {
     .unwrap()
 }
 
-pub(super) fn raw_target(address: SocketAddr) -> Arc<Target> {
+pub(in crate::tcp) fn raw_target(address: SocketAddr) -> Arc<Target> {
     Arc::new(Target::Raw {
         destinations: Destinations::new(vec![backend(address)]).unwrap(),
     })
 }
 
-pub(super) fn tls_target(address: SocketAddr) -> TlsTarget {
+pub(in crate::tcp) fn tls_target(address: SocketAddr) -> TlsTarget {
     let mut ip_lookup_table = IpLookupTable::new();
     ip_lookup_table.insert(Ipv6Addr::UNSPECIFIED, 0, true);
     TlsTarget {
@@ -51,31 +58,6 @@ pub(super) fn tls_target(address: SocketAddr) -> TlsTarget {
         tls_mode: TlsMode::Passthrough,
         target_data: raw_target(address),
     }
-}
-
-#[test]
-fn alpn_matching_uses_exact_opaque_identifiers_and_preserves_fallbacks() {
-    let mut target = tls_target("127.0.0.1:1".parse().unwrap());
-    assert_eq!(
-        routing::alpn_match(&target, &[b"other".to_vec(), b"h2".to_vec()]),
-        Some(AlpnMatch::Exact)
-    );
-    for offer in [
-        vec![],
-        vec![b"H2".to_vec()],
-        vec![b"h2-extra".to_vec()],
-        vec![vec![0xff]],
-    ] {
-        assert_eq!(routing::alpn_match(&target, &offer), None);
-    }
-    target.allow_no_alpn = true;
-    assert_eq!(routing::alpn_match(&target, &[]), Some(AlpnMatch::Absent));
-    assert_eq!(routing::alpn_match(&target, &[vec![0xff]]), None);
-    target.allow_any_alpn = true;
-    assert_eq!(
-        routing::alpn_match(&target, &[vec![0xff]]),
-        Some(AlpnMatch::Any)
-    );
 }
 
 #[tokio::test(start_paused = true)]

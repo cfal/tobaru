@@ -1,7 +1,11 @@
+use super::connection::{protocol_tests, security_tests};
+use super::routing::{AlpnMatch, SelectedTarget};
 use super::*;
 use crate::config::{HttpProtocols, NoneOrSome, SniValue};
 use crate::test_util::identity;
 use crate::tls::client_hello::ParsedClientHello;
+use crate::tls::create_server_config;
+use std::net::Ipv6Addr;
 
 fn raw_target() -> Arc<Target> {
     security_tests::raw_target("127.0.0.1:9".parse().unwrap())
@@ -623,4 +627,31 @@ fn missing_eligible_targets_reject_and_ipv4_catch_all_does_not_admit_ipv6() {
         .is_none());
     assert!(select(&routes, "192.0.2.1", Some("example.com"), &[]).is_none());
     assert!(routes.ip_targets(peer("2001:db8::1")).is_empty());
+}
+
+#[test]
+fn alpn_matching_uses_exact_opaque_identifiers_and_preserves_fallbacks() {
+    use security_tests::tls_target;
+
+    let mut target = tls_target("127.0.0.1:1".parse().unwrap());
+    assert_eq!(
+        routing::alpn_match(&target, &[b"other".to_vec(), b"h2".to_vec()]),
+        Some(AlpnMatch::Exact)
+    );
+    for offer in [
+        vec![],
+        vec![b"H2".to_vec()],
+        vec![b"h2-extra".to_vec()],
+        vec![vec![0xff]],
+    ] {
+        assert_eq!(routing::alpn_match(&target, &offer), None);
+    }
+    target.allow_no_alpn = true;
+    assert_eq!(routing::alpn_match(&target, &[]), Some(AlpnMatch::Absent));
+    assert_eq!(routing::alpn_match(&target, &[vec![0xff]]), None);
+    target.allow_any_alpn = true;
+    assert_eq!(
+        routing::alpn_match(&target, &[vec![0xff]]),
+        Some(AlpnMatch::Any)
+    );
 }
