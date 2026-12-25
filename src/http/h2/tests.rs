@@ -91,7 +91,7 @@ pub(crate) async fn collect(body: h2::RecvStream) -> (Vec<u8>, HeaderMap) {
     (data, trailers)
 }
 
-async fn head(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+pub(super) async fn head(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut data = Vec::new();
     while !data.ends_with(b"\r\n\r\n") {
         data.push(io.read_u8().await.unwrap());
