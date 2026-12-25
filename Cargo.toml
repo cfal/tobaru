@@ -1,7 +1,7 @@
 [package]
 name = "tobaru"
 version = "0.9.6"
-edition = "2021"
+edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "Port forwarding CLI utility written in Rust with allowlists, TLS SNI and ALPN routing, HTTP forwarding, load balancing, IP-to-destination mapping, and iptables support."

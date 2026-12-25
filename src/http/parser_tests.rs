@@ -355,7 +355,7 @@ fn reads(wire: &[u8], split: Option<usize>) -> ScriptedIo {
     }
 }
 
-fn splits(wire: &[u8]) -> impl Iterator<Item = Option<usize>> {
+fn splits(wire: &[u8]) -> impl Iterator<Item = Option<usize>> + use<> {
     let bytewise = (wire.len() <= 512).then_some(None);
     split_positions(wire).into_iter().map(Some).chain(bytewise)
 }

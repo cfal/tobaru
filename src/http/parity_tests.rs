@@ -712,7 +712,7 @@ fn input(text: &str, h2: bool) -> Message {
     message
 }
 
-fn pattern_bytes(count: usize, direction: &str) -> impl Iterator<Item = u8> {
+fn pattern_bytes(count: usize, direction: &str) -> impl Iterator<Item = u8> + use<> {
     assert!(matches!(direction, "ascending" | "descending"));
     let ascending = direction == "ascending";
     (0..count).map(move |index| {

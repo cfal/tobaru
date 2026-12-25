@@ -101,7 +101,7 @@ pub(crate) async fn prepare_tcp_server(
     target_configs: Vec<TcpTargetConfig>,
     admission: Arc<Counter>,
     tunnels: &crate::tunnel::Registry,
-) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send> {
+) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + use<>> {
     let ListenerSettings {
         address: server_address,
         use_iptables,

@@ -150,7 +150,7 @@ impl<T> OneOrSome<T> {
         T: Send,
     {
         match self {
-            OneOrSome::One(ref mut item) => Box::new(SingleItemIter(Some(item))),
+            OneOrSome::One(item) => Box::new(SingleItemIter(Some(item))),
             OneOrSome::Some(v) => Box::new(v.iter_mut()),
         }
     }
