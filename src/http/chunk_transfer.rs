@@ -415,45 +415,6 @@ mod tests {
     use tokio::time::timeout;
 
     #[tokio::test]
-    async fn trailer_field_and_byte_limits_apply_before_forwarding_the_excess_field() {
-        for accepted in [
-            "x: y\r\n".repeat(super::super::message::MAX_FIELDS),
-            format!("x:{}\r\n", "y".repeat(TRAILER_HEADER_LEN - 4)).repeat(16),
-        ] {
-            for excess in [false, true] {
-                let prefix = format!("0\r\n{accepted}");
-                let input = format!("{prefix}{}\r\n", if excess { "extra: no\r\n" } else { "" });
-                for chunk_size in [1, 17, 4096, input.len()] {
-                    for forward in [false, true] {
-                        let mut transfer = ChunkTransfer::new();
-                        let mut written = Vec::new();
-                        let mut output = forward.then_some(&mut written);
-                        let mut result = Ok(0);
-                        for chunk in input.as_bytes().chunks(chunk_size) {
-                            result = transfer.run_prefix(chunk, &mut output).await;
-                            if result.is_err() {
-                                break;
-                            }
-                        }
-                        assert_eq!(result.is_err(), excess);
-                        assert_eq!(transfer.is_done(), !excess);
-                        if forward {
-                            assert_eq!(
-                                written,
-                                if excess {
-                                    prefix.as_bytes()
-                                } else {
-                                    input.as_bytes()
-                                }
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn prefix_transfer_retains_next_message_and_validates_terminators() {
         let mut transfer = ChunkTransfer::new();
         let mut sink = None::<&mut Vec<u8>>;

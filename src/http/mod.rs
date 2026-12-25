@@ -22,6 +22,8 @@ mod idle_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
+mod parser_tests;
+#[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod timeout_tests;
