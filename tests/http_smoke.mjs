@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import http2 from 'node:http2';
 import net from 'node:net';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
@@ -226,22 +227,38 @@ exit 1
   await waitForLog('Config reload rejected');
   agent.destroy();
   assert.equal((await request(port, 'GET', '/')).body.toString(), 'working');
+  let session;
   for (const content of ['atomic-one', 'atomic-two']) {
     child.logs = '';
     child.output = '';
     const replacement = [{ ...config[0], target: {
       allowlist: '127.0.0.1/32',
+      http_protocols: ['http1', 'http2'],
+      http_timeouts: { keepalive_idle_timeout_secs: null },
       default_http_action: { type: 'serve-message', status_code: 200, content },
     } }];
     const staged = join(directory, 'replacement.json');
     writeFileSync(staged, JSON.stringify(replacement));
     renameSync(staged, configPath);
-    await waitForLog('Config reload complete');
-    await smoke.waitForListeners(child, 1);
-    // Established TCP sessions intentionally keep their old configuration.
+    const [retired] = await Promise.all([
+      session && once(session, 'goaway', { signal }),
+      waitForLog('Config reload complete'),
+      smoke.waitForListeners(child, 1),
+    ]);
+    if (retired) assert.equal(retired[0], http2.constants.NGHTTP2_NO_ERROR);
+    session = smoke.track(http2.connect(`http://127.0.0.1:${port}`));
+    const stream = session.request({ ':path': '/' });
+    const [headers] = await once(stream, 'response', { signal });
+    assert.equal(headers[':status'], 200);
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    assert.equal(Buffer.concat(chunks).toString(), content);
+    assert(!session.closed && !session.destroyed);
+    // Established HTTP/1 sessions intentionally keep their old configuration.
     agent.destroy();
     assert.equal((await request(port, 'GET', '/')).body.toString(), content);
   }
+  session.close();
   console.log('HTTP CLI smoke passed: dispatch, reuse, HEAD, ordered cookies, Expect, echo, pipelining, bind failures, FD exhaustion recovery, last-good reload, repeated atomic saves.');
 } catch (error) {
   retry = startupRetry(error, !new URL(import.meta.url).search);

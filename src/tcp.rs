@@ -32,6 +32,8 @@ use routing::{AlpnMatch, RoutingTable, SelectedTarget};
 #[cfg(test)]
 pub(crate) mod destinations_tests;
 #[cfg(test)]
+mod preparation_tests;
+#[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
 mod routing_tests;

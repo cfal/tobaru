@@ -49,6 +49,81 @@ function get(session, path = '/', method = 'GET', extraHeaders = {}) {
   });
 }
 
+async function checkPrivateRoutes(port, deadAddress) {
+  const cases = transport => [
+    ['/private/', ['right']], ['/wrong/', ['right']], ['/private/', []],
+    ['/private/', ['wrong']], ['/private/', ['right', 'right']], [`/dead/${transport}`, []],
+  ];
+  const options = { host: '127.0.0.1', port, signal };
+  for (const tls of [false, true]) {
+    await Promise.all(cases(tls ? 'tls' : 'plain').map(async ([path, keys], index) => {
+      const socket = smoke.track(tls
+        ? tlsConnect({ ...options, servername: 'localhost', ALPNProtocols: ['http/1.1'], rejectUnauthorized: false })
+        : net.connect(options));
+      const headers = keys.map(key => `X-Key: ${key}\r\n`).join('');
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n${headers}Connection: close\r\n\r\n`);
+      const chunks = [];
+      for await (const chunk of socket) chunks.push(chunk);
+      assert(socket.readableEnded, 'expected EOF');
+      const reply = Buffer.concat(chunks);
+      if (index === 0) {
+        assert.match(reply.toString(), /^HTTP\/1\.1 200 .*answer/s);
+      } else {
+        assert.deepEqual(reply, Buffer.alloc(0), `${path} keys=${keys}`);
+      }
+    }));
+  }
+
+  async function miss(session, path, keys) {
+    const stream = session.request({ ':path': path, ...(keys.length ? { 'x-key': keys } : {}) });
+    const chunks = [];
+    const headers = [];
+    stream.on('headers', fields => headers.push(fields));
+    stream.on('response', fields => headers.push(fields));
+    stream.on('data', chunk => chunks.push(chunk));
+    await assert.rejects(once(stream, 'close', { signal }), { code: 'ERR_HTTP2_STREAM_ERROR' });
+    assert.equal(stream.rstCode, http2.constants.NGHTTP2_INTERNAL_ERROR);
+    assert.deepEqual(headers, [], path);
+    assert.deepEqual(Buffer.concat(chunks), Buffer.alloc(0));
+    return stream.rstCode;
+  }
+
+  const origin = `http://127.0.0.1:${port}`;
+  const session = smoke.track(http2.connect(origin));
+  // Queues the valid request before any miss can start draining the connection.
+  const [[path, keys], ...misses] = cases('shared');
+  const [result] = await Promise.all([
+    get(session, path, 'GET', { 'x-key': keys }),
+    ...misses.map(([path, keys]) => miss(session, path, keys)),
+  ]);
+  assert.equal(result.headers[':status'], 200);
+  assert.equal(result.body, 'answer');
+  session.close();
+
+  const probes = await Promise.all(cases('single').slice(1).map(async ([path, keys]) => {
+    const socket = smoke.track(net.connect(options));
+    const client = smoke.track(http2.connect(origin, { createConnection: () => socket }));
+    const goaway = [];
+    client.on('goaway', (code, lastStream, debug) => goaway.push({ code, lastStream, debug }));
+    const [[hadError], reset] = await Promise.all([
+      once(socket, 'close', { signal }),
+      miss(client, path, keys),
+    ]);
+    assert(goaway.length > 0, path);
+    for (const { debug } of goaway) assert.equal(debug?.length ?? 0, 0, 'unexpected GOAWAY debug data');
+    return { reset, goaway, hadError, eof: socket.readableEnded };
+  }));
+  for (const probe of probes.slice(1)) assert.deepEqual(probe, probes[0]);
+
+  for (const transport of ['plain', 'tls', 'shared', 'single']) {
+    const entry = ` GET /dead/${transport} `;
+    await smoke.waitForLog(child, entry);
+    const lines = child.logs.split('\n').filter(line => line.includes(entry));
+    assert.equal(lines.length, 1, entry);
+    assert(lines[0].includes(`cannot reach ${deadAddress}:`), lines[0]);
+  }
+}
+
 function h1Get(port, options = {}) {
   return new Promise((resolve, reject) => {
     const request = https.get({
@@ -310,6 +385,7 @@ try {
   // Keeps a source port occupied without a listener to accept backend connections.
   const deadPort = await smoke.closedPort(stalledPort);
   const deadAddress = `127.0.0.1:${deadPort}`;
+  const privatePort = await smoke.reservePort();
   const authPort = await smoke.reservePort();
   const defaultPort = await smoke.reservePort();
   const autoPort = await smoke.reservePort();
@@ -325,6 +401,16 @@ try {
   const forward = { type: 'forward', upstream_protocol: 'http2', location: { address: `127.0.0.1:${backendPort}`, client_tls: tls } };
   const configPath = join(directory, 'config.json');
   const config = [
+    { address: `0.0.0.0:${privatePort}`, transport: 'tcp', target: {
+      allowlist: '127.0.0.1/32', http_protocols: ['http1', 'http2'],
+      server_tls: { cert: certPath, key: keyPath, optional: true },
+      default_http_action: 'close',
+      http_paths: {
+        '/private/': { required_request_headers: { 'x-key': 'right' },
+          http_action: { type: 'serve-message', status_code: 200, content: 'answer' } },
+        '/dead/': { http_action: { type: 'forward', location: deadAddress } },
+      },
+    } },
     { address: `0.0.0.0:${tlsPort}`, transport: 'tcp', target: {
       allowlist: '127.0.0.0/8',
       server_tls: { cert: certPath, key: keyPath, alpn_protocols: ['h2', 'http/1.1', 'legacy-http', 'none'] },
@@ -388,6 +474,7 @@ try {
   writeFileSync(configPath, JSON.stringify(config));
   await smoke.releasePorts();
   child = await smoke.start(configPath, config.length);
+  await checkPrivateRoutes(privatePort, deadAddress);
   const client = smoke.track(http2.connect(`https://127.0.0.1:${tlsPort}`, {
     rejectUnauthorized: false, servername: 'localhost', minVersion: 'TLSv1.3', ecdhCurve: 'X25519:P-384',
   }));

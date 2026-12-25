@@ -75,12 +75,19 @@ Temporary listeners use ephemeral ports and localhost-only allowlists. Fixtures
 are created beneath `$HOME/tmp` and removed on completion or failure. The test
 has a 30-second deadline and cleans up its child process and sockets. It also
 checks that invalid reloads retain the last-good configuration and repeated
-atomic file replacements remain observable.
+atomic file replacements remain observable. After a successful reload, an
+answered HTTP/2 session with no idle limit receives GOAWAY and a new session
+serves the replacement content.
 Listener-failure checks cover occupied ports and TCP accept failure under a
 child-local file-descriptor limit. Bind failures must exit nonzero without
 panicking; accept failures must leave the process running and recover after
 file descriptors are released.
 
+The HTTP/2 test compares missing, wrong and repeated routing keys, an unknown
+path and a dead backend over plain and TLS HTTP/1 and plaintext HTTP/2. Each
+failure produces an empty EOF on HTTP/1 or the same stream reset on HTTP/2.
+Fresh HTTP/2 sessions also compare GOAWAY codes, last stream IDs and socket
+endings. Each dead-backend probe must log its failed connection.
 The HTTP/2 test additionally requires `openssl` for ephemeral certificates. Its
 independent Node HTTP/2 peers cover opt-in plaintext H1/H2 detection, protocol
 allowlists, derived and explicit TLS ALPN (including empty/null lists), competing
@@ -111,7 +118,9 @@ configuration registration and routing: raw forwarding of unmatched TLS,
 specific routes and competing catch-alls, source-IP/SNI/ALPN precedence,
 absent SNI/ALPN, fallback across wildcard patterns, plaintext HTTP isolation,
 immediate server-first raw overrides, configuration-order ties, and terminal
-client-authentication failures. The Rust tests additionally exercise fragmented
+client-authentication failures. A dead backend must produce one warning naming
+its address exactly once for raw TCP, HTTP/1 and HTTP/2.
+The Rust tests additionally exercise fragmented
 and malformed ClientHellos, byte-exact replay after inspection timeouts, IPv6
 precedence, and handshake/backend failures without fallback.
 Raw replay coverage includes inspection-buffer exhaustion with unread trailing

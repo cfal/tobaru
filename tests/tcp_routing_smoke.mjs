@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
+import http2 from 'node:http2';
 import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -94,6 +95,14 @@ try {
   // Keeps a source port occupied without a listener to accept backend connections.
   const deadPort = await smoke.closedPort(fallbackPort);
   const deadRaw = await listener([raw(deadPort)]);
+  const deadAddress = `127.0.0.1:${deadPort}`;
+  const deadHttp = await listener([{
+    allowlist: '127.0.0.1/32', http_protocols: ['http1', 'http2'],
+    default_http_action: { type: 'forward', location: deadAddress },
+    http_paths: {
+      '/http2/': { http_action: { type: 'forward', upstream_protocol: 'http2', location: deadAddress } },
+    },
+  }]);
   const deadPass = await listener([{ ...pass('dead.example', undefined, '127.0.0.0/8'), location: `127.0.0.1:${deadPort}` }]);
   const mainPort = await listener([
     raw(), pass('specific.example', ['h2']), terminate('secure.example'),
@@ -204,6 +213,20 @@ try {
   await assert.rejects(anonymousCa.result);
 
   assert.equal(await response(smoke.track(net.connect(deadRaw, '127.0.0.1'))), '');
+  const deadPaths = [];
+  for (const upstream of ['http1', 'http2']) {
+    const h1Path = `/${upstream}/dead-h1`;
+    const h2Path = `/${upstream}/dead-h2`;
+    deadPaths.push(h1Path, h2Path);
+    const h1 = smoke.track(net.connect(deadHttp, '127.0.0.1'));
+    h1.write(`GET ${h1Path} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+    assert.equal(await response(h1), '');
+    const h2 = smoke.track(http2.connect(`http://127.0.0.1:${deadHttp}`));
+    const request = h2.request({ ':path': h2Path });
+    await once(request, 'close', { signal }).catch(error => assert.equal(error.code, 'ERR_HTTP2_STREAM_ERROR'));
+    assert.equal(request.rstCode, http2.constants.NGHTTP2_INTERNAL_ERROR);
+    h2.close();
+  }
   await tlsResponse(deadPass, 'dead.example').then(body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
   const reset = smoke.track(net.connect({ host: '127.0.0.1', port: deadPass, localAddress: smoke.logAddress() }));
   await once(reset, 'connect', { signal });
@@ -214,12 +237,21 @@ try {
     body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
   await tlsResponse(deadPass, 'no-alpn.example').then(
     body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
-  const warning = `cannot reach 127.0.0.1:${deadPort}:`;
-  await smoke.wait(child, `two ${warning} warnings and SNI mismatch logs for unmatched.example and no-alpn.example`, logs =>
-    logs.split(warning).length >= 3 && logs.includes('unmatched.example') && logs.includes('no-alpn.example'), 'logs');
-  const failures = child.logs.split('\n').filter(line => line.includes(warning));
-  assert.equal(failures.length, 2);
-  for (const line of failures) assert.match(line, / WARN .*127\.0\.0\.1:\d+ /);
+  const warning = `cannot reach ${deadAddress}:`;
+  await smoke.wait(child, `six ${warning} warnings and SNI mismatch logs for unmatched.example and no-alpn.example`, logs =>
+    logs.split(warning).length >= 7 && logs.includes('unmatched.example') && logs.includes('no-alpn.example'), 'logs');
+  const failures = child.logs.split('\n')
+    .map(line => line.replace(/^(\[[^\]]+\] (?:\[http\] )?)127\.0\.0\.1:\d+ /, '$1'))
+    .filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(deadAddress));
+  assert.equal(failures.length, 6);
+  for (const path of deadPaths) {
+    assert.equal(failures.filter(line => line.includes(` GET ${path} `)).length, 1);
+  }
+  for (const line of failures) {
+    assert.match(line, / WARN /);
+    assert(line.includes(warning), line);
+    assert.equal(line.split(deadAddress).length, 2, line);
+  }
   assert.equal(child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(resetClient)).length, 0);
   const failedTlsLines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(failedTlsClient));
   assert.equal(failedTlsLines.length, 1);

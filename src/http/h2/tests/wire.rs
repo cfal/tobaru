@@ -1924,3 +1924,62 @@ async fn keep_refusing_until_drain_deadline(
         .unwrap();
     assert!(refused >= 2);
 }
+
+#[tokio::test]
+async fn h2_connect_timeout_names_the_http1_backend() {
+    checked(connect_timeout("http1")).await;
+}
+
+#[tokio::test]
+async fn h2_connect_timeout_names_the_http2_backend() {
+    checked(connect_timeout("http2")).await;
+}
+
+async fn connect_timeout(protocol: &str) {
+    let (listener, address) = backend().await;
+    let action = action(json!({
+        "type": "forward", "upstream_protocol": protocol,
+        "location": {"address": address.to_string(), "client_tls": {"verify": false}}
+    }));
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut peer = Peer(client);
+    peer.0.write_all(PREFACE).await.unwrap();
+    peer.frame(4, 0, 0, &[]).await;
+    peer.headers(1, &request(&[]), true).await;
+    let mut connection = h2::server::handshake(server).await.unwrap();
+    let (request, response) = connection.accept().await.unwrap().unwrap();
+    let (parts, body) = request.into_parts();
+    let mut request = Request::from_parts(parts, ());
+    let mut context = testing_context();
+    context.config.connect_timeout_secs = 2.try_into().unwrap();
+    message::normalize_request(
+        &mut request,
+        context.config.max_header_list_size.get() as usize,
+    )
+    .unwrap();
+    let plan = exchange::Plan {
+        action: &action,
+        base_path: "/",
+        request_id: "timeout",
+    };
+    let mut body = H2Body::new(body);
+    let mut response = H2Response::new(response, Arc::new(AtomicBool::new(false)));
+    let forward = exchange::forward(&context, plan, request, &mut body, &mut response, false);
+    // Keeps the TLS handshake pending until the connection deadline expires.
+    let stall = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 22);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        socket
+    };
+    let (result, _socket) = tokio::join!(forward, stall);
+    tokio::time::resume();
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let failure = crate::tcp::BackendFailure::get(&error).expect("unnamed connection timeout");
+    assert_eq!(
+        failure.to_string(),
+        format!("cannot reach {address}: HTTP stream made no progress")
+    );
+}
