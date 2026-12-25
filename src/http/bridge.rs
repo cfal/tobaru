@@ -137,10 +137,10 @@ impl<R: AsyncRead + Unpin + Send> ReceiveBody for H1Body<R> {
         if self.done {
             return Ok(None);
         }
-        if !self.reader.unparsed_data().is_empty() {
-            if let Some(upload) = &self.upload {
-                upload.started();
-            }
+        if !self.reader.unparsed_data().is_empty()
+            && let Some(upload) = &self.upload
+        {
+            upload.started();
         }
         let mut io = super::upload::StartedRead {
             io: &mut self.io,

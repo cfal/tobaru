@@ -253,11 +253,10 @@ impl SendBody for H2Response {
             stream: send,
             finished,
         } = &mut *state
+            && !*finished
         {
-            if !*finished {
-                send.send_data(Bytes::new(), true).map_err(h2_error)?;
-                *finished = true;
-            }
+            send.send_data(Bytes::new(), true).map_err(h2_error)?;
+            *finished = true;
         }
         Ok(())
     }

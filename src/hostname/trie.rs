@@ -94,10 +94,8 @@ impl<V> DomainTrie<V> {
                     current = child;
                     // Only record wildcards when more labels remain, since a wildcard
                     // on this node means "match any subdomain below here."
-                    if !is_last {
-                        if let Some(ref wv) = current.wildcard_value {
-                            visit(i + 1, wv);
-                        }
+                    if !is_last && let Some(ref wv) = current.wildcard_value {
+                        visit(i + 1, wv);
                     }
                 }
                 None => return,

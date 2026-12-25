@@ -394,13 +394,12 @@ pub(super) fn authority(value: &str) -> io::Result<http::uri::Authority> {
         }
         value.split_once(':').map(|(_, port)| port)
     };
-    if let Some(port) = port {
-        if port.is_empty()
+    if let Some(port) = port
+        && (port.is_empty()
             || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err()
-        {
-            return Err(invalid("Invalid authority port"));
-        }
+            || port.parse::<u16>().is_err())
+    {
+        return Err(invalid("Invalid authority port"));
     }
     Ok(parsed)
 }

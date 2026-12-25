@@ -410,10 +410,8 @@ impl Checker<'_> {
             },
         };
         self.check_map(config, "", if udp { UDP_LISTENER } else { TCP_LISTENER });
-        if !udp {
-            if let Some(keepalive) = self.field(config, "", "tcp_keepalive") {
-                self.check_map(keepalive, "tcp_keepalive", KEEPALIVE);
-            }
+        if !udp && let Some(keepalive) = self.field(config, "", "tcp_keepalive") {
+            self.check_map(keepalive, "tcp_keepalive", KEEPALIVE);
         }
         let Some((target_name, targets)) = setting_entry(config, &["targets", "target"]) else {
             return;

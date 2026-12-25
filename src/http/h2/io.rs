@@ -215,13 +215,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for TimedIo<T> {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if let Some(timer) = &mut this.deadline {
-            if timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Incomplete HTTP/2 frame or header block",
-                )));
-            }
+        if let Some(timer) = &mut this.deadline
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Incomplete HTTP/2 frame or header block",
+            )));
         }
         let before = out.filled().len();
         let result = if !this.initial.is_empty() {

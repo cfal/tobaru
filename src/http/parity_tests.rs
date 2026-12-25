@@ -1211,10 +1211,8 @@ async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) -> Opt
         drop(sender);
         drop(driver);
         let _ = (&mut session.0).await.unwrap();
-        if !upstream_h2 {
-            if let Some(task) = &mut server {
-                (&mut task.0).await.unwrap();
-            }
+        if !upstream_h2 && let Some(task) = &mut server {
+            (&mut task.0).await.unwrap();
         }
     } else {
         request.line.push_str(" /public/a.txt HTTP/1.1");
@@ -1239,10 +1237,11 @@ async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) -> Opt
         if let Some(reply) = rejected {
             record(reply, 1);
         }
-        if !upstream_h2 && exchanges[0].0.is_some() {
-            if let Some(task) = &mut server {
-                (&mut task.0).await.unwrap();
-            }
+        if !upstream_h2
+            && exchanges[0].0.is_some()
+            && let Some(task) = &mut server
+        {
+            (&mut task.0).await.unwrap();
         }
     }
     assert!(requests.is_empty(), "unexpected extra backend request");

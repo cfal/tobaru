@@ -158,21 +158,19 @@ pub(crate) async fn prepare_tcp_server(
                 continue;
             };
 
-            if tcp_nodelay {
-                if let Err(e) = stream.set_nodelay(true) {
-                    error!("Failed to set tcp_nodelay on server stream: {}", e);
-                }
+            if tcp_nodelay && let Err(e) = stream.set_nodelay(true) {
+                error!("Failed to set tcp_nodelay on server stream: {}", e);
             }
 
             // Apply TCP keepalive on server-side (client-facing) connection
-            if let Some(keepalive_config) = tcp_keepalive.resolve_for_server() {
-                if let Err(e) = crate::net::socket::set_tcp_keepalive(
+            if let Some(keepalive_config) = tcp_keepalive.resolve_for_server()
+                && let Err(e) = crate::net::socket::set_tcp_keepalive(
                     &stream,
                     Duration::from_secs(keepalive_config.idle_secs),
                     Duration::from_secs(keepalive_config.interval_secs),
-                ) {
-                    error!("Failed to set tcp_keepalive on server stream: {}", e);
-                }
+                )
+            {
+                error!("Failed to set tcp_keepalive on server stream: {}", e);
             }
 
             let routes = routes.clone();

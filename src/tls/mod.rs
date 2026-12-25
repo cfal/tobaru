@@ -342,13 +342,12 @@ impl rustls::server::danger::ClientCertVerifier for ClientFingerprintVerifier {
         intermediates: &[CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        if let Some(ref webpki_verifier) = self.webpki_verifier {
-            if webpki_verifier
+        if let Some(ref webpki_verifier) = self.webpki_verifier
+            && webpki_verifier
                 .verify_client_cert(end_entity, intermediates, now)
                 .is_ok()
-            {
-                return Ok(rustls::server::danger::ClientCertVerified::assertion());
-            }
+        {
+            return Ok(rustls::server::danger::ClientCertVerified::assertion());
         }
 
         let fingerprint =

@@ -199,10 +199,10 @@ impl Session {
     }
 
     pub fn failed(&self, id: &Id, peer: &Peer) {
-        if let Some(state) = self.state.lock().as_mut() {
-            if state.credits.remove(id).is_some() {
-                state.backoff(peer);
-            }
+        if let Some(state) = self.state.lock().as_mut()
+            && state.credits.remove(id).is_some()
+        {
+            state.backoff(peer);
         }
         self.wake.notify_waiters();
     }

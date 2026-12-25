@@ -401,11 +401,12 @@ mod tests {
             if me.pos == me.data.len() {
                 return Poll::Ready(Ok(()));
             }
-            if let Some((at, need)) = me.hold {
-                if me.pos >= at && (me.flushed.len() < need || (need == 0 && !me.shutdown_done)) {
-                    me.held = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
+            if let Some((at, need)) = me.hold
+                && me.pos >= at
+                && (me.flushed.len() < need || (need == 0 && !me.shutdown_done))
+            {
+                me.held = Some(cx.waker().clone());
+                return Poll::Pending;
             }
             let space = b.remaining().min(me.data.len() - me.pos);
             let n = me.rng.random_range(1..=me.chaos.max.min(space));

@@ -49,10 +49,11 @@ impl Upgrade {
 
 impl<'a> Session<'a> {
     async fn target_for(&mut self, action: &'a Action) -> io::Result<CachedTarget<'a>> {
-        if let Some(target) = &mut self.cached_target {
-            if std::ptr::eq(target.action, action) && transport_is_idle(&mut target.stream).await {
-                return Ok(self.cached_target.take().unwrap());
-            }
+        if let Some(target) = &mut self.cached_target
+            && std::ptr::eq(target.action, action)
+            && transport_is_idle(&mut target.stream).await
+        {
+            return Ok(self.cached_target.take().unwrap());
         }
         self.close_target().await;
         let Action::Forward { destinations, .. } = action else {

@@ -140,10 +140,13 @@ impl HttpPathAction {
                 local_response_headers(&config.response_headers)?;
             }
             Self::Forward(config) => {
-                if let Some(path) = &config.replacement_path {
-                    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                        return Err("HTTP replacement_path must not contain whitespace or control characters".into());
-                    }
+                if let Some(path) = &config.replacement_path
+                    && path.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(
+                        "HTTP replacement_path must not contain whitespace or control characters"
+                            .into(),
+                    );
                 }
                 for patch in [&config.request_header_patch, &config.response_header_patch]
                     .into_iter()

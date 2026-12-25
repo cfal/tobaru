@@ -120,10 +120,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for StartedRead<'_, R> {
         let this = self.get_mut();
         let before = buffer.filled().len();
         let result = Pin::new(&mut *this.io).poll_read(cx, buffer);
-        if buffer.filled().len() > before {
-            if let Some(upload) = this.upload {
-                upload.started();
-            }
+        if buffer.filled().len() > before
+            && let Some(upload) = this.upload
+        {
+            upload.started();
         }
         result
     }

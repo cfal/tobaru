@@ -292,14 +292,13 @@ fn expire_ended_associations(
         .front()
         .is_some_and(|(deadline, _, _)| *deadline <= now)
     {
-        if let Some((_, client_address, task_id)) = ended.pop_front() {
-            if associations
+        if let Some((_, client_address, task_id)) = ended.pop_front()
+            && associations
                 .get(&client_address)
                 .is_some_and(|association| association.join_handle.id() == task_id)
-            {
-                debug!("Removing ended association: {:?}", client_address);
-                associations.remove(&client_address);
-            }
+        {
+            debug!("Removing ended association: {:?}", client_address);
+            associations.remove(&client_address);
         }
     }
 }

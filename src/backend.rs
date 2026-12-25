@@ -263,19 +263,19 @@ pub(crate) async fn connect(
         Destination::Address(NetLocation { address, port }) => {
             let target_addr = resolve_host((address.as_str(), *port)).await?;
             let tcp_stream = TcpStream::connect(target_addr).await?;
-            if backend.options.tcp_nodelay {
-                if let Err(e) = tcp_stream.set_nodelay(true) {
-                    error!("Failed to set tcp_nodelay on target stream: {}", e);
-                }
+            if backend.options.tcp_nodelay
+                && let Err(e) = tcp_stream.set_nodelay(true)
+            {
+                error!("Failed to set tcp_nodelay on target stream: {}", e);
             }
-            if let Some(keepalive_config) = backend.options.tcp_keepalive {
-                if let Err(e) = crate::net::socket::set_tcp_keepalive(
+            if let Some(keepalive_config) = backend.options.tcp_keepalive
+                && let Err(e) = crate::net::socket::set_tcp_keepalive(
                     &tcp_stream,
                     Duration::from_secs(keepalive_config.idle_secs),
                     Duration::from_secs(keepalive_config.interval_secs),
-                ) {
-                    error!("Failed to set tcp_keepalive on target stream: {}", e);
-                }
+                )
+            {
+                error!("Failed to set tcp_keepalive on target stream: {}", e);
             }
             debug!(
                 "Connected to remote: {} using local addr {:?}",
