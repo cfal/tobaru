@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_util::pair;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
@@ -285,7 +285,7 @@ async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
             TcpKeepaliveOption::default(),
             vec![config],
             std::num::NonZeroUsize::new(256),
-            Arc::new(Admission::default()),
+            Arc::new(Counter::default()),
             &crate::tunnel::Registry::default(),
         )
         .await;

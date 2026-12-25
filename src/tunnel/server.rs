@@ -2,21 +2,23 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 
-use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+use tokio::time::{Duration, Instant};
 
 use super::broker::{Endpoint, Open, Peer, Session};
 use super::control::Pumps;
 use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{timed_out, unavailable, Counter, Gate, Permit};
+use super::state::{acquire, before, timed_out, unavailable, Gate};
 use super::stream::{Channel, DataStream, ServerIo};
 use super::tls;
+use crate::counter::{Counter, Permit};
+use crate::tokio_util::{accept_retry, transport_is_idle};
+
+// The log target and name of the tunnel listener, which `RUST_LOG` filters by.
+const LOG_SOURCE: (&str, &str) = ("tobaru::tunnel::server", "Tunnel");
 
 #[cfg(test)]
 mod tests;
@@ -42,7 +44,7 @@ impl Server {
         self: Arc<Self>,
         accept: impl FnMut() -> F + Copy,
     ) -> io::Result<()> {
-        let pending_accept = accept_retry(accept, self.address);
+        let pending_accept = accept_retry(accept, self.address, LOG_SOURCE);
         tokio::pin!(pending_accept);
         let mut children = JoinSet::new();
         loop {
@@ -55,11 +57,11 @@ impl Server {
                     }
                 }
                 (stream, _) = &mut pending_accept => {
-                    pending_accept.set(accept_retry(accept, self.address));
+                    pending_accept.set(accept_retry(accept, self.address, LOG_SOURCE));
                     let Ok(permit) = self.endpoint.accept() else {
                         continue;
                     };
-                    let Ok(handshake) = self.handshakes.acquire(self.max_handshakes) else {
+                    let Ok(handshake) = acquire(&self.handshakes, self.max_handshakes) else {
                         continue;
                     };
                     let server = self.clone();
@@ -85,23 +87,18 @@ impl Server {
         tls::socket_options(&stream)?;
         let acceptor =
             tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
-        let start = timeout(Duration::from_secs(3), acceptor)
-            .await
-            .map_err(|_| timed_out())??;
-        let mut stream = timeout_at(
+        let start = before(Instant::now() + Duration::from_secs(3), acceptor).await?;
+        let mut stream = before(
             deadline,
             start.into_stream_with(self.tls.clone(), |connection| {
                 connection.set_buffer_limit(Some(32768));
             }),
         )
-        .await
-        .map_err(|_| timed_out())??;
+        .await?;
         drop(handshake);
         let fingerprint = tls::identity(stream.get_ref().1)?;
         let identity = self.identities.get(&fingerprint).ok_or_else(unavailable)?;
-        let first = timeout_at(deadline, protocol::read(&mut stream))
-            .await
-            .map_err(|_| timed_out())??;
+        let first = before(deadline, protocol::read(&mut stream)).await?;
         match first {
             Message::ControlHello { peer, services, .. } if peer == *identity => {
                 let peer = self.peers.get(&peer).ok_or_else(unavailable)?.clone();
@@ -154,8 +151,8 @@ impl Server {
         let id = Id::new();
         let mut names: Vec<_> = services.iter().cloned().collect();
         names.sort();
-        timeout(
-            Duration::from_secs(10),
+        before(
+            Instant::now() + Duration::from_secs(10),
             protocol::write(
                 &mut stream,
                 &Message::ControlReady {
@@ -164,8 +161,7 @@ impl Server {
                 },
             ),
         )
-        .await
-        .map_err(|_| timed_out())??;
+        .await?;
         let mut pumps = Pumps::new(stream, None);
         let session = Arc::new(Session::new(
             id,
@@ -182,30 +178,6 @@ impl Server {
         drop(cleanup);
         pumps.stop().await;
         result
-    }
-}
-
-async fn accept_retry<T, F: Future<Output = io::Result<T>>>(
-    mut accept: impl FnMut() -> F,
-    address: SocketAddr,
-) -> T {
-    let mut failed = false;
-    loop {
-        match accept().await {
-            Ok(accepted) => {
-                if failed {
-                    log::info!("Tunnel accept recovered on {address}");
-                }
-                return accepted;
-            }
-            Err(error) => {
-                if !failed {
-                    log::warn!("Tunnel accept failed on {address}: {error}; retrying");
-                    failed = true;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
     }
 }
 
@@ -258,15 +230,6 @@ async fn run_control(peer: &Peer, session: &Session, pumps: &mut Pumps) -> io::R
     }
 }
 
-async fn transport_is_idle(stream: &mut ServerIo) -> bool {
-    std::future::poll_fn(|cx| {
-        let mut byte = [0];
-        let mut buf = ReadBuf::new(&mut byte);
-        Poll::Ready(Pin::new(&mut *stream).poll_read(cx, &mut buf).is_pending())
-    })
-    .await
-}
-
 async fn exchange_open(
     stream: &mut ServerIo,
     service: &str,
@@ -279,7 +242,7 @@ async fn exchange_open(
     if remaining == 0 {
         return Err(timed_out());
     }
-    timeout_at(
+    before(
         attachment_deadline.min(open_deadline),
         protocol::write(
             stream,
@@ -289,8 +252,7 @@ async fn exchange_open(
             },
         ),
     )
-    .await
-    .map_err(|_| timed_out())??;
+    .await?;
     match protocol::read(stream).await? {
         Message::Ready {} => Ok(()),
         Message::OpenFailed { code } => Err(io::Error::new(
@@ -328,19 +290,13 @@ async fn serve_data(
         session.wake.notify_waiters();
         return Err(unavailable());
     }
-    let exchange = timeout_at(
-        open.deadline,
-        exchange_open(
-            &mut channel.io,
-            &open.service,
-            open.deadline,
-            attachment_deadline,
-        ),
-    );
     let result = tokio::select! {
         biased;
         _ = open.reply.closed() => return Ok(()),
-        result = exchange => result.map_err(|_| timed_out()).and_then(|result| result),
+        result = before(
+            open.deadline,
+            exchange_open(&mut channel.io, &open.service, open.deadline, attachment_deadline),
+        ) => result,
     };
     if let Err(error) = result {
         let _ = open.reply.send(Err(error));

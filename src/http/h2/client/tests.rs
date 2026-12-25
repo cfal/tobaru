@@ -1,4 +1,7 @@
-use super::super::tests::{action, collect, configured_frontend, h2_backend, head, runtime};
+use super::super::tests::{
+    action, collect, configured_frontend, h2_backend, head, http_target, is_proxy_reset, runtime,
+    shared_frontend, testing_context,
+};
 use super::super::Context;
 use super::*;
 use crate::test_util::{checked, listener as backend, Task};
@@ -26,7 +29,7 @@ fn upstream(addr: std::net::SocketAddr) -> TargetHttpActionData {
 }
 
 fn limited(limit: usize) -> Context {
-    let mut context = Context::testing();
+    let mut context = testing_context();
     context.config.max_backend_connections = limit.try_into().unwrap();
     context.physical_backends = Arc::new(Semaphore::new(limit));
     context
@@ -159,7 +162,10 @@ async fn upstream_shared_limit_skips_failed_connect() {
         b.physical_backends = a.physical_backends.clone();
         let (_closed, dead) = crate::test_util::closed_port();
         for _ in 0..2 {
-            assert!(open(&a, &upstream(dead)).await.is_err());
+            let error = open(&a, &upstream(dead)).await.err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            let expected = format!("cannot reach {dead}: ");
+            assert!(error.to_string().starts_with(&expected), "{error}");
         }
         let (addr, _, _backend) = responding_backend().await;
         idle(&a, addr, 14).await;
@@ -350,6 +356,49 @@ async fn upstream_h1_reclaims_idle_h2_connection() {
         let (response, _) = client.send_request(upstream_request(), true).unwrap();
         assert_eq!(response.await.unwrap().status(), 200);
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_to_an_h1_backend_refused_by_the_physical_limit_keeps_the_turn() {
+    use crate::config::Http2Config;
+    checked(async {
+        let (listener, addr) = backend().await;
+        let _responder = Task(tokio::spawn(async move {
+            let (mut io, _) = listener.accept().await.unwrap();
+            head(&mut io).await;
+            io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }));
+        let http = runtime(
+            // Nothing listens on port 0, so moving on to the second destination fails.
+            action(json!({"type":"forward","locations":[addr.to_string(), "127.0.0.1:0"]})),
+            Http2Config {
+                max_backend_connections: 1.try_into().unwrap(),
+                ..Default::default()
+            },
+            None,
+        );
+        // Takes the only permit for a physical connection and leaves the exchange limit
+        // free, so that the check before the destination refuses the request.
+        let physical = http
+            .h2_admission
+            .physical_backends
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let target = http_target(http);
+        let (mut client, _driver, _proxy) = shared_frontend(target.clone()).await;
+        let (response, _) = client.send_request(upstream_request(), true).unwrap();
+        assert!(is_proxy_reset(&response.await.unwrap_err()));
+        drop(physical);
+        // An unanswered request ends its connection, so the next one comes from a new client.
+        let (mut client, _driver, _proxy) = shared_frontend(target).await;
+        let (response, _) = client.send_request(upstream_request(), true).unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
     })
     .await;
 }

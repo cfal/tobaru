@@ -21,6 +21,7 @@ pub(crate) fn h1_frontend(http: HttpTargetData) -> (UnixStream, Task<std::io::Re
             Box::new(server),
             &"127.0.0.1:1".parse().unwrap(),
             None,
+            false,
         )
         .await
     }));
@@ -599,7 +600,6 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
         frame: Option<BodyFrame>,
     }
 
-    #[async_trait::async_trait]
     impl ReceiveBody for CompletedAfterFinal {
         fn watch_upload(&mut self, upload: &mut Upload) {
             self.upload = Some(upload.clone());
@@ -630,7 +630,7 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
         let action = action(json!({
             "type": "forward", "location": addr.to_string(), "upstream_protocol": "http2"
         }));
-        let mut context = Context::testing();
+        let mut context = testing_context();
         context.backends = Arc::new(Semaphore::new(1));
         for path in ["/eof", "/empty-data", "/trailers"] {
             for _ in 0..16 {

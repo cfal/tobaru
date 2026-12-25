@@ -1,7 +1,7 @@
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 
@@ -32,31 +32,32 @@ pub(super) enum BodyFrame {
     Trailers(HeaderMap),
 }
 
-#[async_trait]
 pub(super) trait ReceiveBody: Send {
     fn watch_upload(&mut self, _upload: &mut super::upload::Upload) {}
-    async fn next(&mut self) -> io::Result<Option<BodyFrame>>;
+    fn next(&mut self) -> impl Future<Output = io::Result<Option<BodyFrame>>> + Send;
     fn release(&mut self, _bytes: usize) -> io::Result<()> {
         Ok(())
     }
 }
 
-#[async_trait]
 pub(super) trait SendBody: Send {
-    async fn data(&mut self, data: Bytes) -> io::Result<()>;
-    async fn trailers(&mut self, trailers: HeaderMap) -> io::Result<()>;
-    async fn finish(&mut self) -> io::Result<()>;
+    fn data(&mut self, data: Bytes) -> impl Future<Output = io::Result<()>> + Send;
+    fn trailers(&mut self, trailers: HeaderMap) -> impl Future<Output = io::Result<()>> + Send;
+    fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
-#[async_trait]
 pub(super) trait Respond: SendBody {
     fn early_final(&mut self) {}
-    async fn head(&mut self, response: Response<()>, end: bool) -> io::Result<()>;
+    fn head(
+        &mut self,
+        response: Response<()>,
+        end: bool,
+    ) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 pub(super) async fn progress<T>(
     seconds: u64,
-    operation: impl std::future::Future<Output = io::Result<T>>,
+    operation: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     tokio::time::timeout(Duration::from_secs(seconds), operation)
         .await
@@ -80,10 +81,7 @@ impl Activity {
         *self.last.lock() = tokio::time::Instant::now();
     }
 
-    pub async fn wait<T>(
-        &self,
-        operation: impl std::future::Future<Output = io::Result<T>>,
-    ) -> io::Result<T> {
+    pub async fn wait<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let started = tokio::time::Instant::now();
         tokio::pin!(operation);
         loop {
@@ -110,7 +108,7 @@ pub(super) struct BodyPolicy<'a> {
 }
 
 impl BodyPolicy<'_> {
-    async fn read(&self, from: &mut (impl ReceiveBody + ?Sized)) -> io::Result<Option<BodyFrame>> {
+    async fn read(&self, from: &mut impl ReceiveBody) -> io::Result<Option<BodyFrame>> {
         if let Some(upload) = self.upload {
             upload.read(self.activity, from.next()).await
         } else {
@@ -125,10 +123,7 @@ impl BodyPolicy<'_> {
         }
     }
 
-    async fn write<T>(
-        &self,
-        operation: impl std::future::Future<Output = io::Result<T>>,
-    ) -> io::Result<T> {
+    async fn write<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         if self.upload.is_some() {
             let result = operation.await;
             self.activity.touch();
@@ -140,8 +135,8 @@ impl BodyPolicy<'_> {
 }
 
 pub(super) async fn copy_body(
-    from: &mut (impl ReceiveBody + ?Sized),
-    to: &mut (impl SendBody + ?Sized),
+    from: &mut impl ReceiveBody,
+    to: &mut impl SendBody,
     expected: Option<u64>,
     policy: &BodyPolicy<'_>,
     header_limit: usize,

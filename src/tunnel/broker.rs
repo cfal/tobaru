@@ -7,9 +7,10 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{Duration, Instant};
 
 use super::protocol::{Id, Message};
-use super::state::{busy, timed_out, unavailable, Counter, Gate, Permit, Stop};
+use super::state::{acquire, before, busy, timed_out, unavailable, Gate, Stop};
 use super::stream::DataStream;
 use crate::config::tunnel::TunnelPeerConfig;
+use crate::counter::{Counter, Permit};
 
 pub struct Endpoint {
     pub accepted: Arc<Counter>,
@@ -29,14 +30,14 @@ impl Endpoint {
     }
     pub fn accept(&self) -> io::Result<Permit> {
         let _lock = self.scheduling.lock();
-        self.accepted.acquire(self.limit)
+        acquire(&self.accepted, self.limit)
     }
     fn reserve(&self) -> io::Result<Permit> {
         let _lock = self.scheduling.lock();
         if self.accepted.count() + self.credits.count() >= self.limit {
             return Err(busy());
         }
-        self.credits.acquire(self.limit)
+        acquire(&self.credits, self.limit)
     }
 }
 
@@ -102,8 +103,8 @@ impl Peer {
             if !session.services.contains(service) {
                 return Err(unavailable());
             }
-            let active = self.active.acquire(self.config.max_active_connections)?;
-            let pending = self.pending.acquire(self.config.max_pending_opens)?;
+            let active = acquire(&self.active, self.config.max_active_connections)?;
+            let pending = acquire(&self.pending, self.config.max_pending_opens)?;
             let (tx, rx) = oneshot::channel();
             session
                 .state
@@ -122,10 +123,7 @@ impl Peer {
             (rx, session)
         };
         let _wake = WakeOnDrop(session);
-        tokio::time::timeout_at(deadline, rx)
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|_| unavailable())?
+        before(deadline, async { rx.await.map_err(|_| unavailable())? }).await
     }
 }
 
@@ -248,7 +246,7 @@ impl Session {
         }
         let wanted = state.opens.len().saturating_sub(state.credits.len());
         for _ in 0..wanted.min(4usize.saturating_sub(state.credits.len())) {
-            let Ok(physical) = peer.physical.acquire(peer.config.max_active_connections) else {
+            let Ok(physical) = acquire(&peer.physical, peer.config.max_active_connections) else {
                 break;
             };
             let Ok(endpoint) = peer.endpoint.reserve() else {
@@ -288,7 +286,7 @@ impl SessionState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{expect_create_data, harness};
+    use super::super::test_support::{ends_at, expect_create_data, harness};
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -690,6 +688,26 @@ mod tests {
             .open("web", Instant::now() + Duration::from_secs(1))
             .await
             .is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_reply_uses_the_callers_absolute_deadline() {
+        let (peer, _session, _messages) = harness(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = ends_at(deadline, peer.open("web", deadline)).await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_open_reply_is_unavailable_instead_of_timed_out() {
+        let (peer, session, _messages) = harness(1);
+        let mut opening = Box::pin(peer.open("web", Instant::now() + Duration::from_secs(60)));
+        assert!(futures::poll!(&mut opening).is_pending());
+        session.close();
+        assert!(matches!(futures::poll!(&mut opening),
+            std::task::Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected));
+        assert_eq!(peer.active.count(), 0);
+        assert_eq!(peer.pending.count(), 0);
     }
 
     #[test]

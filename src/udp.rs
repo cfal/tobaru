@@ -2,10 +2,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use futures::join;
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use parking_lot::Mutex;
@@ -16,6 +14,7 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::{interval_at, Duration, Instant};
 
 use crate::config::{IpMask, IpMaskSelection, NetLocation, UdpTargetConfig};
+use crate::destinations::Destinations;
 use crate::iptables_util::{configure_iptables, Protocol};
 use crate::tokio_util::resolve_host;
 
@@ -34,8 +33,7 @@ const DEFAULT_ASSOCIATION_TIMEOUT_SECS: u32 = 200;
 type EndedQueue = VecDeque<(Instant, SocketAddr, Id)>;
 
 struct UdpTargetData {
-    addresses: Vec<NetLocation>,
-    next_address_index: AtomicUsize,
+    addresses: Destinations<NetLocation>,
     association_timeout_secs: u32,
     queue_capacity: NonZeroU16,
 }
@@ -77,8 +75,7 @@ pub fn prepare_udp_server(
         }
 
         let target_data = Arc::new(UdpTargetData {
-            addresses: addresses.into_vec(),
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(addresses.into_vec())?,
             association_timeout_secs,
             queue_capacity,
         });
@@ -238,11 +235,7 @@ fn forward_packet(
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(_) if at_capacity => return Ok(()),
         Entry::Vacant(entry) => {
-            // fetch_add wraps around on overflow.
-            let index = target_data
-                .next_address_index
-                .fetch_add(1, Ordering::Relaxed);
-            let target_address = &target_data.addresses[index % target_data.addresses.len()];
+            let target_address = target_data.addresses.next();
             debug!("Creating new association: {} -> {}", addr, target_address);
             entry.insert(Association::new(
                 addr,
@@ -461,26 +454,125 @@ async fn run_forward_tasks(
     let forward_socket = UdpSocket::bind(bind_address).await.map(Arc::new)?;
     forward_socket.connect(forward_addr).await?;
 
-    join!(
-        run_forward_to_target_task(rx, forward_socket.clone(), last_active.clone()),
-        run_forward_from_target_task(forward_socket, server_socket, client_address, last_active)
-    );
+    forward_on_socket(
+        client_address,
+        server_socket,
+        forward_socket,
+        last_active,
+        rx,
+    )
+    .await;
     Ok(())
 }
 
+async fn forward_on_socket(
+    client_address: SocketAddr,
+    server_socket: Arc<UdpSocket>,
+    forward_socket: Arc<UdpSocket>,
+    last_active: Arc<Mutex<Instant>>,
+    rx: Receiver<Box<[u8]>>,
+) {
+    // Polls the sender first so a queued datagram is retried before the receiver sleeps on a refusal.
+    tokio::join!(
+        biased;
+        run_forward_to_target_task(rx, forward_socket.clone(), last_active.clone()),
+        run_forward_from_target_task(forward_socket, server_socket, client_address, last_active)
+    );
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::tcp::destinations_tests::{Site, Step};
     use crate::test_util::Task;
     use std::net::{Ipv4Addr, Shutdown};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::Interest;
+
+    /// Runs the destination scenarios of `tcp::destinations_tests` through `forward_packet`.
+    pub(crate) async fn destinations(
+        sites: [Site; 2],
+        max_associations: Option<NonZeroUsize>,
+        steps: &'static [Step],
+    ) {
+        let server = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        // A closed UDP port keeps its association, so an unreachable destination
+        // is a name that fails to resolve.
+        let addresses: Vec<NetLocation> = sites
+            .iter()
+            .map(|site| {
+                if site.reachable {
+                    site.address.to_string().parse().unwrap()
+                } else {
+                    failing_name_location(0)
+                }
+            })
+            .collect();
+        let target = UdpTargetData {
+            addresses: Destinations::new(addresses).unwrap(),
+            association_timeout_secs: 60,
+            queue_capacity: NonZeroU16::new(8).unwrap(),
+        };
+        let mut associations = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let mut clients: Vec<UdpSocket> = Vec::new();
+        for &step in steps {
+            while clients.len() <= step.client() {
+                clients.push(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            }
+            let socket = &clients[step.client()];
+            let address = socket.local_addr().unwrap();
+            if let Step::Closed(_) = step {
+                // Idle cleanup removes the association the same way.
+                associations.remove(&address);
+                continue;
+            }
+            forward_packet(
+                &mut associations,
+                max_associations,
+                address,
+                &server,
+                &target,
+                b"ping",
+                &mut tasks,
+            )
+            .unwrap();
+            let mut byte = [0];
+            let outcome = if !associations.contains_key(&address) {
+                Step::Refused(step.client())
+            } else {
+                tokio::select! {
+                    received = socket.recv_from(&mut byte) => {
+                        received.unwrap();
+                        Step::Hit(step.client(), byte[0])
+                    }
+                    ended = async {
+                        loop {
+                            match tasks.join_next().await {
+                                Some(Ok(client)) => break client,
+                                // The task of an association that was removed.
+                                Some(Err(error)) => assert!(error.is_cancelled(), "{error}"),
+                                None => std::future::pending().await,
+                            }
+                        }
+                    } => {
+                        assert_eq!(ended, address);
+                        Step::Unreachable(step.client())
+                    }
+                }
+            };
+            assert_eq!(outcome, step);
+        }
+        drop(associations);
+        tasks.shutdown().await;
+    }
 
     #[tokio::test]
     async fn configured_packet_budget_bounds_bursts_before_tasks_can_drain() {
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: vec!["127.0.0.1:9".parse::<NetLocation>().unwrap()],
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(vec!["127.0.0.1:9".parse::<NetLocation>().unwrap()])
+                .unwrap(),
             association_timeout_secs: 200,
             queue_capacity: NonZeroU16::new(8).unwrap(),
         };
@@ -732,11 +824,11 @@ mod tests {
                 let server_socket =
                     Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
                 let target = UdpTargetData {
-                    addresses: vec![
+                    addresses: Destinations::new(vec![
                         failing_name_location(backend_port),
                         net_location(backend_port),
-                    ],
-                    next_address_index: AtomicUsize::new(0),
+                    ])
+                    .unwrap(),
                     association_timeout_secs: 60,
                     queue_capacity: NonZeroU16::new(8).unwrap(),
                 };
@@ -962,6 +1054,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let received = tokio::select! {
+            _ = real_timeout() => panic!("test timed out"),
             result = client.recv(&mut buf) => result,
             joined = &mut task.0 => panic!("reader task ended before relaying: {:?}", joined),
         };
@@ -972,6 +1065,65 @@ mod tests {
             "paused clock advanced by {:?}, expected at least {RECV_ERROR_PAUSE:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn queued_datagram_is_sent_before_receiver_pauses_on_refusal() {
+        let target_port = closed_low_port().await;
+        let target_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target_port));
+        let forward_socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        forward_socket.connect(target_addr).await.unwrap();
+
+        let server_socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client_address = client.local_addr().unwrap();
+        let (tx, rx) = channel(4);
+        let mut forward = std::pin::pin!(forward_on_socket(
+            client_address,
+            server_socket,
+            forward_socket.clone(),
+            Arc::new(Mutex::new(Instant::now())),
+            rx,
+        ));
+
+        assert!(futures::poll!(forward.as_mut()).is_pending());
+        forward_socket.send(b"induce").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            forward_socket.ready(Interest::ERROR),
+        )
+        .await
+        .expect("ICMP refusal did not arrive")
+        .unwrap();
+
+        let backend = bind_specific_loopback(target_port).await;
+        tx.try_send(b"request".to_vec().into_boxed_slice()).unwrap();
+
+        // No timer runs, so the paused clock only moves if the receiver sleeps on the refusal.
+        tokio::time::pause();
+        let start = Instant::now();
+        tokio::select! {
+            _ = real_timeout() => panic!("test timed out"),
+            _ = async {
+                assert!(futures::poll!(forward.as_mut()).is_pending());
+
+                let mut request = [0u8; 64];
+                let (n, peer) = tokio::select! {
+                    _ = forward.as_mut() => panic!("forward tasks ended"),
+                    result = backend.recv_from(&mut request) => result.unwrap(),
+                };
+                assert_eq!(&request[..n], b"request");
+                backend.send_to(b"reply", peer).await.unwrap();
+
+                let mut reply = [0u8; 64];
+                let n = tokio::select! {
+                    _ = forward.as_mut() => panic!("forward tasks ended"),
+                    result = client.recv(&mut reply) => result.unwrap(),
+                };
+                assert_eq!(&reply[..n], b"reply");
+            } => {}
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -1055,12 +1207,13 @@ mod tests {
         let backend = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: vec![
-                format!("127.0.0.1:{}", backend.local_addr().unwrap().port())
-                    .parse()
-                    .unwrap(),
-            ],
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(vec![format!(
+                "127.0.0.1:{}",
+                backend.local_addr().unwrap().port()
+            )
+            .parse()
+            .unwrap()])
+            .unwrap(),
             association_timeout_secs: 5,
             queue_capacity: NonZeroU16::new(8).unwrap(),
         };
@@ -1220,6 +1373,16 @@ mod tests {
         panic!("no low UDP port available");
     }
 
+    // Drops the sender on a real thread to signal timeout without a Tokio timer.
+    fn real_timeout() -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            drop(tx);
+        });
+        rx
+    }
+
     async fn closed_low_port() -> u16 {
         let socket = bind_low_loopback().await;
         let port = socket.local_addr().unwrap().port();
@@ -1247,8 +1410,7 @@ mod tests {
         let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server_address = server_socket.local_addr().unwrap();
         let target_data = Arc::new(UdpTargetData {
-            addresses,
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(addresses).unwrap(),
             association_timeout_secs: 60,
             queue_capacity: NonZeroU16::new(64).unwrap(),
         });

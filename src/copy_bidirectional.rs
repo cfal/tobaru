@@ -2,20 +2,16 @@
 //
 // Changes:
 // - Customizable buffer size
-// - Don't bother initializing buffer
 // - Read and write whenever there's a space
 // - Circular buffer
 
-use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::coop;
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
-
-use crate::util::allocate_vec;
+use std::task::{ready, Context, Poll};
 
 const DEFAULT_BUF_SIZE: usize = 16384;
 
@@ -31,7 +27,7 @@ struct CopyBuffer {
 
 impl CopyBuffer {
     pub fn new(size: usize, need_initial_flush: bool) -> Self {
-        let buf = allocate_vec(size);
+        let buf = vec![0; size];
         Self {
             read_done: false,
             need_flush: need_initial_flush,
@@ -132,18 +128,13 @@ impl CopyBuffer {
                 coop.made_progress();
             }
 
-            // If we've written all the data and we've seen EOF, finish the transfer.
+            // Finishes the transfer once EOF is seen and all buffered data is written and flushed.
             if self.read_done && self.cache_length == 0 {
                 return Poll::Ready(Ok(()));
             }
 
-            // Previously we kept going until both read and write were pending, but
-            // this might starve other tasks.
+            // Returns when a read or a write is pending, after any needed flush has finished.
             if read_pending || write_pending {
-                // If we got here,
-                // 1) we hit read_pending on the current iteration.
-                // 2) all data has been written successfully
-                // 3) there is no data left to write and we need to read more.
                 return Poll::Pending;
             }
         }
@@ -229,27 +220,19 @@ where
 /// writing any data read to the opposing stream.
 /// This happens in both directions concurrently.
 ///
-/// If an EOF is observed on one stream, [`shutdown()`] will be invoked on
-/// the other, and reading from that stream will stop. Copying of data in
-/// the other direction will continue.
+/// A direction is shut down when its reader reports EOF and its buffered data
+/// has been written and flushed, at which point [`poll_shutdown()`] is called on
+/// the corresponding writer. Copying in the other direction continues until that
+/// stream also reports EOF. The future returns `Ok(())` once both shutdowns have
+/// finished.
 ///
-/// The future will complete successfully once both directions of communication has been shut down.
-/// A direction is shut down when the reader reports EOF,
-/// at which point [`shutdown()`] is called on the corresponding writer. When finished,
-/// it will return a tuple of the number of bytes copied from a to b
-/// and the number of bytes copied from b to a, in that order.
-///
-/// [`shutdown()`]: crate::io::AsyncWriteExt::shutdown
+/// [`poll_shutdown()`]: tokio::io::AsyncWrite::poll_shutdown
 ///
 /// # Errors
 ///
 /// The future will immediately return an error if any IO operation on `a`
 /// or `b` returns an error. Some data read from either stream may be lost (not
 /// written to the other stream) in this case.
-///
-/// # Return value
-///
-/// Returns a tuple of bytes copied `a` to `b` and bytes copied `b` to `a`.
 pub async fn copy_bidirectional<A, B>(
     a: &mut A,
     b: &mut B,

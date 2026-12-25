@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use crate::counter::{Counter, Permit};
 use parking_lot::{Mutex, MutexGuard};
 use socket2::{SockRef, Socket};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::{timeout_at, Instant};
 
 pub fn unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "Reverse tunnel unavailable")
@@ -18,8 +20,21 @@ pub fn busy() -> io::Error {
         "Reverse tunnel capacity exhausted",
     )
 }
+/// Returns a permit of the counter, or the busy error when it is at its limit.
+pub fn acquire(counter: &Arc<Counter>, limit: usize) -> io::Result<Permit> {
+    counter.acquire(limit).ok_or_else(busy)
+}
 pub fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Reverse tunnel setup timed out")
+}
+/// Returns the result of the future, or the timeout error when it is not ready at `deadline`.
+pub async fn before<T>(
+    deadline: Instant,
+    future: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    timeout_at(deadline, future)
+        .await
+        .map_err(|_| timed_out())?
 }
 
 #[derive(Clone)]
@@ -41,49 +56,6 @@ impl Stop {
     pub async fn wait(&self) {
         let mut rx = self.0.subscribe();
         let _ = rx.wait_for(|stopped| *stopped).await;
-    }
-}
-
-#[derive(Default)]
-pub struct Counter {
-    used: AtomicUsize,
-}
-
-impl Counter {
-    pub fn count(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
-    }
-
-    #[allow(deprecated)] // fetch_update supports the Rust 1.88 MSRV.
-    pub fn acquire(self: &Arc<Self>, limit: usize) -> io::Result<Permit> {
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .map_err(|_| busy())?;
-        Ok(Permit(self.clone()))
-    }
-}
-
-pub struct Permit(Arc<Counter>);
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-#[derive(Default)]
-pub struct Counters(HashMap<String, Weak<Counter>>);
-
-impl Counters {
-    pub fn get(&mut self, key: String) -> Arc<Counter> {
-        self.0.retain(|_, value| value.strong_count() != 0);
-        if let Some(counter) = self.0.get(&key).and_then(Weak::upgrade) {
-            return counter;
-        }
-        let counter = Arc::new(Counter::default());
-        self.0.insert(key, Arc::downgrade(&counter));
-        counter
     }
 }
 
@@ -159,21 +131,6 @@ impl Drop for Revocation {
 mod tests {
     use super::*;
     use crate::test_util::pair;
-
-    #[test]
-    fn counters_survive_removal_readdition_and_lower_limits() {
-        let mut counters = Counters::default();
-        let old = counters.get("peer/home".into());
-        let first = old.acquire(2).unwrap();
-        let second = old.acquire(2).unwrap();
-        drop(old);
-        let new = counters.get("peer/home".into());
-        assert!(new.acquire(1).is_err());
-        drop(first);
-        assert!(new.acquire(1).is_err());
-        drop(second);
-        assert!(new.acquire(1).is_ok());
-    }
 
     #[tokio::test]
     async fn retiring_gate_revokes_unpolled_socket_and_never_reactivates() {

@@ -66,7 +66,10 @@ fn preparation_reuses_accounting_after_removal_and_lower_limits() {
     assert_eq!(other.active.count(), 0);
     assert_eq!(other.pending.count(), 0);
     assert_eq!(other.physical.count(), 0);
-    assert!(peer.endpoint.accept().is_err());
+    // The tunnel reports a full counter as busy.
+    assert!(
+        matches!(peer.endpoint.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    );
     for ((counter, limit), [first, second]) in [
         (&peer.active, peer.config.max_active_connections),
         (&peer.pending, peer.config.max_pending_opens),
@@ -78,11 +81,9 @@ fn preparation_reuses_accounting_after_removal_and_lower_limits() {
     .zip(held)
     {
         assert_eq!(counter.count(), 2);
-        assert!(
-            matches!(counter.acquire(limit), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
-        );
+        assert!(counter.acquire(limit).is_none());
         drop(first);
-        assert!(counter.acquire(limit).is_err());
+        assert!(counter.acquire(limit).is_none());
         drop(second);
         drop(counter.acquire(limit).unwrap());
         assert_eq!(counter.count(), 0);

@@ -37,7 +37,6 @@ async function waitForLog(message) {
 async function assertAcceptRecovery(configPath, config) {
   writeFileSync(configPath, JSON.stringify([{ ...config, address: '0.0.0.0:0' }]));
   const limited = smoke.capture(spawn('/bin/sh', ['-c', 'ulimit -n 64; exec "$@"', 'listener-test', binary, '-t', '1', configPath]));
-  const deadline = AbortSignal.timeout(10000);
   const clients = [];
   try {
     const match = await smoke.waitForLog(limited, /Listening \(TCP\): 0\.0\.0\.0:(\d+)/, 'output');
@@ -48,19 +47,13 @@ async function assertAcceptRecovery(configPath, config) {
       client.on('error', () => {});
       clients.push(client);
     }
-    while (!limited.logs.includes('TCP accept failed')) {
-      assert.equal(limited.exitCode, null, limited.logs);
-      await delay(20, undefined, { signal: deadline });
-    }
-    await delay(200, undefined, { signal: deadline });
+    await smoke.waitForLog(limited, 'TCP accept failed');
+    await delay(200, undefined, { signal });
     assert.equal(limited.exitCode, null, limited.logs);
     const disconnected = clients.map(client => once(client, 'close'));
     for (const client of clients) client.destroy();
     await Promise.all(disconnected);
-    while (!limited.logs.includes('TCP accept recovered')) {
-      assert.equal(limited.exitCode, null, limited.logs);
-      await delay(20, undefined, { signal: deadline });
-    }
+    await smoke.waitForLog(limited, 'TCP accept recovered');
     const recovered = await request(port, 'GET', '/after-exhaustion');
     assert.equal(recovered.response.statusCode, 200);
     assert.equal(recovered.body.toString(), 'working');

@@ -54,19 +54,6 @@ impl Context {
             physical_backends: http.h2_admission.physical_backends.clone(),
         }
     }
-    #[cfg(test)]
-    pub fn testing() -> Self {
-        Self {
-            addr: "127.0.0.1:1".parse().unwrap(),
-            nodelay: true,
-            keepalive: None,
-            config: Http2Config::default(),
-            timeouts: HttpTimeouts::default(),
-            clients: Clients::default(),
-            backends: Arc::new(tokio::sync::Semaphore::new(256)),
-            physical_backends: Arc::new(tokio::sync::Semaphore::new(256)),
-        }
-    }
 }
 
 pub(super) struct Plan<'a> {
@@ -147,8 +134,8 @@ pub(super) async fn forward(
     context: &Context,
     plan: Plan<'_>,
     mut request: Request<()>,
-    body: &mut (impl ReceiveBody + ?Sized),
-    output: &mut (impl Respond + ?Sized),
+    body: &mut impl ReceiveBody,
+    output: &mut impl Respond,
     has_body: bool,
 ) -> io::Result<bool> {
     let activity = message::Activity::new(context.config.body_progress_timeout_secs.get());
@@ -171,7 +158,6 @@ pub(super) async fn forward(
     let TargetHttpActionData::Forward {
         upstream_protocol,
         location_data,
-        next_address_index,
         ..
     } = plan.action
     else {
@@ -239,25 +225,21 @@ pub(super) async fn forward(
             .clients
             .acquire_h1(&context.physical_backends)
             .ok_or_else(|| io::Error::other("max_backend_connections reached"))?;
-        let index = next_address_index.fetch_add(1, Ordering::Relaxed) % location_data.len();
+        // The permit comes first: a refused request must not move on to the next destination.
+        let location = location_data.next();
         let transport = progress(
             config.connect_timeout_secs.get(),
-            setup_http_target_stream(
-                &context.addr,
-                &location_data[index],
-                context.nodelay,
-                context.keepalive,
-            ),
+            setup_http_target_stream(&context.addr, location, context.nodelay, context.keepalive),
         )
         .await
-        .map_err(|error| crate::tcp::BackendFailure::at(&location_data[index], error))?;
+        .map_err(|error| crate::tcp::BackendFailure::at(location, error))?;
         if transport
             .negotiated_alpn
             .as_deref()
             .is_some_and(|alpn| alpn != b"http/1.1")
         {
             return Err(crate::tcp::BackendFailure::at(
-                &location_data[index],
+                location,
                 invalid("H1 backend negotiated another protocol"),
             ));
         }
@@ -393,7 +375,7 @@ async fn response_h2(
     mut response: h2::client::ResponseFuture,
     plan: &Plan<'_>,
     method: &Method,
-    output: &mut (impl Respond + ?Sized),
+    output: &mut impl Respond,
     deadline: &HeaderDeadline,
     policy: &message::BodyPolicy<'_>,
     upload_state: &Upload,

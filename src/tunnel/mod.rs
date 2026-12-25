@@ -22,14 +22,15 @@ use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
 
 use crate::config::{tunnel::TunnelReference, RuntimeConfig, TargetConfigs};
+use crate::counter::Counters;
 use broker::{Endpoint, Peer};
-use state::{Counters, Gate};
+use state::Gate;
 
 type Task = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 #[derive(Default)]
 pub struct Store {
-    counters: Counters,
+    counters: Counters<String>,
     resolver: dns::Resolver,
 }
 

@@ -1,8 +1,7 @@
 use super::header_map::HeaderMap;
 use super::syntax::{is_field_value, is_token_byte};
 use super::{chunk_transfer, http_parser, line_reader, string_util};
-use crate::util::write_all;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Framing {
@@ -132,7 +131,9 @@ pub(super) async fn write_head<W: AsyncWrite + Unpin>(
     stream: &mut W,
     data: &http_parser::ParsedHttpData,
 ) -> std::io::Result<()> {
-    write_all(stream, string_util::create_message(data).as_bytes()).await
+    stream
+        .write_all(string_util::create_message(data).as_bytes())
+        .await
 }
 
 pub(super) async fn drain_request<R: AsyncRead + Unpin>(
@@ -162,7 +163,7 @@ pub(super) async fn forward_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         Framing::UntilEof => loop {
             let bytes = reader.unparsed_data();
             if let Some(to) = &mut to {
-                write_all(to, bytes).await?;
+                to.write_all(bytes).await?;
             }
             reader.consume(bytes.len());
             if reader.read_more(from).await? == 0 {
@@ -192,7 +193,9 @@ where
         }
         let read_len = remaining.min(reader.unparsed_data().len());
         if let Some(ref mut to_stream) = maybe_to_stream {
-            write_all(to_stream, &reader.unparsed_data()[..read_len]).await?;
+            to_stream
+                .write_all(&reader.unparsed_data()[..read_len])
+                .await?;
         }
         reader.consume(read_len);
         remaining -= read_len;

@@ -1,8 +1,6 @@
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-use crate::util::allocate_vec;
-
 // Bound all buffered wire bytes, including headers of fragmented records.
 pub const TLS_BUFFER_MAX_LEN: usize = 5 + 65535;
 
@@ -15,7 +13,7 @@ pub struct TlsReader {
 impl TlsReader {
     pub fn new() -> Self {
         Self {
-            buf: allocate_vec(TLS_BUFFER_MAX_LEN),
+            buf: vec![0; TLS_BUFFER_MAX_LEN],
             pos: 0,
             end: 0,
         }

@@ -6,11 +6,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use radix_trie::Trie;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UnixStream;
 
-use crate::config::{HttpPathAction, HttpValueMatch};
+use crate::config::HttpValueMatch;
+use crate::http::h2::tests::action;
 use crate::tcp::{TargetHttpActionData, TargetHttpPathData};
 use crate::test_util::{checked, closed_port, identity, listener as backend, Files, Task};
 
@@ -81,13 +82,6 @@ impl<T: crate::async_stream::AsyncStream> crate::async_stream::AsyncStream for O
     }
 }
 
-fn action(value: Value) -> TargetHttpActionData {
-    serde_json::from_value::<HttpPathAction>(value)
-        .unwrap()
-        .try_into()
-        .unwrap()
-}
-
 fn message(content: &str) -> TargetHttpActionData {
     action(json!({"type": "serve-message", "status_code": 200, "content": content}))
 }
@@ -128,6 +122,7 @@ fn session(
             Box::new(proxy),
             &"127.0.0.1:12345".parse().unwrap(),
             initial,
+            false,
         )
         .await
     });
@@ -509,11 +504,13 @@ async fn directory_get_head_missing_and_query_behavior() {
         let files = Files::new();
         std::fs::write(files.0.join("index.html"), "index").unwrap();
         for (method, path, status, expected) in [("GET", "/", "200", "5\r\nindex\r\n0\r\n\r\n"), ("HEAD", "/", "200", ""), ("GET", "/index.html?x=1", "200", "5\r\nindex\r\n0\r\n\r\n"), ("POST", "/", "501", "")] {
-            let default = action(json!({"type": "serve-directory", "path": files.0, "response_headers": {"x-file": "yes"}}));
+            let default = action(json!({"type": "serve-directory", "path": files.0, "response_headers": {"x-file": "yes"}, "response_id_header_name": "x-id"}));
             let (mut client, task) = session(default, Trie::new(), None);
             client.write_all(format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             let response = head(&mut client).await;
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+            let ids = values(&response, "x-id");
+            assert!(matches!(ids[..], [id] if id.len() > 2 && id.ends_with("#1")), "{ids:?}");
             if status == "200" {
                 assert_eq!(values(&response, "x-file"), ["yes"]);
                 assert_eq!(values(&response, "content-type"), ["text/html"]);
@@ -1465,7 +1462,7 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
             let address = "127.0.0.1:12345".parse().unwrap();
             let mut session = super::Session {
                 access: Default::default(),
-                h2: super::h2::Context::testing(),
+                h2: super::h2::tests::testing_context(),
                 tls: false,
                 stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
                 cached_target: Some(super::CachedTarget { action: &default, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
@@ -1686,7 +1683,7 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
                         let http = crate::tcp::HttpTargetData { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
-                        super::handle_http_stream(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None).await.unwrap();
+                        super::handle_http_stream(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
                         Box::new(connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap())
@@ -1803,8 +1800,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
                     let mut http = shutdown_target(root, addr, stall_addr);
                     http.path_configs
                         .insert("/partial".into(), vec![route(forward(partial_addr))]);
-                    super::handle_http_stream_with_tls(true, None, &http, stream, &peer, None, tls)
-                        .await
+                    super::handle_http_stream(true, None, &http, stream, &peer, None, tls).await
                 }));
                 let client = client.unwrap();
                 let mut client: Box<dyn AsyncStream> = if tls {

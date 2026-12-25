@@ -12,7 +12,7 @@ fn session<'a>(
     ));
     Session {
         access: Default::default(),
-        h2: super::h2::Context::testing(),
+        h2: super::h2::tests::testing_context(),
         tls: false,
         stream: super::ResponseStream::new(Box::new(frontend)),
         reader: Some(line_reader::LineReader::new()),

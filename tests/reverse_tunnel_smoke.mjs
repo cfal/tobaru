@@ -177,6 +177,10 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
     active = await eventually(() => raw(publicPort));
     hub.ready = true;
     client.ready = true;
+    // The accept lines are matched up to their end, with the level and the module that `RUST_LOG` filters by.
+    const tcp = String.raw`0\.0\.0\.0:(?:${publicPort}|${ordinaryPort})`;
+    const tunnel = String.raw`0\.0\.0\.0:${hubPort}`;
+    const line = (text) => new RegExp(`${text}$`, 'm');
     for (let cycle = 0; cycle < 2; cycle++) {
       const logOffset = hub.logs.length;
       async function logged(pattern) {
@@ -192,11 +196,12 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
         socket.once('connect', () => socket.write('GET /held HTTP/1.1\r\nHost: localhost\r\n'));
         fillers.push(socket);
       }
-      await logged(/TCP accept failed.*\(os error 24\)/);
+      await logged(line(String.raw` WARN tobaru::tcp\] TCP accept failed on ${tcp}: .*\(os error 24\); retrying`));
       fillers.push(smoke.track(net.connect(hubPort, '127.0.0.1')));
-      await logged(/Tunnel accept failed.*\(os error 24\)/);
+      await logged(line(String.raw` WARN tobaru::tunnel::server\] Tunnel accept failed on ${tunnel}: .*\(os error 24\); retrying`));
       // Keep descriptors held across the one-second accept retry.
       await delay(1500, undefined, { signal });
+      assert.equal(hub.logs.slice(logOffset).split('Tunnel accept failed').length, 2, 'an outage is logged once');
       await echo(active, `under-pressure-${cycle}`);
       assert.equal(JSON.parse((await request(ordinaryPort, '/during', httpAgent)).body).path, '/during');
       assert.equal(Object.values(httpAgent.freeSockets).flat()[0], ordinary);
@@ -211,8 +216,8 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
       await eventually(async () => assert.equal(JSON.parse((await request(ordinaryPort, '/after')).body).path, '/after'));
       assert.equal(JSON.parse((await request(ordinaryPort, '/survived', httpAgent)).body).path, '/survived');
       assert.equal(Object.values(httpAgent.freeSockets).flat()[0], ordinary);
-      await logged(/Tunnel accept recovered/);
-      await logged(/TCP accept recovered/);
+      await logged(line(String.raw` INFO tobaru::tunnel::server\] Tunnel accept recovered on ${tunnel}`));
+      await logged(line(String.raw` INFO tobaru::tcp\] TCP accept recovered on ${tcp}`));
       assert.equal(hub.exitCode, null, hub.logs);
       assert.equal(hub.signalCode, null, hub.logs);
       assert.doesNotMatch(hub.logs, /panicked/);

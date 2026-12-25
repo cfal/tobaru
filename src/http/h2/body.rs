@@ -1,6 +1,5 @@
 use super::h2_error;
 use crate::http::message::{invalid, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE};
-use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, Response};
 use parking_lot::Mutex;
@@ -24,7 +23,6 @@ impl H2Body {
     }
 }
 
-#[async_trait]
 impl ReceiveBody for H2Body {
     fn watch_upload(&mut self, upload: &mut crate::http::upload::Upload) {
         upload.watch_h2(self.stream.flow_control().clone());
@@ -100,7 +98,6 @@ async fn send_data(
     Ok(())
 }
 
-#[async_trait]
 impl SendBody for H2Send {
     async fn data(&mut self, data: Bytes) -> io::Result<()> {
         send_data(&mut self.stream, data, self.timeout).await
@@ -180,7 +177,6 @@ impl H2Response {
     }
 }
 
-#[async_trait]
 impl Respond for H2Response {
     async fn head(&mut self, response: Response<()>, end: bool) -> io::Result<()> {
         let mut state = self.state.lock();
@@ -200,7 +196,6 @@ impl Respond for H2Response {
     }
 }
 
-#[async_trait]
 impl SendBody for H2Response {
     async fn data(&mut self, mut data: Bytes) -> io::Result<()> {
         while !data.is_empty() {

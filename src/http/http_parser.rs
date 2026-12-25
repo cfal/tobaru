@@ -16,14 +16,6 @@ struct HeadLimits {
 }
 
 impl ParsedHttpData {
-    #[cfg(test)]
-    pub async fn parse<T>(stream: &mut T, line_reader: LineReader) -> std::io::Result<Self>
-    where
-        T: AsyncRead + Unpin,
-    {
-        Self::parse_request(stream, line_reader, &mut Default::default()).await
-    }
-
     pub async fn parse_request<T: AsyncRead + Unpin>(
         stream: &mut T,
         mut line_reader: LineReader,
@@ -174,6 +166,10 @@ mod tests {
     use crate::test_util::{ReadStep, ScriptedIo};
     use tokio::io::AsyncReadExt;
 
+    async fn parse<T: AsyncRead + Unpin>(stream: &mut T) -> std::io::Result<ParsedHttpData> {
+        ParsedHttpData::parse_request(stream, LineReader::new(), &mut Default::default()).await
+    }
+
     #[tokio::test]
     async fn byte_mutations_parse_identically_across_fragment_boundaries() {
         async fn parse(
@@ -183,9 +179,9 @@ mod tests {
         ) -> Result<String, (std::io::ErrorKind, String)> {
             let mut io = crate::test_util::ScriptedIo::split(wire, split);
             let result = if response {
-                super::ParsedHttpData::parse_response(&mut io, super::LineReader::new()).await
+                ParsedHttpData::parse_response(&mut io, super::LineReader::new()).await
             } else {
-                super::ParsedHttpData::parse(&mut io, super::LineReader::new()).await
+                self::parse(&mut io).await
             };
             result
                 .map(|data| crate::http::string_util::create_message(&data))
@@ -218,13 +214,11 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_fields_do_not_echo_sensitive_values() {
-        let error = super::ParsedHttpData::parse(
-            &mut &b"GET /?token=secret HTTP/1.1\r\n Authorization: secret\r\n\r\n"[..],
-            super::LineReader::new(),
-        )
-        .await
-        .err()
-        .unwrap();
+        let error =
+            parse(&mut &b"GET /?token=secret HTTP/1.1\r\n Authorization: secret\r\n\r\n"[..])
+                .await
+                .err()
+                .unwrap();
         assert_eq!(error.to_string(), "Invalid HTTP header field");
     }
 
@@ -243,11 +237,7 @@ mod tests {
                     .is_ok(),
                 accepted
             );
-            assert!(
-                ParsedHttpData::parse(&mut wire.as_bytes(), LineReader::new())
-                    .await
-                    .is_err()
-            );
+            assert!(parse(&mut wire.as_bytes()).await.is_err());
         }
         let long_field = format!("x: {}\r\n", "a".repeat(16381));
         let mut wire = format!("HTTP/1.1 200 OK\r\n{}", long_field.repeat(3));
@@ -288,12 +278,7 @@ mod tests {
                 let wire = format!("{start}\r\n{field}\r\n\r\n");
                 for split in 0..=wire.len() {
                     let mut stream = ScriptedIo::split(wire.as_bytes(), split);
-                    assert!(
-                        ParsedHttpData::parse(&mut stream, LineReader::new())
-                            .await
-                            .is_err(),
-                        "{field:?} at {split}"
-                    );
+                    assert!(parse(&mut stream).await.is_err(), "{field:?} at {split}");
                 }
             }
         }
@@ -303,9 +288,7 @@ mod tests {
     async fn header_values_trim_only_http_optional_whitespace() {
         let wire = "GET / HTTP/1.1\r\nX-Test:\t \u{a0}value\u{a0}\t \r\n\r\n";
         let mut stream = ScriptedIo::split(wire.as_bytes(), 10);
-        let data = ParsedHttpData::parse(&mut stream, LineReader::new())
-            .await
-            .unwrap();
+        let data = parse(&mut stream).await.unwrap();
         assert_eq!(
             data.headers().header_values("x-test").collect::<Vec<_>>(),
             ["\u{a0}value\u{a0}"]
@@ -317,9 +300,7 @@ mod tests {
         let wire = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Repeat: one\r\nx-repeat: two\r\n\r\nBODY";
         for split in 0..=wire.len() {
             let mut stream = ScriptedIo::split(wire, split);
-            let data = ParsedHttpData::parse(&mut stream, LineReader::new())
-                .await
-                .unwrap();
+            let data = parse(&mut stream).await.unwrap();
             assert_eq!(data.first_line(), "GET / HTTP/1.1");
             assert_eq!(
                 data.headers().header_values("x-repeat").collect::<Vec<_>>(),
@@ -350,10 +331,7 @@ mod tests {
         ];
         for (wire, expected) in cases {
             let mut stream = ScriptedIo::new([ReadStep::Data(wire.into_bytes())]);
-            let error = ParsedHttpData::parse(&mut stream, LineReader::new())
-                .await
-                .err()
-                .unwrap();
+            let error = parse(&mut stream).await.err().unwrap();
             assert_eq!(error.to_string(), expected);
         }
         for wire in [
@@ -361,9 +339,7 @@ mod tests {
             format!("GET / HTTP/1.1\r\n{}\r\n", "x: y\r\n".repeat(38)),
         ] {
             let mut stream = ScriptedIo::new([ReadStep::Data(wire.into_bytes())]);
-            assert!(ParsedHttpData::parse(&mut stream, LineReader::new())
-                .await
-                .is_ok());
+            assert!(parse(&mut stream).await.is_ok());
         }
     }
 
@@ -381,9 +357,7 @@ mod tests {
         ] {
             let mut stream =
                 ScriptedIo::new([ReadStep::Data(format!("{line}\r\n\r\n").into_bytes())]);
-            let data = ParsedHttpData::parse(&mut stream, LineReader::new())
-                .await
-                .unwrap();
+            let data = parse(&mut stream).await.unwrap();
             assert_eq!(data.response_status().ok(), expected, "{line}");
         }
     }

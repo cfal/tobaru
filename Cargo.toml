@@ -5,7 +5,6 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 description = "Port forwarding CLI utility written in Rust with allowlists, TLS SNI and ALPN routing, HTTP forwarding, load balancing, IP-to-destination mapping, and iptables support."
-homepage = "https://github.com/cfal/tobaru/"
 repository = "https://github.com/cfal/tobaru/"
 readme = "README.md"
 keywords = ["tunnel", "proxy", "forward", "port", "http"]
@@ -15,8 +14,6 @@ categories = ["command-line-utilities", "network-programming"]
 async-trait = "~0.1.92"
 aws-lc-rs = { version = "~1.20.0", default-features = false }
 env_logger = "~0.11.13"
-futures = "~0.3.34"
-ipnet = "~2.12.3"
 log = { version = "~0.4.35", features = ["release_max_level_info"] }
 parking_lot = "~0.12.5"
 percent-encoding = "~2.3.2"
@@ -30,7 +27,7 @@ ip_network_table-deps-treebitmap = "~0.5.0"
 url = "~2.5.9"
 webpki-roots = { version = "~1.0.12" }
 notify = "~8.2.2"
-radix_trie = { version = "~0.3.1", features = ["serde"] }
+radix_trie = "~0.3.1"
 rand = "~0.10.5"
 memchr = "~2.8.4"
 # No registry version: packaging must not silently discard receive-validation fixes.
@@ -41,6 +38,7 @@ mime_guess = "~2.0.5"
 socket2 = "~0.6.7"
 
 [dev-dependencies]
+futures = "~0.3.34"
 rcgen = { version = "~0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "~1.55.0", features = ["test-util"] }
 

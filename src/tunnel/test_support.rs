@@ -1,8 +1,10 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::{timeout_at, Duration, Instant};
 
 use super::broker::{Endpoint, Peer, Session};
 use super::protocol::{Id, Message, ALPN};
@@ -12,6 +14,34 @@ use crate::rustls_util::{
     create_client_config_with_cert, create_server_config, load_certs, load_private_key,
 };
 use crate::test_util::identity;
+
+/// Waits up to five seconds of real time for sockets, while the paused clock stands still.
+pub async fn settle<T>(future: impl Future<Output = T>) -> Option<T> {
+    let started = std::time::Instant::now();
+    tokio::select! {
+        biased;
+        result = future => Some(result),
+        // The clock jumps to the next timer as soon as all tasks wait, so one keeps yielding.
+        _ = async {
+            while started.elapsed() < Duration::from_secs(5) {
+                tokio::task::yield_now().await;
+            }
+        } => None,
+    }
+}
+
+/// Returns the result of a future that a timer ends at `deadline`. Needs a paused clock.
+pub async fn ends_at<T>(deadline: Instant, future: impl Future<Output = T>) -> T {
+    let margin = Duration::from_millis(1);
+    tokio::pin!(future);
+    assert!(
+        timeout_at(deadline - margin, &mut future).await.is_err(),
+        "ended before its deadline"
+    );
+    timeout_at(deadline + margin, future)
+        .await
+        .expect("did not end at its deadline")
+}
 
 #[track_caller]
 pub fn expect_create_data(messages: &mut mpsc::Receiver<Message>) -> Id {
@@ -88,7 +118,7 @@ impl Tls {
         }
     }
 
-    // Requires a running clock; paused time can expire before socket I/O completes.
+    // Needs a running clock or `settle`; paused time can expire before socket I/O completes.
     pub async fn pair(&self) -> (ServerIo, tokio_rustls::client::TlsStream<TcpStream>) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();

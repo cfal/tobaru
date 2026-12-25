@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use socket2::SockRef;
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -17,22 +17,8 @@ impl AsyncStream for TcpStream {
     async fn try_shutdown(&mut self) -> std::io::Result<()> {
         let _ = self.shutdown().await;
 
-        // Unfortunately, AsyncWriteExt::shutdown/AsyncWrite::poll_shutdown only ends up
-        // calling std::net::Shutdown::Write and seems to leave sockets in
-        // CLOSE-WAIT/TIME-WAIT/FIN-WAIT states.
-        // If the function signature for this returned self instead of &mut self,
-        // we could do:
-        //
-        // self.to_std().shutdown(std::net::Shutdown::Both)
-        //
-        // but tokio_native_tls has no function to allow going back to a
-        // tokio/mio/std stream.
-        // So do it the hacky way.
-
-        let std_stream = std::mem::ManuallyDrop::new(unsafe {
-            std::net::TcpStream::from_raw_fd(self.as_raw_fd())
-        });
-        std_stream.shutdown(std::net::Shutdown::Both)
+        // AsyncWrite::poll_shutdown only shuts down the write half.
+        SockRef::from(&*self).shutdown(std::net::Shutdown::Both)
     }
 }
 
@@ -111,5 +97,23 @@ impl AsyncWrite for ResponseStream {
 impl AsyncStream for ResponseStream {
     async fn try_shutdown(&mut self) -> std::io::Result<()> {
         self.inner.try_shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{checked, pair};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn tcp_try_shutdown_closes_both_halves() {
+        checked(async {
+            let (mut client, mut server, _) = pair().await;
+            server.try_shutdown().await.unwrap();
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await;
     }
 }

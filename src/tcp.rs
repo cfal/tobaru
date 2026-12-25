@@ -4,13 +4,10 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use futures::join;
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use radix_trie::Trie;
 use rustls::pki_types::ServerName;
-#[cfg(test)]
-use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::{timeout, Duration};
 
@@ -23,17 +20,19 @@ use crate::config::{
     TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
 };
 use crate::copy_bidirectional::copy_bidirectional;
+use crate::counter::Counter;
+use crate::destinations::Destinations;
 use crate::iptables_util::{configure_iptables, Protocol};
 use crate::rustls_util::{
     create_server_config, get_dummy_server_name, load_certs, load_private_key,
 };
-use crate::tokio_util::resolve_host;
+use crate::tokio_util::{accept_retry, resolve_host};
 
-mod admission;
-pub(crate) use admission::{Admission, Admissions};
 mod routing;
 use routing::{AlpnMatch, RoutingTable, SelectedTarget};
 
+#[cfg(test)]
+pub(crate) mod destinations_tests;
 #[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
@@ -42,6 +41,7 @@ mod routing_tests;
 mod security_tests;
 
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct TargetLocationData {
     pub location: Location,
@@ -156,8 +156,7 @@ pub struct TargetData {
 
 pub enum TargetActionData {
     Raw {
-        location_data: Vec<TargetLocationData>,
-        next_address_index: AtomicUsize,
+        location_data: Destinations<TargetLocationData>,
     },
     Http(Box<HttpTargetData>),
 }
@@ -196,8 +195,7 @@ pub enum TargetHttpActionData {
     Forward {
         id: usize,
         upstream_protocol: crate::config::HttpProtocol,
-        location_data: Vec<TargetLocationData>,
-        next_address_index: AtomicUsize,
+        location_data: Destinations<TargetLocationData>,
         // replacement paths are best effort - it's entirely possible that absolute paths are specified
         // in the returned content and it would break.
         replacement_path: Option<String>,
@@ -267,8 +265,8 @@ impl TryFrom<HttpPathAction> for TargetHttpActionData {
                 location_data: locations
                     .into_iter()
                     .map(|location| TargetLocationData::for_http(location, upstream_protocol))
-                    .collect::<std::io::Result<_>>()?,
-                next_address_index: AtomicUsize::new(0),
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .and_then(Destinations::new)?,
                 replacement_path,
                 request_header_patch,
                 response_header_patch,
@@ -373,7 +371,7 @@ pub async fn prepare_tcp_server(
     tcp_keepalive: TcpKeepaliveOption,
     target_configs: Vec<TcpTargetConfig>,
     max_connections: Option<std::num::NonZeroUsize>,
-    admission: Arc<Admission>,
+    admission: Arc<Counter>,
     tunnels: &crate::tunnel::Registry,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send> {
     let (generation, retired) = tokio::sync::watch::channel(());
@@ -408,8 +406,8 @@ pub async fn prepare_tcp_server(
                 location_data: locations
                     .into_iter()
                     .map(|location| TargetLocationData::prepare(location, tunnels))
-                    .collect::<std::io::Result<_>>()?,
-                next_address_index: AtomicUsize::new(0),
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .and_then(Destinations::new)?,
             },
             TcpAction::Http(config) => {
                 let HttpTcpActionConfig {
@@ -497,7 +495,7 @@ pub async fn prepare_tcp_server(
             action_data,
         });
 
-        let is_non_tls_target = match server_tls {
+        match server_tls {
             Some(ref tls_config) => {
                 // Validate the config
                 if let Err(e) = tls_config.validate() {
@@ -591,18 +589,12 @@ pub async fn prepare_tcp_server(
                     alpn_protocols,
                     ip_lookup_table: config_lookup_table,
                     tls_mode,
-                    target_data: target_data.clone(),
+                    target_data,
                 });
 
                 routes.insert_tls(&tls_config.sni_hostnames, tls_target_data);
-
-                tls_config.optional
             }
-            None => true,
-        };
-
-        if is_non_tls_target {
-            routes.insert_non_tls(&allowlist, target_data)?;
+            None => routes.insert_non_tls(&allowlist, target_data)?,
         }
 
         iptable_masks.extend(allowlist);
@@ -618,29 +610,11 @@ pub async fn prepare_tcp_server(
         }
         println!("Listening (TCP): {}", listener.local_addr()?);
 
-        let mut accept_failed = false;
+        // Without a limit the open connections still count, for a reload that sets one.
+        let limit = max_connections.map_or(usize::MAX, |limit| limit.get());
         loop {
-            let (stream, addr) = match listener.accept().await {
-                Ok(accepted) => {
-                    if accept_failed {
-                        log::info!("TCP accept recovered on {}", server_address);
-                        accept_failed = false;
-                    }
-                    accepted
-                }
-                Err(error) => {
-                    if !accept_failed {
-                        warn!(
-                            "TCP accept failed on {}: {}; retrying",
-                            server_address, error
-                        );
-                        accept_failed = true;
-                    }
-                    // Resource exhaustion and aborted connections must not kill other listeners.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
+            let (stream, addr) =
+                accept_retry(|| listener.accept(), server_address, ("tobaru::tcp", "TCP")).await;
 
             let ip = match addr.ip() {
                 IpAddr::V4(a) => a.to_ipv6_mapped(),
@@ -653,7 +627,7 @@ pub async fn prepare_tcp_server(
                 continue;
             }
 
-            let Some(permit) = admission.try_acquire(max_connections) else {
+            let Some(permit) = admission.acquire(limit) else {
                 debug!("TCP connection limit reached on {}", server_address);
                 continue;
             };
@@ -799,79 +773,32 @@ async fn write_replay(
     target_stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     data: Vec<u8>,
 ) -> std::io::Result<usize> {
-    crate::util::write_all(target_stream, &data).await?;
+    tokio::io::AsyncWriteExt::write_all(target_stream, &data).await?;
     Ok(data.len())
 }
 
-/// Handle passthrough stream - forward ClientHello + remaining data without decryption
-async fn handle_passthrough_stream(
-    stream: TcpStream,
-    addr: &std::net::SocketAddr,
-    client_hello_frame: Vec<u8>,
-    target_data: Arc<TlsTargetData>,
+/// Replays `initial_data` to `target`, copies in both directions and shuts both streams down
+/// within one limit, so that a peer which stops reading cannot hold the connection. Returns the
+/// first error.
+async fn relay(
+    mut source: Box<dyn AsyncStream>,
+    mut target: Box<dyn AsyncStream>,
+    initial_data: Option<Vec<u8>>,
 ) -> std::io::Result<()> {
-    debug!("Passthrough TLS for {}", addr);
-
-    // Get target location
-    let target_location = match &target_data.target_data.action_data {
-        TargetActionData::Raw {
-            location_data,
-            next_address_index,
-        } => {
-            if location_data.len() > 1 {
-                let idx = next_address_index.fetch_add(1, Ordering::Relaxed);
-                &location_data[idx % location_data.len()]
-            } else {
-                &location_data[0]
-            }
+    let has_initial_data = initial_data.is_some();
+    let result = async {
+        if let Some(data) = initial_data {
+            let len = write_replay(&mut target, data).await?;
+            debug!("Forwarded initial data ({len} bytes)");
         }
-        TargetActionData::Http(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "HTTP action not supported with TLS passthrough mode",
-            ));
-        }
-    };
-
-    // Passthrough mode cannot use client_tls (would cause TLS-in-TLS)
-    // This should be caught during config validation
-    debug_assert!(
-        target_location.tls_connector.is_none(),
-        "client_tls should not be configured in passthrough mode - this should have been caught during validation"
-    );
-
-    // Connect to target
-    let mut target_stream = setup_target_stream(
-        addr,
-        target_location,
-        target_data.target_data.tcp_nodelay,
-        target_data.target_data.tcp_keepalive,
-    )
-    .await?;
-
-    // Forward the buffered ClientHello first
-    let client_hello_len = write_replay(&mut target_stream, client_hello_frame).await?;
-
-    debug!(
-        "Forwarded ClientHello ({} bytes) from {} to {}",
-        client_hello_len, addr, target_location.location,
-    );
-
-    // Flush target_stream (contains ClientHello) before starting bidirectional copy
-    let copy_result = copy_bidirectional(
-        &mut (Box::new(stream) as Box<dyn crate::async_stream::AsyncStream>),
-        &mut target_stream,
-        false,
-        true,
-    )
+        copy_bidirectional(&mut source, &mut target, false, has_initial_data).await
+    }
     .await;
-
-    debug!(
-        "Passthrough finished: {} to {}",
-        addr, target_location.location
-    );
-
-    copy_result.map(|_| ())
+    let _ = timeout(SHUTDOWN_TIMEOUT, async {
+        tokio::join!(source.try_shutdown(), target.try_shutdown())
+    })
+    .await;
+    result
 }
 
 /// Replay all wire bytes read ahead during protocol detection, including TLS.
@@ -962,10 +889,10 @@ async fn process_tls_stream_with_timeout(
 
     // Selection is final: execution errors must not retry through another route.
     if let Some(SelectedTarget::Tls(target, alpn)) = selected {
-        let buf = reader.into_replay();
         let tls_config = match &target.tls_mode {
             TlsMode::Passthrough => {
-                return handle_passthrough_stream(stream, addr, buf, target).await;
+                return run_buffered_fallback(stream, addr, target.target_data.clone(), reader)
+                    .await;
             }
             TlsMode::Terminate {
                 alpn_tls_config,
@@ -975,6 +902,7 @@ async fn process_tls_stream_with_timeout(
                 AlpnMatch::Any | AlpnMatch::Absent => no_alpn_tls_config.clone(),
             },
         };
+        let buf = reader.into_replay();
         let (tls_stream, target_data) =
             handle_terminate_with_parsed(stream, addr, buf, target, tls_config)
                 .await
@@ -1033,18 +961,9 @@ async fn run_stream_action_with_protocol(
     tls: bool,
 ) -> std::io::Result<()> {
     match &target_data.action_data {
-        TargetActionData::Raw {
-            location_data,
-            next_address_index,
-        } => {
-            let target_location = if location_data.len() > 1 {
-                // fetch_add wraps around on overflow.
-                let index = next_address_index.fetch_add(1, Ordering::Relaxed);
-                &location_data[index % location_data.len()]
-            } else {
-                &location_data[0]
-            };
-            let mut target_stream = match setup_target_stream(
+        TargetActionData::Raw { location_data } => {
+            let target_location = location_data.next();
+            let target_stream = match setup_target_stream(
                 addr,
                 target_location,
                 target_data.tcp_nodelay,
@@ -1059,35 +978,9 @@ async fn run_stream_action_with_protocol(
                 }
             };
 
-            // Write initial data if present (passthrough-style approach)
-            let has_initial_data = initial_data.is_some();
-            if let Some(data) = initial_data {
-                let len = write_replay(&mut target_stream, data).await?;
-                debug!(
-                    "Forwarded initial data ({} bytes) from {} to {}",
-                    len, addr, target_location.location,
-                );
-            }
-
             debug!("Copying: {} to {}", addr, target_location.location,);
 
-            let copy_result = copy_bidirectional(
-                &mut source_stream,
-                &mut target_stream,
-                false,
-                has_initial_data,
-            )
-            .await;
-
-            debug!("Shutdown: {} to {}", addr, target_location.location,);
-
-            let (_, _) = join!(source_stream.try_shutdown(), target_stream.try_shutdown());
-
-            debug!("Done: {} to {}", addr, target_location.location,);
-
-            copy_result?;
-
-            Ok(())
+            relay(source_stream, target_stream, initial_data).await
         }
         TargetActionData::Http(http) => {
             let protocol = if tls {
@@ -1138,7 +1031,7 @@ async fn run_stream_action_with_protocol(
                 return crate::http::h2::handle(source_stream, *addr, target_data, initial_data)
                     .await;
             }
-            crate::http::handle_http_stream_with_tls(
+            crate::http::handle_http_stream(
                 target_data.tcp_nodelay,
                 target_data.tcp_keepalive,
                 http,
@@ -1351,6 +1244,7 @@ pub async fn setup_http_target_stream(
 mod tests {
     use super::*;
 
+    use crate::counter::Counters;
     use crate::test_util::{identity, pair, Files};
 
     #[tokio::test]
@@ -1364,8 +1258,8 @@ mod tests {
         std::fs::write(&cert, first.cert.pem()).unwrap();
         std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut admissions = Admissions::default();
-        let admission = admissions.for_listener(address);
+        let mut counters = Counters::default();
+        let admission = counters.get(address);
         let prepare = |targets: Vec<TcpTargetConfig>| {
             let admission = admission.clone();
             async move {
@@ -1472,14 +1366,7 @@ mod tests {
                 alpn_tls_config: tls_config.clone(),
                 no_alpn_tls_config: tls_config.clone(),
             },
-            target_data: Arc::new(TargetData {
-                tcp_nodelay: true,
-                tcp_keepalive: None,
-                action_data: TargetActionData::Raw {
-                    location_data: vec![],
-                    next_address_index: AtomicUsize::new(0),
-                },
-            }),
+            target_data: security_tests::raw_target("127.0.0.1:9".parse().unwrap()),
         });
         let error = handle_terminate_with_parsed(server, &peer, fragmented, target, tls_config)
             .await

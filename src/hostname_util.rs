@@ -39,38 +39,10 @@ pub fn normalize_hostname_pattern(pattern: &str) -> Result<String, String> {
 }
 
 /// Validates a raw SNI hostname per RFC 6066 section 3.
-/// Rejects trailing dots, control characters, non-ASCII bytes, empty labels,
-/// and IP address literals.
+/// On top of the checks shared with the Host header, rejects IP address
+/// literals and a leading `[`.
 pub fn validate_sni_hostname(hostname: &str) -> std::io::Result<()> {
-    if hostname.is_empty() {
-        return Err(std::io::Error::other("empty SNI hostname"));
-    }
-    if hostname.len() > 253 {
-        return Err(std::io::Error::other("SNI hostname exceeds 253 bytes"));
-    }
-    if hostname.ends_with('.') {
-        return Err(std::io::Error::other("SNI hostname has trailing dot"));
-    }
-    if hostname.starts_with('.') {
-        return Err(std::io::Error::other("SNI hostname has leading dot"));
-    }
-    if hostname.contains("..") {
-        return Err(std::io::Error::other("SNI hostname has empty label"));
-    }
-    if hostname.split('.').any(|label| label.len() > 63) {
-        return Err(std::io::Error::other("SNI hostname label exceeds 63 bytes"));
-    }
-    // RFC 6066: SNI must be ASCII (IDN hostnames use punycode).
-    if !hostname.is_ascii() {
-        return Err(std::io::Error::other(
-            "SNI hostname contains non-ASCII bytes",
-        ));
-    }
-    if hostname.bytes().any(|b| b.is_ascii_control()) {
-        return Err(std::io::Error::other(
-            "SNI hostname contains control characters",
-        ));
-    }
+    validate_hostname(hostname, "SNI hostname")?;
     if hostname.parse::<std::net::IpAddr>().is_ok() {
         return Err(std::io::Error::other(
             "SNI hostname is an IP address literal",
@@ -80,6 +52,41 @@ pub fn validate_sni_hostname(hostname: &str) -> std::io::Result<()> {
         return Err(std::io::Error::other(
             "SNI hostname is a bracketed IP literal",
         ));
+    }
+    Ok(())
+}
+
+/// Validates a hostname with the checks that an SNI hostname and a Host
+/// header hostname share: not empty, at most 253 bytes in total and 63 in a
+/// label, no leading or trailing dot, no empty label, ASCII only, and no
+/// control characters. The messages name the kind of hostname with `prefix`.
+fn validate_hostname(hostname: &str, prefix: &str) -> std::io::Result<()> {
+    let invalid = |problem: &str| std::io::Error::other(format!("{prefix} {problem}"));
+    if hostname.is_empty() {
+        return Err(std::io::Error::other(format!("empty {prefix}")));
+    }
+    if hostname.len() > 253 {
+        return Err(invalid("exceeds 253 bytes"));
+    }
+    if hostname.ends_with('.') {
+        return Err(invalid("has trailing dot"));
+    }
+    if hostname.starts_with('.') {
+        return Err(invalid("has leading dot"));
+    }
+    if hostname.contains("..") {
+        return Err(invalid("has empty label"));
+    }
+    if hostname.split('.').any(|label| label.len() > 63) {
+        return Err(invalid("label exceeds 63 bytes"));
+    }
+    // RFC 6066: SNI must be ASCII (IDN hostnames use punycode). A Host header
+    // follows the same rule.
+    if !hostname.is_ascii() {
+        return Err(invalid("contains non-ASCII bytes"));
+    }
+    if hostname.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid("contains control characters"));
     }
     Ok(())
 }
@@ -148,44 +155,11 @@ pub fn matches_host_header(hostname: &str, pattern: &str) -> bool {
 }
 
 /// Validates an HTTP Host header hostname.
-/// Rejects empty hostnames, hostnames exceeding DNS length limits (253 total,
-/// 63 per label), trailing dots, leading dots, empty labels, non-ASCII bytes,
-/// whitespace, or control characters.
+/// On top of the checks shared with SNI, rejects a space with the message for
+/// control characters.
 pub fn validate_host_header(hostname: &str) -> std::io::Result<()> {
-    if hostname.is_empty() {
-        return Err(std::io::Error::other("empty Host header hostname"));
-    }
-    if hostname.len() > 253 {
-        return Err(std::io::Error::other(
-            "Host header hostname exceeds 253 bytes",
-        ));
-    }
-    if hostname.ends_with('.') {
-        return Err(std::io::Error::other(
-            "Host header hostname has trailing dot",
-        ));
-    }
-    if hostname.starts_with('.') {
-        return Err(std::io::Error::other(
-            "Host header hostname has leading dot",
-        ));
-    }
-    if hostname.contains("..") {
-        return Err(std::io::Error::other(
-            "Host header hostname has empty label",
-        ));
-    }
-    if hostname.split('.').any(|label| label.len() > 63) {
-        return Err(std::io::Error::other(
-            "Host header hostname label exceeds 63 bytes",
-        ));
-    }
-    if !hostname.is_ascii() {
-        return Err(std::io::Error::other(
-            "Host header hostname contains non-ASCII bytes",
-        ));
-    }
-    if hostname.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    validate_hostname(hostname, "Host header hostname")?;
+    if hostname.contains(' ') {
         return Err(std::io::Error::other(
             "Host header hostname contains control characters",
         ));
@@ -205,767 +179,318 @@ fn is_subdomain_of(hostname: &str, domain: &str) -> bool {
 mod tests {
     use super::*;
 
-    mod normalize_hostname_pattern_tests {
-
-        use super::*;
-
-        fn norm(s: &str) -> Result<String, String> {
-            normalize_hostname_pattern(s)
-        }
-
-        // Acceptance
-
-        #[test]
-        fn exact_domain() {
-            assert_eq!(norm("example.com").unwrap(), "example.com");
-        }
-
-        #[test]
-        fn wildcard_domain() {
-            assert_eq!(norm("*.example.com").unwrap(), "*.example.com");
-        }
-
-        #[test]
-        fn dot_shorthand() {
-            assert_eq!(norm(".example.com").unwrap(), ".example.com");
-        }
-
-        #[test]
-        fn catch_all_star() {
-            assert_eq!(norm("*").unwrap(), "*");
-        }
-
-        #[test]
-        fn single_label() {
-            assert_eq!(norm("localhost").unwrap(), "localhost");
-        }
-
-        // Normalization
-
-        #[test]
-        fn trailing_dot_stripped_exact() {
-            assert_eq!(norm("example.com.").unwrap(), "example.com");
-        }
-
-        #[test]
-        fn trailing_dot_stripped_wildcard() {
-            assert_eq!(norm("*.example.com.").unwrap(), "*.example.com");
-        }
-
-        #[test]
-        fn trailing_dot_stripped_dot_shorthand() {
-            assert_eq!(norm(".example.com.").unwrap(), ".example.com");
-        }
-
-        // Rejection
-
-        #[test]
-        fn empty_string() {
-            assert!(norm("").is_err());
-        }
-
-        #[test]
-        fn bare_dot() {
-            assert!(norm(".").is_err());
-        }
-
-        #[test]
-        fn star_dot() {
-            assert!(norm("*.").is_err());
-        }
-
-        #[test]
-        fn consecutive_dots() {
-            assert!(norm("example..com").is_err());
-        }
-
-        #[test]
-        fn consecutive_dots_in_wildcard_suffix() {
-            assert!(norm("*.example..com").is_err());
-        }
-
-        #[test]
-        fn consecutive_dots_in_dot_shorthand_suffix() {
-            assert!(norm(".example..com").is_err());
-        }
-
-        #[test]
-        fn null_byte() {
-            assert!(norm("example\x00.com").is_err());
-        }
-
-        #[test]
-        fn control_char() {
-            assert!(norm("example\x1f.com").is_err());
-        }
-
-        #[test]
-        fn del_char() {
-            assert!(norm("example\x7f.com").is_err());
-        }
-
-        #[test]
-        fn double_dot_after_wildcard_prefix() {
-            assert!(norm("*..example.com").is_err());
-        }
-
-        #[test]
-        fn double_dot_after_dot_shorthand_prefix() {
-            assert!(norm("..example.com").is_err());
-        }
-
-        #[test]
-        fn double_dot_only() {
-            assert!(norm("..").is_err());
-        }
-
-        #[test]
-        fn double_star() {
-            assert!(norm("**").is_err());
-        }
-
-        #[test]
-        fn double_star_dot_suffix() {
-            assert!(norm("**.example.com").is_err());
-        }
-
-        #[test]
-        fn star_dot_star() {
-            assert!(norm("*.*").is_err());
-        }
-
-        #[test]
-        fn star_dot_star_dot_suffix() {
-            assert!(norm("*.*.example.com").is_err());
-        }
-
-        #[test]
-        fn star_in_middle_label() {
-            assert!(norm("foo.*.com").is_err());
-        }
-
-        #[test]
-        fn star_in_suffix_label() {
-            assert!(norm("*.foo.*.com").is_err());
-        }
-
-        #[test]
-        fn star_embedded_in_label() {
-            assert!(norm("fo*o.example.com").is_err());
-        }
-
-        #[test]
-        fn tab_char() {
-            assert!(norm("example\t.com").is_err());
-        }
-
-        #[test]
-        fn carriage_return() {
-            assert!(norm("example\r.com").is_err());
-        }
-
-        #[test]
-        fn newline() {
-            assert!(norm("example\n.com").is_err());
-        }
-
-        #[test]
-        fn high_bit_bytes_accepted() {
-            // Bytes > 0x7F are not rejected; IDN/punycode is the caller's concern.
-            assert!(norm("caf\u{00e9}.example.com").is_ok());
-        }
-
-        #[test]
-        fn single_label_suffix_after_dot_prefix() {
-            assert_eq!(norm(".a").unwrap(), ".a");
-        }
-
-        #[test]
-        fn single_label_suffix_after_wildcard_prefix() {
-            assert_eq!(norm("*.a").unwrap(), "*.a");
-        }
-
-        #[test]
-        fn whitespace_in_pattern() {
-            assert!(norm("example .com").is_ok());
-            assert!(norm(" example.com").is_ok());
-        }
-
-        #[test]
-        fn trailing_dot_only_star() {
-            // "*." is caught before trailing-dot stripping.
-            assert!(norm("*.").is_err());
-        }
-    }
-    mod validate_sni_hostname_tests {
-        use super::*;
-
-        fn ok(s: &str) {
-            assert!(validate_sni_hostname(s).is_ok(), "expected Ok for {:?}", s);
-        }
-
-        fn err(s: &str) {
-            assert!(
-                validate_sni_hostname(s).is_err(),
-                "expected Err for {:?}",
-                s
-            );
-        }
-
-        // Valid hostnames
-
-        #[test]
-        fn standard_domain() {
-            ok("example.com");
-        }
-
-        #[test]
-        fn three_labels() {
-            ok("sub.example.com");
-        }
-
-        #[test]
-        fn deep_nesting() {
-            ok("a.b.c.d.example.com");
-        }
-
-        #[test]
-        fn single_label() {
-            ok("localhost");
-        }
-
-        #[test]
-        fn punycode_encoded() {
-            ok("xn--n3h.example.com");
-        }
-
-        #[test]
-        fn single_char() {
-            ok("a");
-        }
-
-        #[test]
-        fn uppercase() {
-            ok("EXAMPLE.COM");
-        }
-
-        #[test]
-        fn hyphens() {
-            ok("my-host.example.com");
-        }
-
-        #[test]
-        fn digits_in_labels() {
-            ok("host123.example.com");
-        }
-
-        #[test]
-        fn all_digit_label_with_suffix() {
-            ok("123.example.com");
-        }
-
-        #[test]
-        fn numeric_looking_with_alpha_tld() {
-            ok("1.2.3.4.example.com");
-        }
-
-        #[test]
-        fn double_hyphens() {
-            ok("example--host.com");
-        }
-
-        #[test]
-        fn multiple_hyphens() {
-            ok("a-b-c.example.com");
-        }
-
-        // Rejected: trailing dot
-
-        #[test]
-        fn trailing_dot() {
-            err("example.com.");
-        }
-
-        #[test]
-        fn bare_dot() {
-            err(".");
-        }
-
-        // Rejected: leading dot
-
-        #[test]
-        fn leading_dot() {
-            err(".example.com");
-        }
-
-        #[test]
-        fn just_dot() {
-            // Also caught by trailing dot, but leading dot check runs first
-            err(".");
-        }
-
-        // Rejected: empty labels
-
-        #[test]
-        fn consecutive_dots() {
-            err("example..com");
-        }
-
-        #[test]
-        fn leading_consecutive_dots() {
-            err("..example.com");
-        }
-
-        // Rejected: empty
-
-        #[test]
-        fn empty_string() {
-            err("");
-        }
-
-        // Rejected: control characters
-
-        #[test]
-        fn null_byte() {
-            err("example\x00.com");
-        }
-
-        #[test]
-        fn unit_separator() {
-            err("example\x1f.com");
-        }
-
-        #[test]
-        fn del_char() {
-            err("example\x7f.com");
-        }
-
-        #[test]
-        fn tab() {
-            err("example\t.com");
-        }
-
-        #[test]
-        fn newline() {
-            err("example\n.com");
-        }
-
-        #[test]
-        fn carriage_return() {
-            err("example\r.com");
-        }
-
-        // Rejected: non-ASCII
-
-        #[test]
-        fn combining_accent() {
-            err("cafe\u{0301}.com");
-        }
-
-        #[test]
-        fn latin_accented_char() {
-            err("caf\u{00e9}.com");
-        }
-
-        // Rejected: IP literals
-
-        #[test]
-        fn ipv4_address() {
-            err("192.168.1.1");
-        }
-
-        #[test]
-        fn ipv6_address() {
-            err("::1");
-        }
-
-        #[test]
-        fn bracketed_ipv6() {
-            err("[::1]");
-        }
-
-        #[test]
-        fn ipv4_all_zeros() {
-            err("0.0.0.0");
-        }
-
-        #[test]
-        fn ipv4_loopback() {
-            err("127.0.0.1");
-        }
-
-        // Rejected: length limits
-
-        #[test]
-        fn hostname_over_253_bytes() {
-            // 4 x 63-char labels + 3 dots = 255, plus ".a" = 258
-            let label = "a".repeat(63);
-            let long = format!("{0}.{0}.{0}.{0}.a", label);
-            assert!(long.len() > 253);
-            err(&long);
-        }
-
-        #[test]
-        fn hostname_exactly_253_bytes() {
-            // 4 x 62-char labels + 3 dots = 251, plus ".ab" = 254 -- one too many
-            // 4 x 62-char labels + 3 dots = 251, plus ".a" = 253
-            let label = "a".repeat(62);
-            let long = format!("{0}.{0}.{0}.{0}.a", label);
-            assert_eq!(long.len(), 253);
-            ok(&long);
-        }
-
-        #[test]
-        fn label_over_63_bytes() {
-            let long = format!("{}.example.com", "a".repeat(64));
-            err(&long);
-        }
-
-        #[test]
-        fn label_exactly_63_bytes() {
-            let long = format!("{}.example.com", "a".repeat(63));
-            ok(&long);
-        }
+    fn assert_no_failures(failures: &[String]) {
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
-    mod strip_host_port_tests {
-        use super::*;
-
-        #[test]
-        fn plain_hostname() {
-            assert_eq!(strip_host_port("example.com").unwrap(), "example.com");
-        }
-
-        #[test]
-        fn hostname_with_port() {
-            assert_eq!(strip_host_port("example.com:8080").unwrap(), "example.com");
-        }
-
-        #[test]
-        fn hostname_with_default_port() {
-            assert_eq!(strip_host_port("example.com:443").unwrap(), "example.com");
-        }
-
-        #[test]
-        fn ipv4_with_port() {
-            assert_eq!(strip_host_port("192.168.1.1:80").unwrap(), "192.168.1.1");
-        }
-
-        #[test]
-        fn ipv4_without_port() {
-            assert_eq!(strip_host_port("192.168.1.1").unwrap(), "192.168.1.1");
-        }
-
-        #[test]
-        fn bracketed_ipv6_with_port() {
-            assert_eq!(strip_host_port("[::1]:8080").unwrap(), "[::1]");
-        }
-
-        #[test]
-        fn bracketed_ipv6_without_port() {
-            assert_eq!(strip_host_port("[::1]").unwrap(), "[::1]");
-        }
-
-        #[test]
-        fn empty_string() {
-            assert_eq!(strip_host_port("").unwrap(), "");
-        }
-
-        #[test]
-        fn colon_only() {
-            // ":8080" -- no hostname, colon at start
-            assert_eq!(strip_host_port(":8080").unwrap(), "");
-        }
-
-        #[test]
-        fn trailing_colon_no_port() {
-            assert_eq!(strip_host_port("example.com:").unwrap(), "example.com");
-        }
-
-        #[test]
-        fn non_numeric_port() {
-            assert!(strip_host_port("example.com:abc").is_err());
-        }
-
-        #[test]
-        fn port_with_spaces() {
-            assert!(strip_host_port("example.com: 80").is_err());
-        }
-
-        #[test]
-        fn multiple_colons_not_bracketed() {
-            assert!(strip_host_port("::1").is_err());
-        }
-
-        #[test]
-        fn bracketed_ipv6_full() {
-            assert_eq!(
-                strip_host_port("[2001:db8::1]:443").unwrap(),
-                "[2001:db8::1]"
-            );
-        }
-
-        #[test]
-        fn trailing_dot_with_port() {
-            assert_eq!(
-                strip_host_port("example.com.:8080").unwrap(),
-                "example.com."
-            );
-        }
-
-        #[test]
-        fn unmatched_bracket() {
-            for host in [
-                "[::1",
-                "::1]",
-                "[bad]:443",
-                "[::1]extra:443",
-                "[::1]:bad",
-                "host:65536",
-            ] {
-                assert!(strip_host_port(host).is_err(), "{host}");
+    #[test]
+    fn normalize_hostname_pattern_table() {
+        #[rustfmt::skip]
+        const CASES: &[(&str, Result<&str, &str>)] = &[
+            ("example.com", Ok("example.com")),
+            ("Example.COM", Ok("Example.COM")),
+            ("*.example.com", Ok("*.example.com")),
+            (".example.com", Ok(".example.com")),
+            ("*", Ok("*")),
+            ("localhost", Ok("localhost")),
+            ("*.a", Ok("*.a")),
+            (".a", Ok(".a")),
+            // Callers handle IDN conversion, so non-ASCII labels are accepted.
+            ("café.example.com", Ok("café.example.com")),
+            ("a\u{85}.com", Ok("a\u{85}.com")),
+            // Spaces are not treated as control characters here.
+            ("example .com", Ok("example .com")),
+            (" example.com", Ok(" example.com")),
+            // Returns the pattern with one trailing dot removed.
+            ("example.com.", Ok("example.com")),
+            ("example.com..", Ok("example.com.")),
+            ("*.example.com.", Ok("*.example.com")),
+            (".example.com.", Ok(".example.com")),
+            ("", Err("hostname pattern is empty")),
+            // "." and "*." are rejected before trailing-dot stripping.
+            (".", Err("hostname pattern has empty domain suffix")),
+            ("*.", Err("hostname pattern has empty domain suffix")),
+            // Stripping one trailing dot leaves a bare prefix or an empty domain.
+            ("..", Err("hostname pattern has empty domain suffix")),
+            ("*..", Err("hostname pattern has empty domain suffix")),
+            ("example..com", Err("hostname pattern has empty labels (consecutive dots)")),
+            ("*.example..com", Err("hostname pattern has empty labels (consecutive dots)")),
+            (".example..com", Err("hostname pattern has empty labels (consecutive dots)")),
+            ("*..example.com", Err("hostname pattern has empty labels (consecutive dots)")),
+            ("..example.com", Err("hostname pattern has empty labels (consecutive dots)")),
+            ("**", Err("hostname pattern has wildcard in invalid position")),
+            ("**.example.com", Err("hostname pattern has wildcard in invalid position")),
+            ("*.*", Err("hostname pattern has wildcard in invalid position")),
+            ("*.*.example.com", Err("hostname pattern has wildcard in invalid position")),
+            ("foo.*.com", Err("hostname pattern has wildcard in invalid position")),
+            ("*.foo.*.com", Err("hostname pattern has wildcard in invalid position")),
+            ("fo*o.example.com", Err("hostname pattern has wildcard in invalid position")),
+            ("example\x00.com", Err("hostname pattern contains control characters")),
+            ("example\x1f.com", Err("hostname pattern contains control characters")),
+            ("example\x7f.com", Err("hostname pattern contains control characters")),
+            ("example\t.com", Err("hostname pattern contains control characters")),
+            ("example\r.com", Err("hostname pattern contains control characters")),
+            ("example\n.com", Err("hostname pattern contains control characters")),
+            // Empty-label checks precede wildcard checks, which precede control checks.
+            ("*.a..*", Err("hostname pattern has empty labels (consecutive dots)")),
+            ("a*\x00.com", Err("hostname pattern has wildcard in invalid position")),
+        ];
+        // Length is unrestricted here, so a 260-byte label is returned unchanged.
+        let long = "a".repeat(260);
+        let extra = [(long.as_str(), Ok(long.as_str()))];
+        let mut failures = Vec::new();
+        for (input, expected) in CASES.iter().copied().chain(extra) {
+            let got = normalize_hostname_pattern(input);
+            let expected = expected.map(str::to_owned).map_err(str::to_owned);
+            if got != expected {
+                failures.push(format!(
+                    "normalize_hostname_pattern({input:?}): got {got:?}, expected {expected:?}"
+                ));
             }
         }
+        assert_no_failures(&failures);
     }
 
-    mod validate_host_header_tests {
-        use super::*;
+    // Rows hold (input, SNI error text, Host header error text); None means accepted.
+    fn validation_cases() -> Vec<(String, Option<&'static str>, Option<&'static str>)> {
+        #[rustfmt::skip]
+        const CASES: &[(&str, Option<&str>, Option<&str>)] = &[
+            // Valid DNS names of various shapes.
+            ("example.com", None, None),
+            ("sub.example.com", None, None),
+            ("a.b.c.d.example.com", None, None),
+            ("localhost", None, None),
+            ("a", None, None),
+            ("xn--n3h.example.com", None, None),
+            ("EXAMPLE.COM", None, None),
+            ("Example.Com", None, None),
+            ("my-host.example.com", None, None),
+            ("host123.example.com", None, None),
+            ("123.example.com", None, None),
+            ("1.2.3.4.example.com", None, None),
+            ("example--host.com", None, None),
+            ("a-b-c.example.com", None, None),
+            ("_dmarc.example.com", None, None),
+            // A colon passes both: strip_host_port runs before the Host check.
+            ("example.com:443", None, None),
 
-        fn valid(s: &str) {
-            assert!(validate_host_header(s).is_ok(), "expected Ok for {:?}", s);
-        }
+            // Host rejects space with its control-character message; SNI accepts space.
+            (" example.com", None, Some("Host header hostname contains control characters")),
+            ("example.com ", None, Some("Host header hostname contains control characters")),
+            ("foo bar.com", None, Some("Host header hostname contains control characters")),
 
-        fn invalid(s: &str) {
-            assert!(validate_host_header(s).is_err(), "expected Err for {:?}", s);
-        }
+            // SNI rejects IP literals and any leading '[', which Host accepts.
+            ("192.168.1.1", Some("SNI hostname is an IP address literal"), None),
+            ("127.0.0.1", Some("SNI hostname is an IP address literal"), None),
+            ("0.0.0.0", Some("SNI hostname is an IP address literal"), None),
+            ("::1", Some("SNI hostname is an IP address literal"), None),
+            ("[::1]", Some("SNI hostname is a bracketed IP literal"), None),
+            ("[2001:db8::1]", Some("SNI hostname is a bracketed IP literal"), None),
+            ("[", Some("SNI hostname is a bracketed IP literal"), None),
+            ("[not-an-ip", Some("SNI hostname is a bracketed IP literal"), None),
+            // Only a leading '[' is refused by SNI; '[' elsewhere is fine on both.
+            ("a[b].com", None, None),
 
-        #[test]
-        fn standard_domains() {
-            valid("example.com");
-            valid("sub.example.com");
-            valid("a.b.c.d.example.com");
-            valid("localhost");
-        }
+            // Single-rule failures shared by both validators.
+            ("", Some("empty SNI hostname"), Some("empty Host header hostname")),
+            ("example.com.", Some("SNI hostname has trailing dot"), Some("Host header hostname has trailing dot")),
+            (".example.com", Some("SNI hostname has leading dot"), Some("Host header hostname has leading dot")),
+            ("example..com", Some("SNI hostname has empty label"), Some("Host header hostname has empty label")),
+            ("café.com", Some("SNI hostname contains non-ASCII bytes"), Some("Host header hostname contains non-ASCII bytes")),
+            ("café.example.com", Some("SNI hostname contains non-ASCII bytes"), Some("Host header hostname contains non-ASCII bytes")),
+            ("cafe\u{0301}.com", Some("SNI hostname contains non-ASCII bytes"), Some("Host header hostname contains non-ASCII bytes")),
+            ("example\x00.com", Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+            ("example\x1f.com", Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+            ("example\x7f.com", Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+            ("example\t.com", Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+            ("example\n.com", Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+            ("example\r.com", Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+        ];
 
-        #[test]
-        fn hyphens_digits_underscores() {
-            valid("my-host.example.com");
-            valid("host123.example.com");
-            valid("_dmarc.example.com");
-            valid("example--host.com");
-        }
+        let mut cases: Vec<(String, Option<&str>, Option<&str>)> = CASES
+            .iter()
+            .map(|&(input, sni, host)| (input.to_string(), sni, host))
+            .collect();
 
-        #[test]
-        fn case_preserved() {
-            valid("EXAMPLE.COM");
-            valid("Example.Com");
-        }
+        let l62 = "a".repeat(62);
+        let l63 = "a".repeat(63);
+        let l64 = "a".repeat(64);
+        #[rustfmt::skip]
+        cases.extend([
+            // Accepts 253 total bytes and refuses 254 with every label at most 63 bytes.
+            (format!("{l62}.{l62}.{l62}.{l62}.a"), None, None),
+            (format!("{l62}.{l62}.{l62}.{l62}.ab"), Some("SNI hostname exceeds 253 bytes"), Some("Host header hostname exceeds 253 bytes")),
+            // Total length counts bytes, not chars: four 62-byte labels plus ".é" are 254 bytes (253 chars).
+            (format!("{l62}.{l62}.{l62}.{l62}.é"), Some("SNI hostname exceeds 253 bytes"), Some("Host header hostname exceeds 253 bytes")),
+            // Accepts a 63-byte label and refuses a 64-byte one, in any label position.
+            (format!("{l63}.example.com"), None, None),
+            (format!("{l64}.example.com"), Some("SNI hostname label exceeds 63 bytes"), Some("Host header hostname label exceeds 63 bytes")),
+            (format!("example.{l64}"), Some("SNI hostname label exceeds 63 bytes"), Some("Host header hostname label exceeds 63 bytes")),
+            // Has four 63-byte labels plus ".a" (257 bytes total), so only total length fails.
+            (format!("{l63}.{l63}.{l63}.{l63}.a"), Some("SNI hostname exceeds 253 bytes"), Some("Host header hostname exceeds 253 bytes")),
+            // Adjacent check pairs where both rules fail: the earlier check's message wins.
+            // Total-length precedes trailing-dot: 254 bytes with a trailing dot.
+            (format!("{l62}.{l62}.{l62}.{l62}.a."), Some("SNI hostname exceeds 253 bytes"), Some("Host header hostname exceeds 253 bytes")),
+            // Trailing-dot precedes leading-dot: "." fails both.
+            (".".to_string(), Some("SNI hostname has trailing dot"), Some("Host header hostname has trailing dot")),
+            // Leading-dot precedes empty-label: "..example.com" fails both.
+            ("..example.com".to_string(), Some("SNI hostname has leading dot"), Some("Host header hostname has leading dot")),
+            // Empty-label precedes label-length, whether the 64-byte label follows or precedes "..".
+            (format!("example..{l64}"), Some("SNI hostname has empty label"), Some("Host header hostname has empty label")),
+            (format!("{l64}..test"), Some("SNI hostname has empty label"), Some("Host header hostname has empty label")),
+            // Label-length precedes non-ASCII: 32 two-byte characters form a 64-byte label.
+            (format!("{}.com", "é".repeat(32)), Some("SNI hostname label exceeds 63 bytes"), Some("Host header hostname label exceeds 63 bytes")),
+            // Non-ASCII precedes control characters regardless of where NUL sits.
+            ("\u{00e9}\x00.com".to_string(), Some("SNI hostname contains non-ASCII bytes"), Some("Host header hostname contains non-ASCII bytes")),
+            ("a\0é.com".to_string(), Some("SNI hostname contains non-ASCII bytes"), Some("Host header hostname contains non-ASCII bytes")),
+            // Other adjacent pairs cannot both fail and are omitted: empty/over-length, SNI
+            // control/IP and SNI IP/'[' (IpAddr parsing rejects control bytes and '[').
 
-        #[test]
-        fn empty() {
-            invalid("");
-        }
-
-        #[test]
-        fn trailing_dot() {
-            invalid("example.com.");
-            invalid(".");
-        }
-
-        #[test]
-        fn leading_dot() {
-            invalid(".example.com");
-        }
-
-        #[test]
-        fn consecutive_dots() {
-            invalid("example..com");
-            invalid("..example.com");
-        }
-
-        #[test]
-        fn control_characters() {
-            invalid("example\x00.com");
-            invalid("example\x1f.com");
-            invalid("example\x7f.com");
-            invalid("example\t.com");
-            invalid("example\n.com");
-            invalid("example\r.com");
-        }
-
-        #[test]
-        fn non_ascii() {
-            invalid("caf\u{00e9}.example.com");
-            invalid("cafe\u{0301}.com");
-        }
-
-        #[test]
-        fn whitespace() {
-            invalid(" example.com");
-            invalid("example.com ");
-        }
-
-        #[test]
-        fn hostname_over_253_bytes() {
-            let label = "a".repeat(63);
-            let long = format!("{0}.{0}.{0}.{0}.a", label);
-            assert!(long.len() > 253);
-            invalid(&long);
-        }
-
-        #[test]
-        fn hostname_exactly_253_bytes() {
-            let label = "a".repeat(62);
-            let long = format!("{0}.{0}.{0}.{0}.a", label);
-            assert_eq!(long.len(), 253);
-            valid(&long);
-        }
-
-        #[test]
-        fn label_over_63_bytes() {
-            invalid(&format!("{}.example.com", "a".repeat(64)));
-        }
-
-        #[test]
-        fn label_exactly_63_bytes() {
-            valid(&format!("{}.example.com", "a".repeat(63)));
-        }
-
-        // Unlike SNI, Host headers legitimately contain IP addresses.
-
-        #[test]
-        fn ipv4_accepted() {
-            valid("192.168.1.1");
-            valid("127.0.0.1");
-            valid("0.0.0.0");
-        }
-
-        #[test]
-        fn bracketed_ipv6_accepted() {
-            valid("[::1]");
-            valid("[2001:db8::1]");
-        }
+            // Side-specific checks run after shared ones: '[' on SNI, space on Host.
+            ("[\0.com".to_string(), Some("SNI hostname contains control characters"), Some("Host header hostname contains control characters")),
+            ("é .com".to_string(), Some("SNI hostname contains non-ASCII bytes"), Some("Host header hostname contains non-ASCII bytes")),
+        ]);
+        cases
     }
 
-    mod matches_host_header_tests {
-        use super::*;
-
-        #[test]
-        fn exact_match() {
-            assert!(matches_host_header("example.com", "example.com"));
+    #[test]
+    fn validate_sni_hostname_table() {
+        let mut failures = Vec::new();
+        for (input, sni, _) in validation_cases() {
+            let got = validate_sni_hostname(&input).err().map(|e| e.to_string());
+            if got.as_deref() != sni {
+                failures.push(format!(
+                    "validate_sni_hostname({input:?}): got {got:?}, expected {sni:?}"
+                ));
+            }
         }
+        assert_no_failures(&failures);
+    }
 
-        #[test]
-        fn exact_mismatch() {
-            assert!(!matches_host_header("other.com", "example.com"));
+    #[test]
+    fn validate_host_header_table() {
+        let mut failures = Vec::new();
+        for (input, _, host) in validation_cases() {
+            let got = validate_host_header(&input).err().map(|e| e.to_string());
+            if got.as_deref() != host {
+                failures.push(format!(
+                    "validate_host_header({input:?}): got {got:?}, expected {host:?}"
+                ));
+            }
         }
+        assert_no_failures(&failures);
+    }
 
-        #[test]
-        fn wildcard_matches_subdomain() {
-            assert!(matches_host_header("foo.example.com", "*.example.com"));
+    #[test]
+    fn strip_host_port_table() {
+        #[rustfmt::skip]
+        const CASES: &[(&str, Result<&str, &str>)] = &[
+            ("example.com", Ok("example.com")),
+            ("example.com:8080", Ok("example.com")),
+            ("example.com:443", Ok("example.com")),
+            ("example.com.:8080", Ok("example.com.")),
+            ("192.168.1.1", Ok("192.168.1.1")),
+            ("192.168.1.1:80", Ok("192.168.1.1")),
+            ("[::1]", Ok("[::1]")),
+            ("[::1]:8080", Ok("[::1]")),
+            ("[2001:db8::1]:443", Ok("[2001:db8::1]")),
+            // No hostname or no port is still accepted by port stripping alone.
+            ("", Ok("")),
+            (":8080", Ok("")),
+            ("example.com:", Ok("example.com")),
+            ("[::1]:", Ok("[::1]")),
+            ("example.com:abc", Err("Invalid Host header port")),
+            ("example.com: 80", Err("Invalid Host header port")),
+            // The digit check rejects "+80", which u16 parsing alone would accept.
+            ("example.com:+80", Err("Invalid Host header port")),
+            // Without a leading '[', splitting at the first ':' leaves "]" or ":" in the port.
+            ("::1", Err("Invalid Host header port")),
+            ("::1]", Err("Invalid Host header port")),
+            // A bracket before the first ':' fails the bracket check before any port check.
+            ("foo]bar:80", Err("Invalid Host header brackets")),
+            ("foo[bar:bad", Err("Invalid Host header brackets")),
+            ("[::1]:bad", Err("Invalid Host header port")),
+            ("[::1", Err("Unclosed IPv6 Host header")),
+            // Port bounds are 0..=65535; u16 parse failures use std's text verbatim.
+            ("host:0", Ok("host")),
+            ("host:65535", Ok("host")),
+            ("host:65536", Err("number too large to fit in target type")),
+            // Bracketed content is parsed before suffix and port checks, using std's text.
+            ("[bad]:443", Err("invalid IPv6 address syntax")),
+            ("[bad]:bad", Err("invalid IPv6 address syntax")),
+            ("[bad]extra", Err("invalid IPv6 address syntax")),
+            ("[::1]extra:443", Err("Invalid IPv6 Host suffix")),
+        ];
+        let mut failures = Vec::new();
+        for &(input, expected) in CASES {
+            let got = strip_host_port(input)
+                .map(str::to_owned)
+                .map_err(|e| e.to_string());
+            let expected = expected.map(str::to_owned).map_err(str::to_owned);
+            if got != expected {
+                failures.push(format!(
+                    "strip_host_port({input:?}): got {got:?}, expected {expected:?}"
+                ));
+            }
         }
+        assert_no_failures(&failures);
+    }
 
-        #[test]
-        fn wildcard_matches_deep_subdomain() {
-            assert!(matches_host_header("a.b.c.example.com", "*.example.com"));
+    #[test]
+    fn matches_host_header_table() {
+        #[rustfmt::skip]
+        const CASES: &[(&str, &str, bool)] = &[
+            ("example.com", "example.com", true),
+            ("other.com", "example.com", false),
+            // Exact match requires the whole string, not a subdomain or a bare suffix.
+            ("foo.example.com", "example.com", false),
+            ("evilexample.com", "example.com", false),
+            ("example.com.evil.com", "example.com", false),
+            ("foo.example.com", "*.example.com", true),
+            ("foo.example.com", "*.EXAMPLE.COM", true),
+            ("a.b.c.example.com", "*.example.com", true),
+            ("example.com", "*.example.com", false),
+            // A leading dot in the name does not make it a proper subdomain.
+            (".example.com", "*.example.com", false),
+            ("fooexample.com", "*.example.com", false),
+            ("other.net", "*.example.com", false),
+            ("foo.example.net", "*.example.com", false),
+            ("evilexample.com", "*.example.com", false),
+            ("example.com", ".example.com", true),
+            ("example.com", ".EXAMPLE.COM", true),
+            ("foo.example.com", ".example.com", true),
+            ("a.b.c.example.com", ".example.com", true),
+            ("fooexample.com", ".example.com", false),
+            ("evilexample.com", ".example.com", false),
+            ("foo.example.net", ".example.com", false),
+            ("anything.example.com", "*", true),
+            ("localhost", "*", true),
+            ("EXAMPLE.COM", "example.com", true),
+            ("Example.Com", "example.com", true),
+            ("example.com", "EXAMPLE.COM", true),
+            ("FOO.EXAMPLE.COM", "*.example.com", true),
+            ("Foo.Example.Com", "*.example.com", true),
+            ("EXAMPLE.COM", ".example.com", true),
+            ("FOO.EXAMPLE.COM", ".example.com", true),
+            ("xn--e1afmapc.xn--p1ai", "xn--e1afmapc.xn--p1ai", true),
+            // Neither "." nor "*." matches the bare name "example.com".
+            ("example.com", ".", false),
+            ("example.com", "*.", false),
+            ("a.b.c", "*.b.c", true),
+            ("x.y", "x.y", true),
+            ("192.168.1.1", "192.168.1.1", true),
+            ("192.168.1.1", "*.168.1.1", true),
+            ("192.168.1.1", "*", true),
+        ];
+        let mut failures = Vec::new();
+        for &(hostname, pattern, expected) in CASES {
+            let got = matches_host_header(hostname, pattern);
+            if got != expected {
+                failures.push(format!(
+                    "matches_host_header({hostname:?}, {pattern:?}): got {got}, expected {expected}"
+                ));
+            }
         }
-
-        #[test]
-        fn wildcard_does_not_match_base() {
-            assert!(!matches_host_header("example.com", "*.example.com"));
-        }
-
-        #[test]
-        fn wildcard_no_partial_label_match() {
-            assert!(!matches_host_header("fooexample.com", "*.example.com"));
-        }
-
-        #[test]
-        fn dot_shorthand_matches_base() {
-            assert!(matches_host_header("example.com", ".example.com"));
-        }
-
-        #[test]
-        fn dot_shorthand_matches_subdomain() {
-            assert!(matches_host_header("foo.example.com", ".example.com"));
-        }
-
-        #[test]
-        fn dot_shorthand_matches_deep() {
-            assert!(matches_host_header("a.b.c.example.com", ".example.com"));
-        }
-
-        #[test]
-        fn dot_shorthand_no_partial_label_match() {
-            assert!(!matches_host_header("fooexample.com", ".example.com"));
-        }
-
-        #[test]
-        fn catch_all() {
-            assert!(matches_host_header("anything.example.com", "*"));
-            assert!(matches_host_header("localhost", "*"));
-        }
-
-        #[test]
-        fn unrelated_domain() {
-            assert!(!matches_host_header("other.net", "*.example.com"));
-        }
-
-        #[test]
-        fn case_insensitive_exact() {
-            assert!(matches_host_header("EXAMPLE.COM", "example.com"));
-            assert!(matches_host_header("Example.Com", "example.com"));
-            assert!(matches_host_header("example.com", "EXAMPLE.COM"));
-        }
-
-        #[test]
-        fn case_insensitive_wildcard() {
-            assert!(matches_host_header("FOO.EXAMPLE.COM", "*.example.com"));
-            assert!(matches_host_header("Foo.Example.Com", "*.example.com"));
-        }
-
-        #[test]
-        fn case_insensitive_dot_shorthand() {
-            assert!(matches_host_header("EXAMPLE.COM", ".example.com"));
-            assert!(matches_host_header("FOO.EXAMPLE.COM", ".example.com"));
-        }
-
-        #[test]
-        fn hostname_is_pattern_prefix() {
-            assert!(!matches_host_header("example.com.evil.com", "example.com"));
-        }
-
-        #[test]
-        fn hostname_is_pattern_suffix() {
-            assert!(!matches_host_header("evilexample.com", ".example.com"));
-            assert!(!matches_host_header("evilexample.com", "*.example.com"));
-        }
-
-        #[test]
-        fn punycode_exact() {
-            assert!(matches_host_header(
-                "xn--e1afmapc.xn--p1ai",
-                "xn--e1afmapc.xn--p1ai"
-            ));
-        }
-
-        #[test]
-        fn pattern_edge_cases() {
-            assert!(!matches_host_header("example.com", "."));
-            assert!(!matches_host_header("example.com", "*."));
-        }
-
-        #[test]
-        fn single_char_labels() {
-            assert!(matches_host_header("a.b.c", "*.b.c"));
-            assert!(matches_host_header("x.y", "x.y"));
-        }
-
-        #[test]
-        fn ipv4_as_hostname() {
-            assert!(matches_host_header("192.168.1.1", "192.168.1.1"));
-            assert!(matches_host_header("192.168.1.1", "*.168.1.1"));
-            assert!(matches_host_header("192.168.1.1", "*"));
-        }
+        assert_no_failures(&failures);
     }
 }

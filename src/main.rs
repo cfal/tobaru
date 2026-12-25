@@ -1,7 +1,11 @@
+#![forbid(unsafe_code)]
+
 mod async_stream;
 mod cli;
 mod config;
 mod copy_bidirectional;
+mod counter;
+mod destinations;
 mod domain_trie;
 mod hostname_util;
 mod http;
@@ -17,7 +21,6 @@ mod tls_reader;
 mod tokio_util;
 mod tunnel;
 mod udp;
-mod util;
 
 use std::io::Write;
 

@@ -6,7 +6,6 @@ mod chunk_transfer;
 pub(crate) mod detect;
 pub(crate) mod h2;
 mod header_map;
-mod header_tuple;
 mod http_parser;
 mod line_reader;
 mod local;
@@ -195,28 +194,7 @@ impl<'a> Session<'a> {
     }
 }
 
-#[cfg(test)]
 pub async fn handle_http_stream(
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
-    http: &HttpTargetData,
-    stream: Box<dyn AsyncStream>,
-    addr: &std::net::SocketAddr,
-    initial_data: Option<Vec<u8>>,
-) -> std::io::Result<()> {
-    handle_http_stream_with_tls(
-        tcp_nodelay,
-        tcp_keepalive,
-        http,
-        stream,
-        addr,
-        initial_data,
-        false,
-    )
-    .await
-}
-
-pub async fn handle_http_stream_with_tls(
     tcp_nodelay: bool,
     tcp_keepalive: Option<TcpKeepaliveConfig>,
     http: &HttpTargetData,
@@ -283,8 +261,8 @@ pub async fn handle_http_stream_with_tls(
                         .take()
                         .expect("upgrade must retain its reader");
                     tokio::try_join!(
-                        crate::util::write_all(&mut session.stream, target_reader.unparsed_data()),
-                        crate::util::write_all(&mut target, reader.unparsed_data()),
+                        session.stream.write_all(target_reader.unparsed_data()),
+                        target.write_all(reader.unparsed_data()),
                     )?;
                     return copy_bidirectional(
                         &mut session.stream,
@@ -292,8 +270,7 @@ pub async fn handle_http_stream_with_tls(
                         true,
                         !reader.unparsed_data().is_empty(),
                     )
-                    .await
-                    .map(|_| ());
+                    .await;
                 }
             }
         }

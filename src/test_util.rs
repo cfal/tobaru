@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -91,6 +92,9 @@ pub(crate) struct ScriptedIo {
     write_limit: usize,
     write_pending: bool,
     fail_after: Option<usize>,
+    /// Calls to `try_shutdown` that returned.
+    pub shutdowns: Arc<AtomicUsize>,
+    shutdown_ends: bool,
 }
 
 impl ScriptedIo {
@@ -102,6 +106,8 @@ impl ScriptedIo {
             write_limit: usize::MAX,
             write_pending: false,
             fail_after: None,
+            shutdowns: Arc::new(AtomicUsize::new(0)),
+            shutdown_ends: true,
         }
     }
 
@@ -121,6 +127,12 @@ impl ScriptedIo {
 
     pub(crate) fn fail_writes_after(mut self, length: usize) -> Self {
         self.fail_after = Some(length);
+        self
+    }
+
+    /// Leaves `try_shutdown` unfinished, as it is for a peer that stops reading.
+    pub(crate) fn hanging_shutdown(mut self) -> Self {
+        self.shutdown_ends = false;
         self
     }
 }
@@ -204,6 +216,10 @@ impl AsyncWrite for ScriptedIo {
 #[async_trait::async_trait]
 impl crate::async_stream::AsyncStream for ScriptedIo {
     async fn try_shutdown(&mut self) -> io::Result<()> {
+        if !self.shutdown_ends {
+            std::future::pending::<()>().await;
+        }
+        self.shutdowns.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
