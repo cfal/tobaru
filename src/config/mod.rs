@@ -45,7 +45,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone)]
-pub enum Config {
+enum Config {
     ServerConfig(ServerConfig),
     IpMaskGroup(IpMaskGroupConfig),
     TunnelServer(tunnel::TunnelServerConfig),
@@ -53,7 +53,7 @@ pub enum Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct IpMaskGroupConfig {
+struct IpMaskGroupConfig {
     group: String,
     #[serde(alias = "ip_mask")]
     ip_masks: OneOrSome<IpMaskSelection>,

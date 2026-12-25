@@ -170,7 +170,7 @@ impl IpMaskSelection {
         }
     }
 
-    pub fn replace_groups(
+    pub(super) fn replace_groups(
         selections: &mut OneOrSome<IpMaskSelection>,
         groups: &HashMap<String, Vec<IpMask>>,
     ) -> std::io::Result<()> {
