@@ -6,7 +6,7 @@ use tokio::net::TcpStream;
 
 use super::protocol::{invalid, ALPN};
 use crate::config::tunnel::{TunnelClientConfig, TunnelServerConfig};
-use crate::config::{read_client_identity, tls_error, tls_pair_error};
+use crate::tls::files::{read_client_identity, tls_error, tls_pair_error};
 use crate::tls::{
     create_client_config_with_cert, create_server_config, load_certs, load_private_key,
 };

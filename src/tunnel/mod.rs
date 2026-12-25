@@ -118,7 +118,7 @@ impl Store {
                     self.counters.get(format!("{key}/pending")),
                     self.counters.get(format!("{key}/physical")),
                 ));
-                for pin in crate::tls::process_fingerprints(&policy.client_fingerprints)? {
+                for pin in crate::config::process_fingerprints(&policy.client_fingerprints)? {
                     identities.insert(pin, name.clone());
                 }
                 prepared

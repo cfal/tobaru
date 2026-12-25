@@ -1,6 +1,7 @@
 //! Rustls client and server configuration and certificate helpers.
 
 pub(crate) mod client_hello;
+pub(crate) mod files;
 pub(crate) mod reader;
 
 use std::collections::BTreeSet;
@@ -9,6 +10,8 @@ use std::sync::OnceLock;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+use crate::config::process_fingerprints;
 
 #[cfg(test)]
 mod tests;
@@ -308,37 +311,6 @@ pub fn get_dummy_server_name() -> ServerName<'static> {
     INSTANCE
         .get_or_init(|| ServerName::try_from("example.com").unwrap().to_owned())
         .clone()
-}
-
-pub fn process_fingerprints(client_fingerprints: &[String]) -> std::io::Result<BTreeSet<Vec<u8>>> {
-    let mut result = BTreeSet::new();
-
-    for fingerprint in client_fingerprints {
-        // Accept the compact and colon/space-separated SHA256 forms.
-        let clean_fp = fingerprint.replace(":", "").replace(" ", "");
-
-        if clean_fp.len() != 64 || !clean_fp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Invalid SHA256 fingerprint: expected exactly 64 hexadecimal digits: {fingerprint}"),
-            ));
-        }
-
-        let bytes = (0..clean_fp.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&clean_fp[i..i + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Invalid client fingerprint, could not convert to hex: {fingerprint}"),
-                )
-            })?;
-
-        result.insert(bytes);
-    }
-
-    Ok(result)
 }
 
 /// Verifies client certificates via CA chain validation and/or SHA256 fingerprint.

@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::config::process_fingerprints;
 use crate::test_util::identity;
 use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
@@ -119,32 +120,6 @@ fn loads_certificate_chain_from_mixed_pem() {
         load_private_key(bundle.as_bytes()).unwrap().secret_der(),
         first.signing_key.serialize_der()
     );
-}
-
-#[test]
-fn fingerprints_require_a_full_sha256_digest() {
-    for value in [
-        "".to_owned(),
-        "00".repeat(31),
-        "00".repeat(33),
-        "gg".repeat(32),
-        "\u{20ac}".repeat(22),
-    ] {
-        assert_eq!(
-            process_fingerprints(&[value]).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidInput
-        );
-    }
-    for value in [
-        "AB".repeat(32),
-        vec!["ab"; 32].join(":"),
-        vec!["aB"; 32].join(" "),
-    ] {
-        assert_eq!(
-            process_fingerprints(&[value]).unwrap(),
-            BTreeSet::from([vec![0xab; 32]])
-        );
-    }
 }
 
 #[test]

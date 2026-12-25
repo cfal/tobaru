@@ -12,11 +12,10 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::{timeout, Duration};
 
 use crate::config::{
-    parse_fingerprints, read_client_identity, tls_error, tls_pair_error, AlpnValue,
-    HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
-    HttpServeMessageConfig, HttpTcpActionConfig, HttpTimeouts, HttpValueMatch, IpMask,
-    IpMaskSelection, Location, NetLocation, NoneOrOne, RawTcpActionConfig, TcpAction,
-    TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
+    parse_fingerprints, AlpnValue, HttpForwardConfig, HttpHeaderPatch, HttpPathAction,
+    HttpProtocol, HttpProtocols, HttpServeMessageConfig, HttpTcpActionConfig, HttpTimeouts,
+    HttpValueMatch, IpMask, IpMaskSelection, Location, NetLocation, NoneOrOne, RawTcpActionConfig,
+    TcpAction, TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
 };
 use crate::firewall::{configure_iptables, Protocol};
 use crate::net::copy::copy_bidirectional;
@@ -24,6 +23,7 @@ use crate::net::counter::Counter;
 use crate::net::destinations::Destinations;
 use crate::net::stream::AsyncStream;
 use crate::net::{accept_retry, resolve_host};
+use crate::tls::files::{read_client_identity, tls_error, tls_pair_error};
 use crate::tls::{create_server_config, get_dummy_server_name, load_certs, load_private_key};
 
 mod routing;
