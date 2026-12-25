@@ -86,8 +86,7 @@ impl ServerTlsConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        // Note: optional flag is now handled by auto-expansion in load_server_configs
-        // so we don't validate it here
+        // Loading expands an optional target into two, so the flag needs no check here.
 
         if self.is_passthrough() && self.handshake_timeout().is_some() {
             return Err("handshake_timeout_secs requires TLS terminate mode".into());
