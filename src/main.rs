@@ -1,8 +1,7 @@
 use std::io::Write;
 
 use log::{debug, error};
-use tobaru::cli;
-use tobaru::cli::{help_str, static_help_str};
+use tobaru::cli::{self, help_str, static_help_str};
 use tokio::runtime::Builder;
 
 fn print_help(command: &str, static_mode: bool, error: Option<&str>) -> ! {
