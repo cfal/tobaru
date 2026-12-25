@@ -132,5 +132,3 @@ look complete even if truncated. See [HTTP/2 stream handling](/http/http2/#unans
 - Repeated or invalid required headers fail without an answer. A default action
   that answers other requests reveals this difference. Forwarding a rejected
   value would expose the default backend to an ambiguous header.
-- The HTTP/2 library returns 431 for headers exceeding `max_header_list_size`
-  before routing, regardless of path.

@@ -2,14 +2,17 @@
 title: HTTP/2 dependency
 ---
 
-HTTP/2 receive validation uses our [h2 fork](https://github.com/cfal/h2/tree/tobaru-receive-validation-2026-11-20),
-pinned to commit `6d1f3d6e44aca39ce977feeb7f08fa686cd28e8f` in `Cargo.toml` and
-`Cargo.lock`. It rebases the four patches from the previous pin
+HTTP/2 receive validation uses our [h2 fork](https://github.com/cfal/h2/tree/tobaru-receive-validation-2026-12-25),
+pinned to commit `7d85aa1034e661ea42ba67b115c41f9f4f914f64` in `Cargo.toml` and
+`Cargo.lock`. It adds a fifth patch to the four carried by the previous pin
+`6d1f3d6e44aca39ce977feeb7f08fa686cd28e8f`. Those four were rebased from
 `d5f47a4fe3f400c94ed0d9e3cfc58f1e5e1a8721`, based on upstream
 `e64c1662ebb14794fc19cbcbb5b5dd0f67925f27`, onto
 [`4beb4842cf353b98e7238092e6e5685e98d97a65`](https://github.com/hyperium/h2/commit/4beb4842cf353b98e7238092e6e5685e98d97a65),
-the upstream development tip checked on 2026-11-20. All four patches are retained
-without semantic changes, including the inclusive header-list limit correction.
+the upstream development tip checked on 2026-11-20, and retain their semantics,
+including the inclusive header-list limit correction. The fifth patch resets a
+request whose headers are too large with `PROTOCOL_ERROR` instead of answering
+431, so that the library never answers a request that Tobaru leaves unanswered.
 
 The fork reports `h2 0.4.20` and includes seven upstream commits beyond that
 release. The five new commits fix released receive credit after a window shrink,
@@ -41,7 +44,7 @@ Upstream submissions [#987](https://github.com/hyperium/h2/pull/987),
 [#988](https://github.com/hyperium/h2/pull/988), and
 [#989](https://github.com/hyperium/h2/pull/989) remain open as of that check.
 The subsequent [0.4.21 release](https://github.com/hyperium/h2/releases/tag/v0.4.21)
-does not contain these four patches. The pinned fork predates that release's
+does not contain these five patches. The pinned fork predates that release's
 reset-stream eviction fix, revised reset limits, and allowance for one empty
 DATA frame after a nonempty frame. Tobaru sets its own reset limits for
 inbound connections and uses the fork's defaults for outbound connections.
@@ -50,9 +53,10 @@ No stable public API, dependency feature, or Tobaru MSRV change is required.
 The unsupported `unstable` feature's HEADERS/PUSH_PROMISE loaders gain a capacity
 argument; Tobaru does not use those APIs.
 
-Keep `tobaru-receive-validation-2026-11-20`, `tobaru-receive-validation-2026-10-31`, and the original
-`tobaru-receive-validation-tip` branch reachable while their revisions are pinned;
-do not rewrite or delete their only branch or tag.
+Keep `tobaru-receive-validation-2026-12-25`,
+`tobaru-receive-validation-2026-11-20`, `tobaru-receive-validation-2026-10-31`,
+and the original `tobaru-receive-validation-tip` branch reachable while their
+revisions are pinned; do not rewrite or delete their only branch or tag.
 
 The Git dependency deliberately has no registry-version fallback. This supports
 source installs and release binaries, but blocks `cargo package` and
