@@ -800,7 +800,8 @@ pub(super) fn parse_yaml(input: &str) -> Result<Value, serde_yaml::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{deserialize_configs, Config, TargetConfigs, TcpAction};
+    use super::super::load::deserialize_configs;
+    use super::super::{Config, TargetConfigs, TcpAction};
 
     const TCP_LISTENER: &str =
         "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \

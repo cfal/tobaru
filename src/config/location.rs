@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use super::ClientTlsConfig;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetLocation {
     pub address: String,
@@ -79,6 +81,90 @@ impl std::fmt::Display for Location {
             Location::Address(net_location) => write!(f, "{}", net_location),
             Location::Path(p) => write!(f, "{}", p.display()),
             Location::Tunnel(t) => write!(f, "tunnel {}/{}/{}", t.server, t.peer, t.service),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TcpTargetLocationConfig {
+    #[serde(flatten)]
+    pub location: Location,
+
+    #[serde(default)]
+    pub client_tls: ClientTlsConfig,
+}
+
+#[derive(Debug, Clone)]
+pub enum TcpTargetLocation {
+    OnlyAddress(NetLocation),
+    OnlyPath(PathBuf),
+    Config(TcpTargetLocationConfig),
+}
+
+impl<'de> Deserialize<'de> for TcpTargetLocation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        struct TcpTargetLocationVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TcpTargetLocationVisitor {
+            type Value = TcpTargetLocation;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(
+                    "a host:port or socket path string, or a mapping with address, path or tunnel",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value.contains(':') && !value.contains('/') {
+                    return value
+                        .parse::<NetLocation>()
+                        .map(TcpTargetLocation::OnlyAddress)
+                        .map_err(serde::de::Error::custom);
+                }
+                Ok(TcpTargetLocation::OnlyPath(PathBuf::from(value)))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&value)
+            }
+
+            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let config = TcpTargetLocationConfig::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(TcpTargetLocation::Config(config))
+            }
+        }
+
+        deserializer.deserialize_any(TcpTargetLocationVisitor)
+    }
+}
+
+impl TcpTargetLocation {
+    pub fn into_components(self) -> (Location, ClientTlsConfig) {
+        match self {
+            TcpTargetLocation::OnlyAddress(net_location) => {
+                (Location::Address(net_location), ClientTlsConfig::default())
+            }
+            TcpTargetLocation::OnlyPath(path_buf) => {
+                (Location::Path(path_buf), ClientTlsConfig::default())
+            }
+            TcpTargetLocation::Config(TcpTargetLocationConfig {
+                location,
+                client_tls,
+            }) => (location, client_tls),
         }
     }
 }

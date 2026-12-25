@@ -1,3 +1,4 @@
+use super::load::deserialize_configs;
 use super::*;
 use crate::test_util::Files;
 use serde_json::{json, Value};

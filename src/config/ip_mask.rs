@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ip_network_table_deps_treebitmap::address::Address;
 use serde::Deserialize;
+
+use super::OneOrSome;
 
 #[derive(Debug, Clone)]
 pub struct IpMask(pub Ipv6Addr, pub u32);
@@ -108,6 +111,88 @@ impl<'de> Deserialize<'de> for IpMask {
         })?;
 
         Ok(mask)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum IpMaskSelection {
+    Literal(IpMask),
+    Group(String),
+}
+
+impl<'de> Deserialize<'de> for IpMaskSelection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        struct IpMaskSelectionVisitor;
+
+        impl serde::de::Visitor<'_> for IpMaskSelectionVisitor {
+            type Value = IpMaskSelection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an IP mask or a group name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                // First, try to parse as an IpMask
+                match value.parse::<IpMask>() {
+                    Ok(ip_mask) => Ok(IpMaskSelection::Literal(ip_mask)),
+                    Err(_) => {
+                        // If it's not a valid IpMask, treat it as a Group
+                        Ok(IpMaskSelection::Group(value.to_string()))
+                    }
+                }
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&value)
+            }
+        }
+
+        deserializer.deserialize_str(IpMaskSelectionVisitor)
+    }
+}
+
+impl IpMaskSelection {
+    pub fn unwrap_literal(self) -> IpMask {
+        match self {
+            IpMaskSelection::Literal(ip_mask) => ip_mask,
+            IpMaskSelection::Group(_) => {
+                panic!("Tried to unwrap an IP group as a literal");
+            }
+        }
+    }
+
+    pub fn replace_groups(
+        selections: &mut OneOrSome<IpMaskSelection>,
+        groups: &HashMap<String, Vec<IpMask>>,
+    ) -> std::io::Result<()> {
+        let mut ret = vec![];
+        for selection in selections.iter() {
+            match selection {
+                IpMaskSelection::Literal(ip_mask) => {
+                    ret.push(IpMaskSelection::Literal(ip_mask.clone()));
+                }
+                IpMaskSelection::Group(group_name) => {
+                    let ip_masks = groups.get(group_name.as_str()).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("Unknown IP group or invalid IP/CIDR address: {group_name}"),
+                        )
+                    })?;
+                    ret.extend(ip_masks.iter().cloned().map(IpMaskSelection::Literal));
+                }
+            }
+        }
+        *selections = OneOrSome::Some(ret);
+        Ok(())
     }
 }
 
@@ -242,5 +327,28 @@ mod tests {
             target.allowlist,
             OneOrSome::One(IpMaskSelection::Group(_))
         ));
+    }
+
+    #[test]
+    fn group_errors_include_invalid_addresses_without_banning_group_names() {
+        for name in ["missing", "127.0.0.1/33", "127.0.0.999"] {
+            let mut selection: OneOrSome<IpMaskSelection> =
+                serde_json::from_value(serde_json::json!(name)).unwrap();
+            let error =
+                IpMaskSelection::replace_groups(&mut selection, &HashMap::new()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Unknown IP group or invalid IP/CIDR address: {name}")
+            );
+            let groups = HashMap::from([(
+                name.to_owned(),
+                vec!["127.0.0.1".parse::<IpMask>().unwrap()],
+            )]);
+            IpMaskSelection::replace_groups(&mut selection, &groups).unwrap();
+            assert!(matches!(
+                selection.iter().next().unwrap(),
+                IpMaskSelection::Literal(_)
+            ));
+        }
     }
 }
