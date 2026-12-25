@@ -9,7 +9,6 @@ import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Smoke, startupRetry } from './smoke/lib.mjs';
 
 const smoke = new Smoke('tobaru-h2-smoke-');
@@ -538,7 +537,8 @@ try {
   abandoned.destroy();
   expected.push({ path: '/log-stalled/', level: 'INFO', outcome: 'no answer:' });
   await get(clear, '/log-end');
-  for (let n = 0; n < 100 && (!child.logs.includes('GET /log-end ') || !child.logs.includes('GET /log-stalled/ ') || !child.logs.includes(leavingLine)); n++) await delay(10, undefined, { signal });
+  await smoke.wait(child, 'GET /log-end, GET /log-stalled/ and connection ended logs', logs =>
+    logs.includes('GET /log-end ') && logs.includes('GET /log-stalled/ ') && logs.includes(leavingLine), 'logs');
   for (const address of incomplete) {
     const lines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
     const requests = lines.filter(line => line.includes('[http]'));
@@ -550,7 +550,6 @@ try {
   }
   assert(child.logs.split('\n').filter(line => line.includes(' GET /early-close ')).length <= 1);
   assert.doesNotMatch(child.logs, /frontend-marker|backend-marker/);
-  assert(child.logs.includes(leavingLine));
   for (const { path, level, outcome } of expected) {
     const lines = child.logs.split('\n').filter(line => line.includes(` GET ${path} `));
     assert.equal(lines.length, 1, path);

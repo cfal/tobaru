@@ -1664,7 +1664,7 @@ async fn abort_before_first_poll_logs_the_accepted_request_once() {
             &mut tasks,
             request,
             response,
-            Arc::new(Context::testing()),
+            Arc::new(testing_context()),
             target,
             Arc::new(AtomicBool::new(false)),
         );

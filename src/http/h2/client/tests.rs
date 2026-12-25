@@ -1,4 +1,6 @@
-use super::super::tests::{action, collect, configured_frontend, h2_backend, head, runtime};
+use super::super::tests::{
+    action, collect, configured_frontend, h2_backend, head, runtime, testing_context,
+};
 use super::super::Context;
 use super::*;
 use crate::test_util::{checked, listener as backend, Task};
@@ -26,7 +28,7 @@ fn upstream(addr: std::net::SocketAddr) -> TargetHttpActionData {
 }
 
 fn limited(limit: usize) -> Context {
-    let mut context = Context::testing();
+    let mut context = testing_context();
     context.config.max_backend_connections = limit.try_into().unwrap();
     context.physical_backends = Arc::new(Semaphore::new(limit));
     context

@@ -14,13 +14,14 @@ fn forwarding(addr: std::net::SocketAddr) -> HttpTargetData {
 pub(crate) fn h1_frontend(http: HttpTargetData) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, server) = UnixStream::pair().unwrap();
     let task = Task(tokio::spawn(async move {
-        crate::http::handle_http_stream(
+        crate::http::handle_http_stream_with_tls(
             true,
             None,
             &http,
             Box::new(server),
             &"127.0.0.1:1".parse().unwrap(),
             None,
+            false,
         )
         .await
     }));
@@ -629,7 +630,7 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
         let action = action(json!({
             "type": "forward", "location": addr.to_string(), "upstream_protocol": "http2"
         }));
-        let mut context = Context::testing();
+        let mut context = testing_context();
         context.backends = Arc::new(Semaphore::new(1));
         for path in ["/eof", "/empty-data", "/trailers"] {
             for _ in 0..16 {

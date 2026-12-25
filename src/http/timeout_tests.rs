@@ -16,7 +16,7 @@ fn session<'a>(
 ) -> Session<'a> {
     Session {
         access: Default::default(),
-        h2: super::h2::Context::testing(),
+        h2: super::h2::tests::testing_context(),
         tls: false,
         stream: super::ResponseStream::new(Box::new(stream)),
         reader: Some(line_reader::LineReader::new()),
@@ -48,10 +48,7 @@ async fn local_body_deadline_includes_chunk_trailers_and_does_not_reset() {
                     ..Default::default()
                 },
             );
-            let action = TargetHttpActionData::try_from(
-                serde_json::from_value::<crate::config::HttpPathAction>(action.clone()).unwrap(),
-            )
-            .unwrap();
+            let action = super::h2::tests::action(action.clone());
             client
                 .write_all(format!("GET / HTTP/1.1\r\nHost: a.test\r\n{body}").as_bytes())
                 .await
@@ -84,13 +81,9 @@ async fn local_body_deadline_allows_completion_and_can_be_disabled() {
                 ..Default::default()
             },
         );
-        let action = TargetHttpActionData::try_from(
-            serde_json::from_value::<crate::config::HttpPathAction>(
-                serde_json::json!({"type":"serve-message", "status_code":200}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let action = super::h2::tests::action(serde_json::json!({
+            "type": "serve-message", "status_code": 200
+        }));
         client
             .write_all(b"GET / HTTP/1.1\r\nContent-Length: 1\r\n\r\n")
             .await
@@ -197,13 +190,9 @@ async fn forwarding_times_out_response_headers_but_not_the_body() {
         let (mut client, stream) = tokio::io::duplex(4096);
         let (upstream, mut server) = tokio::io::duplex(4096);
         let addr = "127.0.0.1:1".parse().unwrap();
-        let action = TargetHttpActionData::try_from(
-            serde_json::from_value::<crate::config::HttpPathAction>(serde_json::json!({
-                "type":"forward", "location":"127.0.0.1:1"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let action = super::h2::tests::action(serde_json::json!({
+            "type":"forward", "location":"127.0.0.1:1"
+        }));
         let mut session = session(
             stream,
             &addr,

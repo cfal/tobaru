@@ -18,6 +18,19 @@ pub(crate) fn action(value: Value) -> TargetHttpActionData {
     config.try_into().unwrap()
 }
 
+pub(crate) fn testing_context() -> Context {
+    Context {
+        addr: "127.0.0.1:1".parse().unwrap(),
+        nodelay: true,
+        keepalive: None,
+        config: Http2Config::default(),
+        timeouts: HttpTimeouts::default(),
+        clients: Clients::default(),
+        backends: Arc::new(Semaphore::new(256)),
+        physical_backends: Arc::new(Semaphore::new(256)),
+    }
+}
+
 pub(crate) fn runtime(
     action: TargetHttpActionData,
     config: Http2Config,
@@ -434,7 +447,7 @@ async fn h1_to_h2_streams_and_reuses_backend() {
     let (mut client, server) = UnixStream::pair().unwrap();
     let _session = Task(tokio::spawn(async move {
         let http = runtime(action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})), Http2Config::default(), None);
-        crate::http::handle_http_stream(true, None, &http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None).await.unwrap();
+        crate::http::handle_http_stream_with_tls(true, None, &http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None, false).await.unwrap();
     }));
     for close in [false, true] {
         client.write_all(format!("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {}\r\n\r\n", if close { "close" } else { "keep-alive" }).as_bytes()).await.unwrap();
@@ -1292,7 +1305,7 @@ async fn cold_connect_waiters_share_an_absolute_setup_deadline() {
 
 #[tokio::test]
 async fn h1_overload_writes_nothing() {
-    let mut context = Context::testing();
+    let mut context = testing_context();
     context.backends = Arc::new(Semaphore::new(0));
     let action =
         action(json!({"type":"forward", "upstream_protocol":"http2", "location":"127.0.0.1:1"}));

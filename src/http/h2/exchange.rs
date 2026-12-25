@@ -54,19 +54,6 @@ impl Context {
             physical_backends: http.h2_admission.physical_backends.clone(),
         }
     }
-    #[cfg(test)]
-    pub fn testing() -> Self {
-        Self {
-            addr: "127.0.0.1:1".parse().unwrap(),
-            nodelay: true,
-            keepalive: None,
-            config: Http2Config::default(),
-            timeouts: HttpTimeouts::default(),
-            clients: Clients::default(),
-            backends: Arc::new(tokio::sync::Semaphore::new(256)),
-            physical_backends: Arc::new(tokio::sync::Semaphore::new(256)),
-        }
-    }
 }
 
 pub(super) struct Plan<'a> {

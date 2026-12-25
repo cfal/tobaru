@@ -194,27 +194,6 @@ impl<'a> Session<'a> {
     }
 }
 
-#[cfg(test)]
-pub async fn handle_http_stream(
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
-    http: &HttpTargetData,
-    stream: Box<dyn AsyncStream>,
-    addr: &std::net::SocketAddr,
-    initial_data: Option<Vec<u8>>,
-) -> std::io::Result<()> {
-    handle_http_stream_with_tls(
-        tcp_nodelay,
-        tcp_keepalive,
-        http,
-        stream,
-        addr,
-        initial_data,
-        false,
-    )
-    .await
-}
-
 pub async fn handle_http_stream_with_tls(
     tcp_nodelay: bool,
     tcp_keepalive: Option<TcpKeepaliveConfig>,

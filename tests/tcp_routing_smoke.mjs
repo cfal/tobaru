@@ -215,7 +215,8 @@ try {
   await tlsResponse(deadPass, 'no-alpn.example').then(
     body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
   const warning = `cannot reach 127.0.0.1:${deadPort}:`;
-  for (let n = 0; n < 100 && (child.logs.split(warning).length < 3 || !child.logs.includes('unmatched.example') || !child.logs.includes('no-alpn.example')); n++) await delay(10, undefined, { signal });
+  await smoke.wait(child, `two ${warning} warnings and SNI mismatch logs for unmatched.example and no-alpn.example`, logs =>
+    logs.split(warning).length >= 3 && logs.includes('unmatched.example') && logs.includes('no-alpn.example'), 'logs');
   const failures = child.logs.split('\n').filter(line => line.includes(warning));
   assert.equal(failures.length, 2);
   for (const line of failures) assert.match(line, / WARN .*127\.0\.0\.1:\d+ /);

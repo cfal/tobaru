@@ -6,11 +6,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use radix_trie::Trie;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UnixStream;
 
-use crate::config::{HttpPathAction, HttpValueMatch};
+use crate::config::HttpValueMatch;
+use crate::http::h2::tests::action;
 use crate::tcp::{TargetHttpActionData, TargetHttpPathData};
 use crate::test_util::{checked, closed_port, identity, listener as backend, Files, Task};
 
@@ -81,13 +82,6 @@ impl<T: crate::async_stream::AsyncStream> crate::async_stream::AsyncStream for O
     }
 }
 
-fn action(value: Value) -> TargetHttpActionData {
-    serde_json::from_value::<HttpPathAction>(value)
-        .unwrap()
-        .try_into()
-        .unwrap()
-}
-
 fn message(content: &str) -> TargetHttpActionData {
     action(json!({"type": "serve-message", "status_code": 200, "content": content}))
 }
@@ -121,13 +115,14 @@ fn session(
             default_http_action: default,
             http_timeouts: crate::config::HttpTimeouts::default(),
         };
-        super::handle_http_stream(
+        super::handle_http_stream_with_tls(
             true,
             None,
             &http,
             Box::new(proxy),
             &"127.0.0.1:12345".parse().unwrap(),
             initial,
+            false,
         )
         .await
     });
@@ -1467,7 +1462,7 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
             let address = "127.0.0.1:12345".parse().unwrap();
             let mut session = super::Session {
                 access: Default::default(),
-                h2: super::h2::Context::testing(),
+                h2: super::h2::tests::testing_context(),
                 tls: false,
                 stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
                 cached_target: Some(super::CachedTarget { action: &default, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
@@ -1688,7 +1683,7 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
                         let http = crate::tcp::HttpTargetData { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
-                        super::handle_http_stream(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None).await.unwrap();
+                        super::handle_http_stream_with_tls(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
                         Box::new(connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap())
