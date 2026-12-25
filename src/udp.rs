@@ -479,7 +479,7 @@ mod tests {
     async fn configured_packet_budget_bounds_bursts_before_tasks_can_drain() {
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: vec![NetLocation::try_from("127.0.0.1:9").unwrap()],
+            addresses: vec!["127.0.0.1:9".parse::<NetLocation>().unwrap()],
             next_address_index: AtomicUsize::new(0),
             association_timeout_secs: 200,
             queue_capacity: NonZeroU16::new(8).unwrap(),
@@ -1055,10 +1055,11 @@ mod tests {
         let backend = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: vec![NetLocation::try_from(
-                format!("127.0.0.1:{}", backend.local_addr().unwrap().port()).as_str(),
-            )
-            .unwrap()],
+            addresses: vec![
+                format!("127.0.0.1:{}", backend.local_addr().unwrap().port())
+                    .parse()
+                    .unwrap(),
+            ],
             next_address_index: AtomicUsize::new(0),
             association_timeout_secs: 5,
             queue_capacity: NonZeroU16::new(8).unwrap(),
@@ -1165,7 +1166,7 @@ mod tests {
                 let task = TaskDropGuard(tokio::spawn(run_forward_tasks(
                     client_address,
                     server,
-                    NetLocation::try_from(upstream.to_string().as_str()).unwrap(),
+                    upstream.to_string().parse().unwrap(),
                     Arc::new(Mutex::new(Instant::now())),
                     rx,
                 )));
@@ -1187,7 +1188,7 @@ mod tests {
     }
 
     fn net_location(port: u16) -> NetLocation {
-        NetLocation::try_from(format!("127.0.0.1:{port}").as_str()).unwrap()
+        format!("127.0.0.1:{port}").parse().unwrap()
     }
 
     fn failing_name_location(port: u16) -> NetLocation {

@@ -288,7 +288,7 @@ impl<'de> Deserialize<'de> for IpMaskSelection {
                 E: serde::de::Error,
             {
                 // First, try to parse as an IpMask
-                match value.try_into() {
+                match value.parse::<IpMask>() {
                     Ok(ip_mask) => Ok(IpMaskSelection::Literal(ip_mask)),
                     Err(_) => {
                         // If it's not a valid IpMask, treat it as a Group
@@ -925,7 +925,8 @@ impl<'de> Deserialize<'de> for TcpTargetLocation {
                 E: serde::de::Error,
             {
                 if value.contains(':') && !value.contains('/') {
-                    return NetLocation::try_from(value)
+                    return value
+                        .parse::<NetLocation>()
                         .map(TcpTargetLocation::OnlyAddress)
                         .map_err(serde::de::Error::custom);
                 }
@@ -1469,7 +1470,7 @@ pub async fn load_runtime_config(
                     group,
                     mut ip_masks,
                 }) => {
-                    if IpMask::try_from(group.as_str()).is_ok() {
+                    if group.parse::<IpMask>().is_ok() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             format!("invalid IP group name, looks like an IP mask: {}", group),
@@ -1658,7 +1659,7 @@ pub async fn load_url(config_url: &str) -> std::io::Result<ServerConfig> {
                 match query_key.as_str() {
                     "target" | "target-address" => {
                         locations.push(TcpTargetLocation::Config(TcpTargetLocationConfig {
-                            location: Location::Address(query_value.as_str().try_into()?),
+                            location: Location::Address(query_value.parse()?),
                             client_tls: ClientTlsConfig::default(),
                         }));
                     }
@@ -1712,7 +1713,7 @@ pub async fn load_url(config_url: &str) -> std::io::Result<ServerConfig> {
             for (query_key, query_value) in url.query_pairs().into_owned() {
                 match query_key.as_str() {
                     "target" | "target-address" => {
-                        addresses.push(query_value.as_str().try_into()?);
+                        addresses.push(query_value.parse()?);
                     }
                     unknown_key => {
                         return Err(std::io::Error::new(
@@ -1777,7 +1778,7 @@ mod tests {
             );
             let groups = HashMap::from([(
                 name.to_owned(),
-                vec![IpMask::try_from("127.0.0.1").unwrap()],
+                vec!["127.0.0.1".parse::<IpMask>().unwrap()],
             )]);
             IpMaskSelection::replace_groups(&mut selection, &groups).unwrap();
             assert!(matches!(

@@ -20,7 +20,7 @@ fn raw_target(address: SocketAddr) -> Arc<TargetData> {
         tcp_keepalive: None,
         action_data: TargetActionData::Raw {
             location_data: vec![TargetLocationData {
-                location: Location::Address(address.to_string().as_str().try_into().unwrap()),
+                location: Location::Address(address.to_string().parse().unwrap()),
                 tls_connector: None,
                 tunnel: None,
             }],
@@ -284,7 +284,7 @@ async fn check_idle_http_fallback(with_raw: bool) {
     let mut routes = RoutingTable::default();
     routes
         .insert_non_tls(
-            &[IpMask::try_from("127.0.0.1/32").unwrap()],
+            &["127.0.0.1/32".parse::<IpMask>().unwrap()],
             protocol_tests::target(HttpProtocols::default()),
         )
         .unwrap();

@@ -265,9 +265,9 @@ fn parse_rules(program: &str, output: &str) -> std::io::Result<Vec<Vec<String>>>
             };
             let mut value = String::new();
             loop {
-                match chars.next().ok_or_else(&invalid)? {
+                match chars.next().ok_or_else(invalid)? {
                     '"' => break,
-                    '\\' => value.push(chars.next().ok_or_else(&invalid)?),
+                    '\\' => value.push(chars.next().ok_or_else(invalid)?),
                     c => value.push(c),
                 }
             }
@@ -325,7 +325,7 @@ mod tests {
             ("::192.0.2.123/122", None),
             ("::1/128", None),
         ] {
-            let mask = IpMask::try_from(input).unwrap();
+            let mask = input.parse::<IpMask>().unwrap();
             let actual = ipv4_mask(&mask).map(|(addr, prefix)| format!("{addr}/{prefix}"));
             assert_eq!(actual.as_deref(), expected, "{input}");
         }
@@ -342,7 +342,7 @@ mod tests {
         ] {
             for prefix in 0..=128 {
                 let input = format!("{address}/{prefix}");
-                let mask = IpMask::try_from(input.as_str()).unwrap();
+                let mask = input.parse::<IpMask>().unwrap();
                 let ipv6_bits = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
                 for peer in [
                     0,
