@@ -303,18 +303,12 @@ pub(super) async fn handle_terminate_with_parsed(
 mod tests {
     use super::*;
     use crate::tcp::connection::security_tests;
-    use crate::test_util::{identity, pair, Files};
+    use crate::test_util::{identity, pair, write_test_pems, Files};
 
     #[tokio::test]
     async fn tls_file_errors_name_the_setting_and_path() {
         let files = Files::new();
-        let unparsable = files.0.join("unparsable.pem");
-        std::fs::write(&unparsable, "not a PEM file").unwrap();
-        let first = identity("localhost");
-        let cert = files.0.join("cert.pem");
-        let key = files.0.join("key.pem");
-        std::fs::write(&cert, first.cert.pem()).unwrap();
-        std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+        let (unparsable, cert, key) = write_test_pems(&files);
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let missing = "/does/not/exist.pem";
         for path in [missing, unparsable.to_str().unwrap()] {
@@ -394,5 +388,33 @@ mod tests {
             .unwrap();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "TLS handshake timed out");
+    }
+
+    #[tokio::test]
+    async fn prepared_tls_target_has_configured_handshake_timeout() {
+        let files = Files::new();
+        let (_, cert, key) = write_test_pems(&files);
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        for (setting, expected) in [
+            (None, std::num::NonZeroU64::new(10)),
+            (Some(serde_json::json!(7)), std::num::NonZeroU64::new(7)),
+            (Some(serde_json::json!(null)), None),
+        ] {
+            let mut tls = serde_json::json!({"cert": cert, "key": key});
+            if let Some(setting) = setting {
+                tls["handshake_timeout_secs"] = setting;
+            }
+            let config: ServerTlsConfig = serde_json::from_value(tls).unwrap();
+            let target = TlsTarget::prepare(
+                &config,
+                address,
+                0,
+                &[],
+                security_tests::raw_target(address),
+            )
+            .await
+            .unwrap();
+            assert_eq!(target.handshake_timeout_secs, expected);
+        }
     }
 }

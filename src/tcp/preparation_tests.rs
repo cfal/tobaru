@@ -92,6 +92,37 @@ async fn http2_backend_rejects_http1_alpn() {
 }
 
 #[tokio::test]
+async fn unreadable_server_tls_files_reach_tcp_server_caller() {
+    let files = crate::test_util::Files::new();
+    let (_, cert, key) = crate::test_util::write_test_pems(&files);
+    let missing = files.0.join("missing.pem");
+    let missing = missing.to_str().unwrap();
+    for (setting, server_tls) in [
+        ("cert", json!({"cert": missing, "key": key})),
+        ("key", json!({"cert": cert, "key": missing})),
+        (
+            "client_ca_certs[0]",
+            json!({"cert": cert, "key": key, "client_ca_certs": [missing]}),
+        ),
+    ] {
+        let error = prepare(json!({
+            "allowlist": "127.0.0.1/32",
+            "location": "127.0.0.1:8080",
+            "server_tls": server_tls,
+        }))
+        .await
+        .err()
+        .expect("unreadable TLS file accepted");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(
+            error.to_string().contains(&format!("server_tls.{setting}"))
+                && error.to_string().contains(missing),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
     for (protocols, allowed) in [
         (None, true),

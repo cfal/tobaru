@@ -268,4 +268,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn alpn_protocols_are_checked_before_http2_limits() {
+        let config: HttpTcpActionConfig = serde_json::from_value(serde_json::json!({
+            "http_protocols": ["http1"],
+            "http2": {"max_backend_connections": 65537},
+            "default_http_action": {"type": "serve-message", "status_code": 200, "content": "ok"}
+        }))
+        .unwrap();
+        let mut server_tls: ServerTlsConfig = serde_json::from_value(serde_json::json!({
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "alpn_protocols": ["h2"]
+        }))
+        .unwrap();
+        let (_generation, retired) = tokio::sync::watch::channel(());
+        let error = HttpTarget::prepare(
+            config,
+            Some(&mut server_tls),
+            "127.0.0.1:0".parse().unwrap(),
+            crate::backend::tests::TEST_OPTIONS,
+            &crate::tunnel::Registry::default(),
+            retired,
+        )
+        .err()
+        .expect("invalid ALPN accepted");
+        assert_eq!(
+            error.to_string(),
+            "server_tls.alpn_protocols lists h2, but http_protocols does not enable http2"
+        );
+    }
 }

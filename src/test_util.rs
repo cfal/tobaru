@@ -43,6 +43,17 @@ impl Drop for Files {
     }
 }
 
+pub(crate) fn write_test_pems(files: &Files) -> (PathBuf, PathBuf, PathBuf) {
+    let unparsable = files.0.join("unparsable.pem");
+    std::fs::write(&unparsable, "not a PEM file").unwrap();
+    let first = identity("localhost");
+    let cert = files.0.join("cert.pem");
+    let key = files.0.join("key.pem");
+    std::fs::write(&cert, first.cert.pem()).unwrap();
+    std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+    (unparsable, cert, key)
+}
+
 pub(crate) struct Task<T>(pub(crate) JoinHandle<T>);
 
 impl<T> Drop for Task<T> {

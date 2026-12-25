@@ -301,7 +301,7 @@ pub(crate) async fn connect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::test_util::{identity, Files};
+    use crate::test_util::{identity, write_test_pems, Files};
     use crate::tls::{create_server_config, load_private_key};
     use std::net::{IpAddr, Ipv6Addr};
     use tokio::time::timeout;
@@ -314,13 +314,7 @@ pub(crate) mod tests {
     #[test]
     fn client_tls_file_errors_name_the_setting_and_path() {
         let files = Files::new();
-        let unparsable = files.0.join("unparsable.pem");
-        std::fs::write(&unparsable, "not a PEM file").unwrap();
-        let first = identity("localhost");
-        let cert = files.0.join("cert.pem");
-        let key = files.0.join("key.pem");
-        std::fs::write(&cert, first.cert.pem()).unwrap();
-        std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+        let (unparsable, cert, key) = write_test_pems(&files);
         let missing = "/does/not/exist.pem";
         for path in [missing, unparsable.to_str().unwrap()] {
             for (setting, tls) in [

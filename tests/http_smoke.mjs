@@ -231,6 +231,7 @@ exit 1
   agent.destroy();
   assert.equal((await request(port, 'GET', '/')).body.toString(), 'working');
   let session;
+  let sessionSocket;
   for (const content of ['atomic-one', 'atomic-two']) {
     child.logs = '';
     child.output = '';
@@ -243,16 +244,24 @@ exit 1
     const staged = join(directory, 'replacement.json');
     writeFileSync(staged, JSON.stringify(replacement));
     renameSync(staged, configPath);
+    const oldSession = session;
+    const oldSocket = sessionSocket;
     const [retired] = await Promise.all([
-      session && once(session, 'goaway', { signal }),
+      oldSession && Promise.all([
+        once(oldSession, 'goaway', { signal }),
+        once(oldSocket, 'end', { signal }),
+      ]),
       waitForLog('Config reload complete'),
       smoke.waitForListeners(child, 1),
     ]);
     const warning = `HTTP target on ${replacement[0].address} has disabled http_timeouts: keepalive_idle_timeout_secs`;
     assert(child.logs.split('\n').some(line =>
       line.endsWith(` WARN tobaru::tcp] ${warning}`) || line.endsWith(` WARN tobaru::http::target] ${warning}`)), child.logs);
-    if (retired) assert.equal(retired[0], http2.constants.NGHTTP2_NO_ERROR);
-    session = smoke.track(http2.connect(`http://127.0.0.1:${port}`));
+    if (retired) assert.equal(retired[0][0], http2.constants.NGHTTP2_NO_ERROR);
+    sessionSocket = smoke.track(net.connect(port, '127.0.0.1'));
+    session = smoke.track(http2.connect(`http://127.0.0.1:${port}`, {
+      createConnection: () => sessionSocket,
+    }));
     const stream = session.request({ ':path': '/' });
     const [headers] = await once(stream, 'response', { signal });
     assert.equal(headers[':status'], 200);
