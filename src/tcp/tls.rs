@@ -1,7 +1,7 @@
 //! Configures server TLS and completes the handshake after ClientHello inspection.
 
 use std::collections::HashSet;
-use std::net::Ipv6Addr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::IpLookupTable;
@@ -9,9 +9,10 @@ use log::debug;
 use tokio::net::TcpStream;
 
 use super::Target;
-use crate::config::AlpnValue;
+use crate::config::{parse_fingerprints, AlpnValue, IpMask, ServerTlsConfig};
 use crate::net::stream::EstablishedStream;
-use crate::tls::create_server_config;
+use crate::tls::files::{tls_error, tls_pair_error};
+use crate::tls::{create_server_config, load_certs, load_private_key};
 
 pub(super) enum TlsMode {
     Terminate {
@@ -30,6 +31,108 @@ pub(super) struct TlsTarget {
     pub(super) ip_lookup_table: IpLookupTable<Ipv6Addr, bool>,
     pub(super) tls_mode: TlsMode,
     pub(super) target_data: Arc<Target>,
+}
+
+impl TlsTarget {
+    pub(super) async fn prepare(
+        tls_config: &ServerTlsConfig,
+        server_address: SocketAddr,
+        config_order: usize,
+        allowlist: &[IpMask],
+        target_data: Arc<Target>,
+    ) -> std::io::Result<Self> {
+        if let Err(e) = tls_config.validate() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid server_tls config: {}", e),
+            ));
+        }
+
+        let (allow_no_alpn, allow_any_alpn, alpn_protocols) =
+            parse_alpn_config(&tls_config.alpn_protocols);
+
+        let tls_mode = if tls_config.is_passthrough() {
+            TlsMode::Passthrough
+        } else {
+            if tls_config.handshake_timeout().is_none() {
+                log::warn!(target: "tobaru::tcp",
+                    "TLS target on {} has no handshake_timeout_secs",
+                    server_address
+                );
+            }
+
+            terminate_mode(tls_config).await?
+        };
+
+        let mut config_lookup_table = IpLookupTable::new();
+        for IpMask(addr, masklen) in allowlist {
+            if config_lookup_table.insert(*addr, *masklen, true).is_some() {
+                return Err(std::io::Error::other(format!(
+                    "Address {}/{} is duplicated in the TLS config.",
+                    addr, masklen
+                )));
+            }
+        }
+
+        Ok(Self {
+            config_order,
+            handshake_timeout_secs: tls_config.handshake_timeout(),
+            allow_no_alpn,
+            allow_any_alpn,
+            alpn_protocols,
+            ip_lookup_table: config_lookup_table,
+            tls_mode,
+            target_data,
+        })
+    }
+}
+
+async fn terminate_mode(tls_config: &ServerTlsConfig) -> std::io::Result<TlsMode> {
+    let cert = tls_config.cert.as_ref().unwrap();
+    let key = tls_config.key.as_ref().unwrap();
+
+    let cert_bytes = tokio::fs::read(cert)
+        .await
+        .map_err(tls_error("server_tls.cert", cert))?;
+    let certs = load_certs(&cert_bytes).map_err(tls_error("server_tls.cert", cert))?;
+    let key_bytes = tokio::fs::read(key)
+        .await
+        .map_err(tls_error("server_tls.key", key))?;
+    let private_key = load_private_key(&key_bytes).map_err(tls_error("server_tls.key", key))?;
+    let mut ca_cert_bytes_vec = vec![];
+    for (index, path) in tls_config.client_ca_certs.iter().enumerate() {
+        let setting = format!("server_tls.client_ca_certs[{index}]");
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(tls_error(&setting, path))?;
+        for ca in load_certs(&bytes).map_err(tls_error(&setting, path))? {
+            rustls::RootCertStore::empty()
+                .add(ca)
+                .map_err(std::io::Error::other)
+                .map_err(tls_error(&setting, path))?;
+        }
+        ca_cert_bytes_vec.push(bytes);
+    }
+
+    let (alpn_tls_config, no_alpn_tls_config) = build_rustls_configs(
+        certs,
+        &private_key,
+        &tls_config.alpn_protocols,
+        &tls_config.client_fingerprints,
+        &ca_cert_bytes_vec,
+    )
+    .or_else(|error| {
+        parse_fingerprints(
+            "server_tls.client_fingerprints",
+            &tls_config.client_fingerprints.clone().into_vec(),
+        )?;
+        Err(tls_pair_error("server_tls", cert, key)(error))
+    })?;
+
+    Ok(TlsMode::Terminate {
+        alpn_tls_config,
+        no_alpn_tls_config,
+    })
 }
 
 /// Parse ALPN configuration into flags and exact protocol identifiers.
@@ -201,7 +304,6 @@ mod tests {
     use super::*;
     use crate::tcp::connection::security_tests;
     use crate::test_util::{identity, pair};
-    use crate::tls::{load_certs, load_private_key};
 
     #[tokio::test(start_paused = true)]
     async fn termination_times_out_when_the_peer_stops_after_client_hello() {

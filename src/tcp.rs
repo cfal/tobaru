@@ -1,15 +1,13 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use tokio::net::TcpListener;
 use tokio::time::Duration;
 
 use crate::backend::{Backend, BackendFailure, BackendOptions};
 use crate::config::{
-    parse_fingerprints, IpMask, IpMaskSelection, RawTcpActionConfig, TcpAction, TcpKeepaliveOption,
-    TcpTargetConfig,
+    IpMask, IpMaskSelection, RawTcpActionConfig, TcpAction, TcpKeepaliveOption, TcpTargetConfig,
 };
 use crate::firewall::{configure_iptables, Protocol};
 use crate::http::target::HttpTarget;
@@ -18,8 +16,6 @@ use crate::net::accept_retry;
 use crate::net::counter::Counter;
 use crate::net::destinations::Destinations;
 use crate::net::failure::{is_reported, log_detail};
-use crate::tls::files::{tls_error, tls_pair_error};
-use crate::tls::{load_certs, load_private_key};
 
 mod connection;
 mod routing;
@@ -27,166 +23,105 @@ mod tls;
 
 use connection::{process_tls_stream, run_stream_action};
 use routing::RoutingTable;
-use tls::{build_rustls_configs, parse_alpn_config, TlsMode, TlsTarget};
+use tls::TlsTarget;
 
 enum Target {
     Raw { destinations: Destinations<Backend> },
     Http(Arc<HttpTarget>),
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn prepare_tcp_server(
+pub(crate) struct ListenerSettings {
+    pub(crate) address: SocketAddr,
+    pub(crate) use_iptables: bool,
+    pub(crate) tcp_nodelay: bool,
+    pub(crate) tcp_keepalive: TcpKeepaliveOption,
+    pub(crate) max_connections: Option<std::num::NonZeroUsize>,
+}
+
+async fn prepare_target(
+    routes: &mut RoutingTable,
     server_address: SocketAddr,
-    use_iptables: bool,
-    tcp_nodelay: bool,
-    tcp_keepalive: TcpKeepaliveOption,
+    config_order: usize,
+    target_config: TcpTargetConfig,
+    tunnels: &crate::tunnel::Registry,
+    retired: &tokio::sync::watch::Receiver<()>,
+) -> std::io::Result<Vec<IpMask>> {
+    let options = BackendOptions::from(&target_config);
+    let TcpTargetConfig {
+        allowlist,
+        mut server_tls,
+        action,
+        ..
+    } = target_config;
+
+    let allowlist = allowlist
+        .into_iter()
+        .map(IpMaskSelection::unwrap_literal)
+        .collect::<Vec<_>>();
+
+    if let Some(ref tls_config) = server_tls {
+        tls_config
+            .validate_with_action(&action)
+            .map_err(std::io::Error::other)?;
+    }
+
+    let target_data = Arc::new(match action {
+        TcpAction::Raw(RawTcpActionConfig { locations }) => Target::Raw {
+            destinations: Backend::prepare_all(locations, None, options, tunnels)?,
+        },
+        TcpAction::Http(config) => Target::Http(Arc::new(HttpTarget::prepare(
+            *config,
+            server_tls.as_mut(),
+            server_address,
+            options,
+            tunnels,
+            retired.clone(),
+        )?)),
+    });
+
+    if let Some(tls_config) = server_tls {
+        let target = TlsTarget::prepare(
+            &tls_config,
+            server_address,
+            config_order,
+            &allowlist,
+            target_data,
+        )
+        .await?;
+        routes.insert_tls(&tls_config.sni_hostnames, Arc::new(target));
+    } else {
+        routes.insert_non_tls(&allowlist, target_data)?;
+    }
+    Ok(allowlist)
+}
+
+pub(crate) async fn prepare_tcp_server(
+    settings: ListenerSettings,
     target_configs: Vec<TcpTargetConfig>,
-    max_connections: Option<std::num::NonZeroUsize>,
     admission: Arc<Counter>,
     tunnels: &crate::tunnel::Registry,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send> {
+    let ListenerSettings {
+        address: server_address,
+        use_iptables,
+        tcp_nodelay,
+        tcp_keepalive,
+        max_connections,
+    } = settings;
     let (generation, retired) = tokio::sync::watch::channel(());
     let mut routes = RoutingTable::default();
-
     let mut iptable_masks = vec![];
 
     for (config_order, target_config) in target_configs.into_iter().enumerate() {
-        let options = BackendOptions::from(&target_config);
-        let TcpTargetConfig {
-            allowlist,
-            mut server_tls,
-            action,
-            ..
-        } = target_config;
-
-        let allowlist = allowlist
-            .into_iter()
-            .map(IpMaskSelection::unwrap_literal)
-            .collect::<Vec<_>>();
-
-        // Validate passthrough + client_tls combination BEFORE moving action
-        if let Some(ref tls_config) = server_tls {
-            tls_config
-                .validate_with_action(&action)
-                .map_err(std::io::Error::other)?;
-        }
-
-        let target_data = Arc::new(match action {
-            TcpAction::Raw(RawTcpActionConfig { locations }) => Target::Raw {
-                destinations: Backend::prepare_all(locations, None, options, tunnels)?,
-            },
-            TcpAction::Http(config) => Target::Http(Arc::new(HttpTarget::prepare(
-                *config,
-                server_tls.as_mut(),
-                server_address,
-                options,
-                tunnels,
-                retired.clone(),
-            )?)),
-        });
-
-        match server_tls {
-            Some(ref tls_config) => {
-                // Validate the config
-                if let Err(e) = tls_config.validate() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("Invalid server_tls config: {}", e),
-                    ));
-                }
-
-                // Parse ALPN configuration (common for both modes)
-                let (allow_no_alpn, allow_any_alpn, alpn_protocols) =
-                    parse_alpn_config(&tls_config.alpn_protocols);
-
-                // Build mode-specific TLS configuration
-                let tls_mode = if tls_config.is_passthrough() {
-                    TlsMode::Passthrough
-                } else {
-                    if tls_config.handshake_timeout().is_none() {
-                        warn!(
-                            "TLS target on {} has no handshake_timeout_secs",
-                            server_address
-                        );
-                    }
-                    // Terminate mode: load certs and build rustls configs
-                    let cert = tls_config.cert.as_ref().unwrap();
-                    let key = tls_config.key.as_ref().unwrap();
-
-                    let cert_bytes = tokio::fs::read(cert)
-                        .await
-                        .map_err(tls_error("server_tls.cert", cert))?;
-                    let certs =
-                        load_certs(&cert_bytes).map_err(tls_error("server_tls.cert", cert))?;
-                    let key_bytes = tokio::fs::read(key)
-                        .await
-                        .map_err(tls_error("server_tls.key", key))?;
-                    let private_key =
-                        load_private_key(&key_bytes).map_err(tls_error("server_tls.key", key))?;
-                    let mut ca_cert_bytes_vec = vec![];
-                    for (index, path) in tls_config.client_ca_certs.iter().enumerate() {
-                        let setting = format!("server_tls.client_ca_certs[{index}]");
-                        let bytes = tokio::fs::read(path)
-                            .await
-                            .map_err(tls_error(&setting, path))?;
-                        for ca in load_certs(&bytes).map_err(tls_error(&setting, path))? {
-                            rustls::RootCertStore::empty()
-                                .add(ca)
-                                .map_err(std::io::Error::other)
-                                .map_err(tls_error(&setting, path))?;
-                        }
-                        ca_cert_bytes_vec.push(bytes);
-                    }
-
-                    let (alpn_tls_config, no_alpn_tls_config) = build_rustls_configs(
-                        certs,
-                        &private_key,
-                        &tls_config.alpn_protocols,
-                        &tls_config.client_fingerprints,
-                        &ca_cert_bytes_vec,
-                    )
-                    .or_else(|error| {
-                        parse_fingerprints(
-                            "server_tls.client_fingerprints",
-                            &tls_config.client_fingerprints.clone().into_vec(),
-                        )?;
-                        Err(tls_pair_error("server_tls", cert, key)(error))
-                    })?;
-
-                    TlsMode::Terminate {
-                        alpn_tls_config,
-                        no_alpn_tls_config,
-                    }
-                };
-
-                // Build IP lookup table (common for both modes)
-                let mut config_lookup_table = IpLookupTable::new();
-                for IpMask(addr, masklen) in allowlist.iter() {
-                    if config_lookup_table.insert(*addr, *masklen, true).is_some() {
-                        return Err(std::io::Error::other(format!(
-                            "Address {}/{} is duplicated in the TLS config.",
-                            addr, masklen
-                        )));
-                    }
-                }
-
-                // Create unified TlsTarget
-                let tls_target_data = Arc::new(TlsTarget {
-                    config_order,
-                    handshake_timeout_secs: tls_config.handshake_timeout(),
-                    allow_no_alpn,
-                    allow_any_alpn,
-                    alpn_protocols,
-                    ip_lookup_table: config_lookup_table,
-                    tls_mode,
-                    target_data,
-                });
-
-                routes.insert_tls(&tls_config.sni_hostnames, tls_target_data);
-            }
-            None => routes.insert_non_tls(&allowlist, target_data)?,
-        }
-
+        let allowlist = prepare_target(
+            &mut routes,
+            server_address,
+            config_order,
+            target_config,
+            tunnels,
+            &retired,
+        )
+        .await?;
         iptable_masks.extend(allowlist);
     }
 
@@ -292,12 +227,14 @@ mod tests {
             let admission = admission.clone();
             async move {
                 prepare_tcp_server(
-                    address,
-                    false,
-                    true,
-                    TcpKeepaliveOption::default(),
+                    ListenerSettings {
+                        address,
+                        use_iptables: false,
+                        tcp_nodelay: true,
+                        tcp_keepalive: TcpKeepaliveOption::default(),
+                        max_connections: None,
+                    },
                     targets,
-                    None,
                     admission,
                     &crate::tunnel::Registry::default(),
                 )

@@ -5,12 +5,14 @@ use std::io;
 
 async fn prepare(target: Value) -> io::Result<impl std::future::Future<Output = io::Result<()>>> {
     prepare_tcp_server(
-        "127.0.0.1:0".parse().unwrap(),
-        false,
-        true,
-        TcpKeepaliveOption::default(),
+        ListenerSettings {
+            address: "127.0.0.1:0".parse().unwrap(),
+            use_iptables: false,
+            tcp_nodelay: true,
+            tcp_keepalive: TcpKeepaliveOption::default(),
+            max_connections: None,
+        },
         vec![serde_json::from_value(target).unwrap()],
-        None,
         Arc::default(),
         &crate::tunnel::Registry::default(),
     )
@@ -109,12 +111,14 @@ async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
         }
         let config = serde_json::from_value(value).unwrap();
         let result = prepare_tcp_server(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            false,
-            true,
-            TcpKeepaliveOption::default(),
+            ListenerSettings {
+                address: SocketAddr::from(([0, 0, 0, 0], 0)),
+                use_iptables: false,
+                tcp_nodelay: true,
+                tcp_keepalive: TcpKeepaliveOption::default(),
+                max_connections: std::num::NonZeroUsize::new(256),
+            },
             vec![config],
-            std::num::NonZeroUsize::new(256),
             Arc::new(Counter::default()),
             &crate::tunnel::Registry::default(),
         )

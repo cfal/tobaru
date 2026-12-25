@@ -90,12 +90,14 @@ async fn prepare_servers(
                 targets,
             } => {
                 let task = tcp::prepare_tcp_server(
-                    address,
-                    use_iptables,
-                    tcp_nodelay,
-                    tcp_keepalive,
+                    tcp::ListenerSettings {
+                        address,
+                        use_iptables,
+                        tcp_nodelay,
+                        tcp_keepalive,
+                        max_connections: tcp_max_connections,
+                    },
                     targets.into_vec(),
-                    tcp_max_connections,
                     counters.get(address),
                     tunnels,
                 )
