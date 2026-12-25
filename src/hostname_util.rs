@@ -39,38 +39,10 @@ pub fn normalize_hostname_pattern(pattern: &str) -> Result<String, String> {
 }
 
 /// Validates a raw SNI hostname per RFC 6066 section 3.
-/// Rejects trailing dots, control characters, non-ASCII bytes, empty labels,
-/// and IP address literals.
+/// On top of the checks shared with the Host header, rejects IP address
+/// literals and a leading `[`.
 pub fn validate_sni_hostname(hostname: &str) -> std::io::Result<()> {
-    if hostname.is_empty() {
-        return Err(std::io::Error::other("empty SNI hostname"));
-    }
-    if hostname.len() > 253 {
-        return Err(std::io::Error::other("SNI hostname exceeds 253 bytes"));
-    }
-    if hostname.ends_with('.') {
-        return Err(std::io::Error::other("SNI hostname has trailing dot"));
-    }
-    if hostname.starts_with('.') {
-        return Err(std::io::Error::other("SNI hostname has leading dot"));
-    }
-    if hostname.contains("..") {
-        return Err(std::io::Error::other("SNI hostname has empty label"));
-    }
-    if hostname.split('.').any(|label| label.len() > 63) {
-        return Err(std::io::Error::other("SNI hostname label exceeds 63 bytes"));
-    }
-    // RFC 6066: SNI must be ASCII (IDN hostnames use punycode).
-    if !hostname.is_ascii() {
-        return Err(std::io::Error::other(
-            "SNI hostname contains non-ASCII bytes",
-        ));
-    }
-    if hostname.bytes().any(|b| b.is_ascii_control()) {
-        return Err(std::io::Error::other(
-            "SNI hostname contains control characters",
-        ));
-    }
+    validate_hostname(hostname, "SNI hostname")?;
     if hostname.parse::<std::net::IpAddr>().is_ok() {
         return Err(std::io::Error::other(
             "SNI hostname is an IP address literal",
@@ -80,6 +52,41 @@ pub fn validate_sni_hostname(hostname: &str) -> std::io::Result<()> {
         return Err(std::io::Error::other(
             "SNI hostname is a bracketed IP literal",
         ));
+    }
+    Ok(())
+}
+
+/// Validates a hostname with the checks that an SNI hostname and a Host
+/// header hostname share: not empty, at most 253 bytes in total and 63 in a
+/// label, no leading or trailing dot, no empty label, ASCII only, and no
+/// control characters. The messages name the kind of hostname with `prefix`.
+fn validate_hostname(hostname: &str, prefix: &str) -> std::io::Result<()> {
+    let invalid = |problem: &str| std::io::Error::other(format!("{prefix} {problem}"));
+    if hostname.is_empty() {
+        return Err(std::io::Error::other(format!("empty {prefix}")));
+    }
+    if hostname.len() > 253 {
+        return Err(invalid("exceeds 253 bytes"));
+    }
+    if hostname.ends_with('.') {
+        return Err(invalid("has trailing dot"));
+    }
+    if hostname.starts_with('.') {
+        return Err(invalid("has leading dot"));
+    }
+    if hostname.contains("..") {
+        return Err(invalid("has empty label"));
+    }
+    if hostname.split('.').any(|label| label.len() > 63) {
+        return Err(invalid("label exceeds 63 bytes"));
+    }
+    // RFC 6066: SNI must be ASCII (IDN hostnames use punycode). A Host header
+    // follows the same rule.
+    if !hostname.is_ascii() {
+        return Err(invalid("contains non-ASCII bytes"));
+    }
+    if hostname.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid("contains control characters"));
     }
     Ok(())
 }
@@ -148,44 +155,11 @@ pub fn matches_host_header(hostname: &str, pattern: &str) -> bool {
 }
 
 /// Validates an HTTP Host header hostname.
-/// Rejects empty hostnames, hostnames exceeding DNS length limits (253 total,
-/// 63 per label), trailing dots, leading dots, empty labels, non-ASCII bytes,
-/// whitespace, or control characters.
+/// On top of the checks shared with SNI, rejects a space with the message for
+/// control characters.
 pub fn validate_host_header(hostname: &str) -> std::io::Result<()> {
-    if hostname.is_empty() {
-        return Err(std::io::Error::other("empty Host header hostname"));
-    }
-    if hostname.len() > 253 {
-        return Err(std::io::Error::other(
-            "Host header hostname exceeds 253 bytes",
-        ));
-    }
-    if hostname.ends_with('.') {
-        return Err(std::io::Error::other(
-            "Host header hostname has trailing dot",
-        ));
-    }
-    if hostname.starts_with('.') {
-        return Err(std::io::Error::other(
-            "Host header hostname has leading dot",
-        ));
-    }
-    if hostname.contains("..") {
-        return Err(std::io::Error::other(
-            "Host header hostname has empty label",
-        ));
-    }
-    if hostname.split('.').any(|label| label.len() > 63) {
-        return Err(std::io::Error::other(
-            "Host header hostname label exceeds 63 bytes",
-        ));
-    }
-    if !hostname.is_ascii() {
-        return Err(std::io::Error::other(
-            "Host header hostname contains non-ASCII bytes",
-        ));
-    }
-    if hostname.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    validate_hostname(hostname, "Host header hostname")?;
+    if hostname.contains(' ') {
         return Err(std::io::Error::other(
             "Host header hostname contains control characters",
         ));
