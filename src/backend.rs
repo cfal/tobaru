@@ -1,8 +1,8 @@
 //! Prepares backend destinations and connects to them over TCP, Unix sockets or tunnels.
 
 use crate::config::{
-    parse_fingerprints, HttpProtocol, Location, NetLocation, NoneOrOne, OneOrSome,
-    TcpKeepaliveConfig, TcpTargetConfig, TcpTargetLocation,
+    HttpProtocol, Location, NetLocation, NoneOrOne, OneOrSome, TcpKeepaliveConfig, TcpTargetConfig,
+    TcpTargetLocation, parse_fingerprints,
 };
 use crate::net::destinations::Destinations;
 use crate::net::failure::log_detail;
@@ -301,7 +301,7 @@ pub(crate) async fn connect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::test_util::{identity, write_test_pems, Files};
+    use crate::test_util::{Files, identity, write_test_pems};
     use crate::tls::{create_server_config, load_private_key};
     use std::net::{IpAddr, Ipv6Addr};
     use tokio::time::timeout;

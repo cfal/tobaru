@@ -9,7 +9,7 @@ use std::pin::Pin;
 use log::{error, info};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 use crate::config::{ServerConfig, TargetConfigs};
 use crate::{cli::QuickAction, config, firewall, net::counter::Counters, tcp, udp};
@@ -350,13 +350,15 @@ mod tests {
         let file = files.0.join("file");
         std::fs::write(&file, "not a directory").unwrap();
         for path in [file, files.0.join("missing")] {
-            assert!(config::static_http_server(
-                "127.0.0.1:0".parse().unwrap(),
-                path.to_str().unwrap().into(),
-                0
-            )
-            .await
-            .is_err());
+            assert!(
+                config::static_http_server(
+                    "127.0.0.1:0".parse().unwrap(),
+                    path.to_str().unwrap().into(),
+                    0
+                )
+                .await
+                .is_err()
+            );
         }
         let occupied = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = occupied.local_addr().unwrap();
@@ -369,9 +371,11 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
-        assert!(error
-            .to_string()
-            .contains(&format!("Listener {address} failed:")));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Listener {address} failed:"))
+        );
     }
 
     #[tokio::test]
@@ -408,9 +412,11 @@ mod tests {
             serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":"127.0.0.1", "server_tls":{"cert":"/does/not/exist", "key":"/does/not/exist"}, "location":"127.0.0.1:2"}}),
         ] {
             let config = serde_json::from_value(value).unwrap();
-            assert!(prepare(vec![config], &mut Counters::default())
-                .await
-                .is_err());
+            assert!(
+                prepare(vec![config], &mut Counters::default())
+                    .await
+                    .is_err()
+            );
         }
         for (value, message) in [
             (

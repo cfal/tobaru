@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 
-use crate::tls::reader::{TlsReader, TLS_BUFFER_MAX_LEN};
+use crate::tls::reader::{TLS_BUFFER_MAX_LEN, TlsReader};
 use tokio::net::TcpStream;
 
 #[derive(Debug)]

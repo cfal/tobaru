@@ -1,8 +1,8 @@
 use super::h2_error;
 use super::{
+    Clients,
     body::{H2Body, H2Send},
     deadline::HeaderDeadline,
-    Clients,
 };
 use crate::config::{Http2Config, HttpProtocol, HttpTimeouts};
 use crate::http::target::Action;
@@ -10,17 +10,17 @@ use crate::http::{
     bridge,
     header_map::rewrite_location,
     line_reader::LineReader,
-    message::{self, invalid, progress, ReceiveBody, Respond},
+    message::{self, ReceiveBody, Respond, invalid, progress},
     string_util,
     upload::Upload,
 };
 use http::{Method, Request, Response};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::task::Poll;
 use tokio::io::AsyncWriteExt;
@@ -380,7 +380,7 @@ async fn response_h2(
                 let event = poll_fn(|cx| {
                     match response.poll_informational(cx) {
                         Poll::Ready(Some(result)) => {
-                            return Poll::Ready(result.map(Head::Informational))
+                            return Poll::Ready(result.map(Head::Informational));
                         }
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(None) => {}

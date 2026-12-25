@@ -8,7 +8,7 @@ use std::sync::Arc;
 use log::error;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use tokio::sync::mpsc::{channel, Receiver};
+use tokio::sync::mpsc::{Receiver, channel};
 
 fn relevant_event(event: &Event, paths: &HashSet<PathBuf>) -> bool {
     matches!(

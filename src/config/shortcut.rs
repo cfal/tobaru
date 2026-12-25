@@ -38,7 +38,9 @@ pub async fn static_http_server(
     }
     log::info!("Serving directory: {}", root.display());
     if !address.ip().to_canonical().is_loopback() {
-        warn!("Static server on {address} allows all source addresses with built-in firewall rules disabled; readable files, including dotfiles, are exposed without authentication or TLS");
+        warn!(
+            "Static server on {address} allows all source addresses with built-in firewall rules disabled; readable files, including dotfiles, are exposed without authentication or TLS"
+        );
     }
     let default_http_action = HttpPathAction::ServeDirectory(HttpServeDirectoryConfig {
         path: directory,

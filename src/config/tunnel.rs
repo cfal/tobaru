@@ -240,10 +240,12 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(patch.as_object().unwrap().clone());
-            assert!(serde_json::from_value::<TunnelClientConfig>(bad)
-                .unwrap()
-                .validate()
-                .is_err());
+            assert!(
+                serde_json::from_value::<TunnelClientConfig>(bad)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
         }
         let mut bad = value;
         bad["client_tls"]["alpn_protocols"] = json!(["h2"]);
@@ -270,16 +272,20 @@ mod tests {
         ] {
             let mut bad = value.clone();
             bad[key] = bad_value;
-            assert!(serde_json::from_value::<TunnelServerConfig>(bad)
-                .unwrap()
-                .validate()
-                .is_err());
+            assert!(
+                serde_json::from_value::<TunnelServerConfig>(bad)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
         }
         let mut duplicate = value.clone();
         duplicate["peers"]["other"] = value["peers"]["home"].clone();
-        assert!(serde_json::from_value::<TunnelServerConfig>(duplicate)
-            .unwrap()
-            .validate()
-            .is_err());
+        assert!(
+            serde_json::from_value::<TunnelServerConfig>(duplicate)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 }

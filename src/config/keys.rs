@@ -385,7 +385,10 @@ impl Checker<'_> {
                     "`{key}` in {place} is not accepted with `mode: passthrough`; expected one of {}",
                     expected(keys)
                 ),
-                _ => format!("unknown key `{key}` in {place}; expected one of {}", expected(keys)),
+                _ => format!(
+                    "unknown key `{key}` in {place}; expected one of {}",
+                    expected(keys)
+                ),
             };
             self.report(problem);
         }
@@ -694,7 +697,9 @@ impl Visitor<'_> for MapKey<'_> {
 
     fn visit_string<E: serde::de::Error>(self, key: String) -> Result<String, E> {
         if key == "<<" {
-            return Err(E::custom("YAML merge keys are not supported (`<<`); write the merged settings out in each entry"));
+            return Err(E::custom(
+                "YAML merge keys are not supported (`<<`); write the merged settings out in each entry",
+            ));
         }
         if self.0.contains_key(&key) {
             return Err(E::custom(format!("duplicate key `{key}`")));
@@ -803,14 +808,11 @@ mod tests {
     use super::super::load::deserialize_configs;
     use super::super::{Config, TargetConfigs, TcpAction};
 
-    const TCP_LISTENER: &str =
-        "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
+    const TCP_LISTENER: &str = "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
         `targets` (also `target`), `tcp_max_connections`, `tcp_nodelay`, `tcp_keepalive`";
-    const UDP_LISTENER: &str =
-        "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
+    const UDP_LISTENER: &str = "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
         `targets` (also `target`), `udp_max_associations`, `udp_queue_capacity`";
-    const RAW_TARGET: &str =
-        "`allowlist`, `server_tls` (also `serverTls`), `tcp_nodelay`, `tcp_keepalive`, \
+    const RAW_TARGET: &str = "`allowlist`, `server_tls` (also `serverTls`), `tcp_nodelay`, `tcp_keepalive`, \
         `protocol`, `locations` (also `location`, `addresses`, `address`)";
     const HTTP_TARGET_WITHOUT_HTTP2: &str = "`allowlist`, `server_tls` (also `serverTls`), `tcp_nodelay`, \
         `tcp_keepalive`, `protocol`, `http_protocols`, `http_timeouts`, `http_paths`, `default_http_action`";
@@ -1225,7 +1227,9 @@ mod tests {
             );
             assert_eq!(
                 problems(&config),
-                format!("`{second}` in {place} of 127.0.0.1:8080 differs from `{first}` only in case; header names are case-insensitive, keep one"),
+                format!(
+                    "`{second}` in {place} of 127.0.0.1:8080 differs from `{first}` only in case; header names are case-insensitive, keep one"
+                ),
                 "{config}"
             );
         }
@@ -1472,11 +1476,15 @@ mod tests {
         );
         assert_eq!(
             problems(&listener("    http_paths: {}\n    location: backend:443\n")),
-            format!("unknown key `location` in target of 127.0.0.1:8080; expected one of {HTTP_TARGET_WITHOUT_HTTP2}")
+            format!(
+                "unknown key `location` in target of 127.0.0.1:8080; expected one of {HTTP_TARGET_WITHOUT_HTTP2}"
+            )
         );
         assert_eq!(
             problems(&listener("    http_paths: {}\n    protocol: raw\n")),
-            format!("unknown key `http_paths` in target of 127.0.0.1:8080; expected one of {RAW_TARGET}")
+            format!(
+                "unknown key `http_paths` in target of 127.0.0.1:8080; expected one of {RAW_TARGET}"
+            )
         );
     }
 }

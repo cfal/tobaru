@@ -2,8 +2,8 @@ use super::*;
 use crate::backend::BackendFailure;
 use crate::config::{HttpProtocols, IpMask, TcpTargetLocation};
 use crate::net::destinations::Destinations;
-use crate::tcp::tls::{build_rustls_configs, TlsTarget};
-use crate::test_util::{closed_port, identity, listener, pair, ReadStep, ScriptedIo};
+use crate::tcp::tls::{TlsTarget, build_rustls_configs};
+use crate::test_util::{ReadStep, ScriptedIo, closed_port, identity, listener, pair};
 use crate::tls::{load_certs, load_private_key};
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use std::collections::HashSet;
@@ -443,9 +443,11 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
             } else {
                 assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
             }
-            assert!(timeout(Duration::from_millis(10), raw_backend.accept())
-                .await
-                .is_err());
+            assert!(
+                timeout(Duration::from_millis(10), raw_backend.accept())
+                    .await
+                    .is_err()
+            );
         }
     })
     .await
@@ -482,9 +484,11 @@ async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
     .await
     .unwrap_err();
     assert_eq!(error.to_string(), "TLS handshake timed out");
-    assert!(timeout(Duration::from_millis(10), raw_backend.accept())
-        .await
-        .is_err());
+    assert!(
+        timeout(Duration::from_millis(10), raw_backend.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -519,9 +523,11 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
     .unwrap()
     .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
-    assert!(timeout(Duration::from_millis(10), raw_backend.accept())
-        .await
-        .is_err());
+    assert!(
+        timeout(Duration::from_millis(10), raw_backend.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

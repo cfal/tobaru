@@ -357,7 +357,9 @@ pub fn process_fingerprints(client_fingerprints: &[String]) -> std::io::Result<B
         if clean_fp.len() != 64 || !clean_fp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("Invalid SHA256 fingerprint: expected exactly 64 hexadecimal digits: {fingerprint}"),
+                format!(
+                    "Invalid SHA256 fingerprint: expected exactly 64 hexadecimal digits: {fingerprint}"
+                ),
             ));
         }
 

@@ -11,9 +11,9 @@ use client::Clients;
 pub(super) use exchange::Context;
 
 use super::{
-    local,
-    message::{self, invalid, io_error, progress, Respond, SendBody},
-    routing, Access,
+    Access, local,
+    message::{self, Respond, SendBody, invalid, io_error, progress},
+    routing,
 };
 use crate::config::Http2Config;
 use crate::http::target::{Action, HttpTarget};
@@ -22,12 +22,12 @@ use body::{H2Body, H2Response};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 pub(super) struct Admission {

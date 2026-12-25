@@ -8,13 +8,13 @@ use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
-use tokio::time::{interval_at, Duration, Instant};
+use tokio::time::{Duration, Instant, interval_at};
 
 use crate::config::{IpMask, IpMaskSelection, NetLocation, UdpTargetConfig};
-use crate::firewall::{configure_iptables, Protocol};
+use crate::firewall::{Protocol, configure_iptables};
 use crate::net::destinations::Destinations;
 use crate::net::resolve_host;
 
@@ -608,16 +608,18 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        assert!(forward_packet(
-            &mut associations,
-            cap,
-            client,
-            &server,
-            &target,
-            &packet,
-            &mut tasks
-        )
-        .is_err());
+        assert!(
+            forward_packet(
+                &mut associations,
+                cap,
+                client,
+                &server,
+                &target,
+                &packet,
+                &mut tasks
+            )
+            .is_err()
+        );
         assert_eq!(associations[&client].tx.capacity(), 0);
         assert_eq!(associations[&client].tx.max_capacity(), 8);
         // Capacity is reserved before copying, including while DNS/setup has not run.
@@ -878,16 +880,18 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 assert!(!associations.contains_key(&second_addr));
-                assert!(forward_packet(
-                    &mut associations,
-                    cap,
-                    first_addr,
-                    &server_socket,
-                    &target,
-                    b"first-early",
-                    &mut tasks,
-                )
-                .is_err());
+                assert!(
+                    forward_packet(
+                        &mut associations,
+                        cap,
+                        first_addr,
+                        &server_socket,
+                        &target,
+                        b"first-early",
+                        &mut tasks,
+                    )
+                    .is_err()
+                );
                 let mut buf = [0u8; 2048];
                 assert!(
                     tokio::time::timeout(Duration::from_millis(40), backend.recv_from(&mut buf))
@@ -972,9 +976,11 @@ pub(crate) mod tests {
             let cancelled_handle = tasks.spawn(std::future::pending::<SocketAddr>());
             cancelled_handle.abort();
             let cancelled = tasks.join_next_with_id().await;
-            assert!(cancelled
-                .as_ref()
-                .is_some_and(|r| r.as_ref().is_err_and(|e| e.is_cancelled())));
+            assert!(
+                cancelled
+                    .as_ref()
+                    .is_some_and(|r| r.as_ref().is_err_and(|e| e.is_cancelled()))
+            );
             record_task_end(&mut associations, &mut ended, base, cancelled);
             assert!(ended.is_empty());
 
@@ -988,9 +994,11 @@ pub(crate) mod tests {
             let joined = tokio::time::timeout(Duration::from_secs(5), tasks.join_next_with_id())
                 .await
                 .unwrap();
-            assert!(joined
-                .as_ref()
-                .is_some_and(|result| result.as_ref().is_err_and(|e| e.is_panic())));
+            assert!(
+                joined
+                    .as_ref()
+                    .is_some_and(|result| result.as_ref().is_err_and(|e| e.is_panic()))
+            );
             record_task_end(&mut associations, &mut ended, base, joined);
 
             assert_eq!(
@@ -1207,12 +1215,11 @@ pub(crate) mod tests {
         let backend = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: Destinations::new(vec![format!(
-                "127.0.0.1:{}",
-                backend.local_addr().unwrap().port()
-            )
-            .parse()
-            .unwrap()])
+            addresses: Destinations::new(vec![
+                format!("127.0.0.1:{}", backend.local_addr().unwrap().port())
+                    .parse()
+                    .unwrap(),
+            ])
             .unwrap(),
             association_timeout_secs: 5,
             queue_capacity: NonZeroU16::new(8).unwrap(),

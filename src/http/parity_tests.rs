@@ -3,7 +3,7 @@ use super::h2::tests::{
 };
 use crate::{
     http::target::Route,
-    test_util::{checked, listener, Files, Task},
+    test_util::{Files, Task, checked, listener},
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
@@ -542,10 +542,7 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "",
             // H1 closes and only 205 carries a zero length. H2 ends on the head.
             backend: &[],
-            client: &[
-                "HTTP/1.1 204  | connection: close | closed",
-                "204",
-            ],
+            client: &["HTTP/1.1 204  | connection: close | closed", "204"],
         },
         Row {
             name: "Message 205",
@@ -566,10 +563,7 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "",
             // H1 closes and only 205 carries a zero length. H2 ends on the head.
             backend: &[],
-            client: &[
-                "HTTP/1.1 304  | connection: close | closed",
-                "304",
-            ],
+            client: &["HTTP/1.1 304  | connection: close | closed", "304"],
         },
         Row {
             name: "File after reading a body",
@@ -614,10 +608,7 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "",
             // The H1 message action relies on EOF for the empty error.
             backend: &[],
-            client: &[
-                "HTTP/1.1 417 Expectation Failed | closed",
-                "417",
-            ],
+            client: &["HTTP/1.1 417 Expectation Failed | closed", "417"],
         },
         Row {
             name: "File HEAD",
@@ -626,7 +617,10 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "",
             backend: &[],
             // H1 retains chunk framing for HEAD. H2 supplies the file size.
-            client: &["HTTP/1.1 200  | connection: keep-alive | content-type: text/plain | transfer-encoding: chunked | open", "200 | content-length: 2 | content-type: text/plain"],
+            client: &[
+                "HTTP/1.1 200  | connection: keep-alive | content-type: text/plain | transfer-encoding: chunked | open",
+                "200 | content-length: 2 | content-type: text/plain",
+            ],
         },
         Row {
             name: "File expectation",
@@ -635,7 +629,10 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "",
             backend: &[],
             // The file action explicitly frames the empty H1 error.
-            client: &["HTTP/1.1 417 Expectation Failed | connection: close | content-length: 0 | closed", "417"],
+            client: &[
+                "HTTP/1.1 417 Expectation Failed | connection: close | content-length: 0 | closed",
+                "417",
+            ],
         },
         Row {
             name: "Missing file with content",
@@ -644,7 +641,10 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "",
             backend: &[],
             // H1 advertises reuse after the fixed-length 404.
-            client: &["HTTP/1.1 404  | connection: keep-alive | content-length: 4 | content-type: text/plain | gone | open", "404 | content-length: 4 | content-type: text/plain | gone"],
+            client: &[
+                "HTTP/1.1 404  | connection: keep-alive | content-length: 4 | content-type: text/plain | gone | open",
+                "404 | content-length: 4 | content-type: text/plain | gone",
+            ],
         },
         Row {
             name: "Unsupported file method",
@@ -717,11 +717,7 @@ fn pattern_bytes(count: usize, direction: &str) -> impl Iterator<Item = u8> + us
     let ascending = direction == "ascending";
     (0..count).map(move |index| {
         let byte = (index % 251) as u8;
-        if ascending {
-            byte
-        } else {
-            250 - byte
-        }
+        if ascending { byte } else { 250 - byte }
     })
 }
 
@@ -914,10 +910,10 @@ async fn next_head(io: &mut (impl AsyncRead + Unpin), probe: bool) -> Option<Vec
                     && raw.is_empty()
                     && error.kind() == std::io::ErrorKind::ConnectionReset =>
             {
-                return None
+                return None;
             }
             Err(error) if raw.is_empty() && error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return None
+                return None;
             }
             Err(error) => panic!("incomplete head {raw:?}: {error}"),
         }

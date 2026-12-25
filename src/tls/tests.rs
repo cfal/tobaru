@@ -143,21 +143,25 @@ fn rejects_malformed_certificate_pem() {
 fn tls_configuration_errors_are_recoverable() {
     let first = identity("localhost");
     let second = identity("localhost");
-    assert!(create_server_config(
-        load_certs(first.cert.pem().as_bytes()).unwrap(),
-        &load_private_key(second.signing_key.serialize_pem().as_bytes()).unwrap(),
-        vec![],
-        &[],
-        &[],
-    )
-    .is_err());
+    assert!(
+        create_server_config(
+            load_certs(first.cert.pem().as_bytes()).unwrap(),
+            &load_private_key(second.signing_key.serialize_pem().as_bytes()).unwrap(),
+            vec![],
+            &[],
+            &[],
+        )
+        .is_err()
+    );
     assert!(create_client_config(false, None, vec!["abcd".into()]).is_err());
-    assert!(create_client_config(
-        false,
-        Some((b"invalid".to_vec(), b"invalid".to_vec())),
-        vec![]
-    )
-    .is_err());
+    assert!(
+        create_client_config(
+            false,
+            Some((b"invalid".to_vec(), b"invalid".to_vec())),
+            vec![]
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -224,8 +228,8 @@ async fn server_verification_and_pinning() {
 
 #[tokio::test]
 async fn outbound_tls13_key_shares_and_retries() {
-    use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
     use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest};
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 
     let server = identity("localhost");
     let (cert, key) = pem(&server);

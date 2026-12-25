@@ -204,15 +204,19 @@ mod tests {
             json!({"max_header_list_size":1048577}),
             json!({"drain_timeout_secs":86401}),
         ] {
-            assert!(serde_json::from_value::<Http2Config>(value)
-                .unwrap()
-                .validate()
-                .is_err());
+            assert!(
+                serde_json::from_value::<Http2Config>(value)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
         }
-        assert!(serde_json::from_value::<HttpPathAction>(
-            json!({"type":"forward", "location":"localhost:80", "upstream_protocol":"http3"})
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<HttpPathAction>(
+                json!({"type":"forward", "location":"localhost:80", "upstream_protocol":"http3"})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -354,16 +358,20 @@ mod tests {
                 action["response_id_header_name"] = json!(name);
                 assert!(serde_json::from_value::<HttpPathAction>(action).is_err());
             }
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"forward", "location":"localhost:80", "request_id_header_name":name
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"forward", "location":"localhost:80", "request_id_header_name":name
+                }))
+                .is_err()
+            );
         }
         for status in [100, 101, 103, 199] {
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"serve-message", "status_code":status
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"serve-message", "status_code":status
+                }))
+                .is_err()
+            );
         }
     }
 
@@ -381,23 +389,29 @@ mod tests {
                     "not_found_content":content, "response_id_header_name":name
                 }));
                 assert!(result.is_err(), "{name}, {content:?}");
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("managed by the server"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("managed by the server")
+                );
             }
             let result = serde_json::from_value::<HttpPathAction>(json!({
                 "type":"serve-message", "status_code":200, "response_id_header_name":name
             }));
             assert!(result.is_err(), "{name}");
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("managed by the server"));
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"forward", "location":"localhost:80", "response_id_header_name":name
-            }))
-            .is_ok());
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("managed by the server")
+            );
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"forward", "location":"localhost:80", "response_id_header_name":name
+                }))
+                .is_ok()
+            );
         }
         for action in [
             json!({"type":"serve-message", "status_code":200, "response_id_header_name":"x-request-id"}),
@@ -462,11 +476,13 @@ mod tests {
                 "{value}"
             );
         }
-        assert!(serde_json::from_value::<HttpPathAction>(json!({
-            "type":"serve-message", "status_code":200, "content":"body\r\nlines",
-            "response_headers":{"X-Test":"one\ttwo"}
-        }))
-        .is_ok());
+        assert!(
+            serde_json::from_value::<HttpPathAction>(json!({
+                "type":"serve-message", "status_code":200, "content":"body\r\nlines",
+                "response_headers":{"X-Test":"one\ttwo"}
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
@@ -557,10 +573,12 @@ mod tests {
             "keepalive_idle_timeout_secs":null, "local_body_timeout_secs":null
         }))
         .unwrap();
-        assert!(disabled
-            .request_header_timeout_secs
-            .resolve(std::num::NonZeroU64::new(23))
-            .is_none());
+        assert!(
+            disabled
+                .request_header_timeout_secs
+                .resolve(std::num::NonZeroU64::new(23))
+                .is_none()
+        );
         assert!(disabled.keepalive_idle_timeout_secs.is_none());
         assert!(disabled.local_body_timeout_secs.is_none());
         let overridden: super::super::HttpTimeouts =

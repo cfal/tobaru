@@ -245,12 +245,14 @@ mod tests {
         wire.push_str(&format!("x: {}\r\n\r\n", "a".repeat(remaining - 5)));
         assert_eq!(wire.len(), 65536);
         for split in [0, 1, 16384, 32768, wire.len()] {
-            assert!(ParsedHttpData::parse_response(
-                &mut ScriptedIo::split(wire.as_bytes(), split),
-                LineReader::new()
-            )
-            .await
-            .is_ok());
+            assert!(
+                ParsedHttpData::parse_response(
+                    &mut ScriptedIo::split(wire.as_bytes(), split),
+                    LineReader::new()
+                )
+                .await
+                .is_ok()
+            );
         }
         wire.insert(wire.len() - 4, 'a');
         assert!(

@@ -51,7 +51,7 @@ impl TlsReader {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "EOF while reading TLS data",
-                    ))
+                    ));
                 }
                 Ok(n) => self.end += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

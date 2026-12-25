@@ -1,6 +1,6 @@
 //! Checks what preparing a listener refuses.
 use super::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io;
 
 async fn prepare(target: Value) -> io::Result<impl std::future::Future<Output = io::Result<()>>> {

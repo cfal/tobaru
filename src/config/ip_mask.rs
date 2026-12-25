@@ -261,9 +261,11 @@ mod tests {
             assert_eq!(stored_prefix, 96 + prefix);
             let mut table = IpLookupTable::new();
             table.insert(address, stored_prefix, ());
-            assert!(table
-                .longest_match(Ipv4Addr::BROADCAST.to_ipv6_mapped())
-                .is_some());
+            assert!(
+                table
+                    .longest_match(Ipv4Addr::BROADCAST.to_ipv6_mapped())
+                    .is_some()
+            );
             assert!(table.longest_match(Ipv6Addr::LOCALHOST).is_none());
         }
     }

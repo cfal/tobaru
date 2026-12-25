@@ -146,9 +146,11 @@ mod tests {
         let activity = Activity::new(10);
         let read = upload.read(&activity, std::future::pending());
         tokio::pin!(read);
-        assert!(tokio::time::timeout(Duration::from_secs(100), &mut read)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(100), &mut read)
+                .await
+                .is_err()
+        );
         upload.started();
         let start = tokio::time::Instant::now();
         assert_eq!(read.await.err().unwrap().kind(), io::ErrorKind::TimedOut);

@@ -1,5 +1,5 @@
 use super::exchange;
-use crate::http::{bridge, header_map::HeaderMap, message, Outcome, Request, Session};
+use crate::http::{Outcome, Request, Session, bridge, header_map::HeaderMap, message};
 use http::{HeaderName, HeaderValue};
 
 impl Session<'_> {

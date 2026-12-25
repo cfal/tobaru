@@ -1,6 +1,6 @@
 use super::line_reader::LineReader;
 use super::message::{
-    self, invalid, io_error, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE,
+    self, BodyFrame, CHUNK_SIZE, ReceiveBody, Respond, SendBody, invalid, io_error,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};

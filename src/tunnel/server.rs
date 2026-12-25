@@ -10,8 +10,8 @@ use tokio::time::{Duration, Instant};
 
 use super::broker::{Endpoint, Open, Peer, Session};
 use super::control::Pumps;
-use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{acquire, before, timed_out, unavailable, Gate};
+use super::protocol::{self, Code, Id, Message, invalid};
+use super::state::{Gate, acquire, before, timed_out, unavailable};
 use super::stream::{Channel, DataStream, ServerIo};
 use super::tls;
 use crate::net::counter::{Counter, Permit};

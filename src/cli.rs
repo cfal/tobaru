@@ -91,7 +91,7 @@ fn parse_inner(
                     mode: Mode::Help {
                         static_mode: *static_mode,
                     },
-                })
+                });
             }
             "-t" | "--threads" => {
                 if threads.is_some() {

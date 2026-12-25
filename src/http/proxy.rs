@@ -2,11 +2,11 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::body::{forward_body, request_framing, response_framing, write_head, Framing};
+use super::body::{Framing, forward_body, request_framing, response_framing, write_head};
 use super::header_map::HeaderMap;
 use super::http_parser::ParsedHttpData;
 use super::line_reader::LineReader;
-use super::{string_util, CachedTarget, Outcome, Request, Session};
+use super::{CachedTarget, Outcome, Request, Session, string_util};
 use crate::backend::connect_named;
 use crate::http::target::Action;
 use crate::net::stream::AsyncStream;

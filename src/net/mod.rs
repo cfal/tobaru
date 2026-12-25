@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::task::Poll;
 
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::net::{lookup_host, ToSocketAddrs};
+use tokio::net::{ToSocketAddrs, lookup_host};
 
 pub async fn with_timeout<T>(
     seconds: Option<std::num::NonZeroU64>,

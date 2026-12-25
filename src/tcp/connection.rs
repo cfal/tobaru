@@ -6,15 +6,15 @@ use std::sync::Arc;
 
 use log::debug;
 use tokio::net::TcpStream;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, timeout};
 
-use super::routing::{self, AlpnMatch, RoutingTable, SelectedTarget};
-use super::tls::{handle_terminate_with_parsed, TlsMode};
 use super::Target;
+use super::routing::{self, AlpnMatch, RoutingTable, SelectedTarget};
+use super::tls::{TlsMode, handle_terminate_with_parsed};
 use crate::backend::connect_named;
 use crate::http::Transport;
 use crate::net::copy::copy_bidirectional;
-use crate::net::failure::{idle_end, log_detail, reported, LOG_DETAIL_LIMIT};
+use crate::net::failure::{LOG_DETAIL_LIMIT, idle_end, log_detail, reported};
 use crate::net::stream::AsyncStream;
 
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);

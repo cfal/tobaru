@@ -1,9 +1,9 @@
 use super::*;
 use crate::config::{HttpPathAction, HttpTimeouts};
 use crate::http::message::{BodyFrame, ReceiveBody};
-use crate::test_util::{checked, listener as backend, Files, Task};
+use crate::test_util::{Files, Task, checked, listener as backend};
 use http::{HeaderMap, HeaderValue};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -579,9 +579,11 @@ async fn blocked_response_does_not_starve_sibling() {
         let mut slow = slow.await.unwrap().into_body();
         let first = slow.data().await.unwrap().unwrap();
         assert_eq!(first.len(), 1024);
-        assert!(tokio::time::timeout(Duration::from_millis(30), slow.data())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), slow.data())
+                .await
+                .is_err()
+        );
         for _ in 0..80 {
             let (miss, mut upload) = client
                 .send_request(
@@ -651,11 +653,13 @@ async fn reload_bounds_drain_and_joins_backend() {
             .unwrap();
         accept.await.unwrap();
         drop(generation);
-        assert!(tokio::time::timeout(Duration::from_secs(3), &mut server.0)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), &mut server.0)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
         assert!(response.await.is_err());
         assert_eq!(close.await.unwrap(), 0);
         assert!(client.ready().await.is_err());
@@ -979,11 +983,13 @@ async fn local_bodyless_statuses_and_config_validation() {
             json!({"connection":"close"}),
             json!({"content-length":"100"}),
         ] {
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"serve-message", "status_code":200,
-                "content":"short", "response_headers":fields
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"serve-message", "status_code":200,
+                    "content":"short", "response_headers":fields
+                }))
+                .is_err()
+            );
             let mut action =
                 action(json!({"type":"serve-message", "status_code":200, "content":"short"}));
             let Action::ServeMessage {
@@ -1200,11 +1206,13 @@ async fn retired_generation_does_not_wait_for_h2_preface() {
     )));
     tokio::task::yield_now().await;
     drop(generation);
-    assert!(tokio::time::timeout(Duration::from_secs(1), &mut server.0)
-        .await
-        .unwrap()
-        .unwrap()
-        .is_ok());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut server.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1331,23 +1339,25 @@ async fn h1_overload_writes_nothing() {
         crate::http::bridge::Framing::Empty,
         65536,
     );
-    assert!(exchange::forward(
-        &context,
-        exchange::Plan {
-            action: &action,
-            base_path: "/",
-            request_id: "test"
-        },
-        Request::builder()
-            .uri("http://example.test/")
-            .body(())
-            .unwrap(),
-        &mut body,
-        &mut output,
-        false
-    )
-    .await
-    .is_err());
+    assert!(
+        exchange::forward(
+            &context,
+            exchange::Plan {
+                action: &action,
+                base_path: "/",
+                request_id: "test"
+            },
+            Request::builder()
+                .uri("http://example.test/")
+                .body(())
+                .unwrap(),
+            &mut body,
+            &mut output,
+            false
+        )
+        .await
+        .is_err()
+    );
     assert!(output.body.io.is_empty());
 }
 

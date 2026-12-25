@@ -257,11 +257,13 @@ mod tests {
                     &crate::tunnel::Registry::default(),
                 );
                 if name.eq_ignore_ascii_case("content-type") {
-                    assert!(result
-                        .err()
-                        .expect("content-type id header rejected")
-                        .to_string()
-                        .contains("managed by the server"));
+                    assert!(
+                        result
+                            .err()
+                            .expect("content-type id header rejected")
+                            .to_string()
+                            .contains("managed by the server")
+                    );
                 } else {
                     assert!(result.is_ok(), "{name}, {content:?}");
                 }

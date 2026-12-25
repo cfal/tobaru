@@ -400,11 +400,13 @@ mod tests {
         assert_eq!(parse_rule("-P INPUT ACCEPT"), None);
         assert_eq!(parse_rule("comment\" -j ACCEPT"), None);
         assert_eq!(parse_rule("-A INPUT2 -j DROP"), None);
-        assert!(parse_rules(
-            "iptables",
-            r#"-A INPUT -m comment --comment "eth0 -j ACCEPT"#
-        )
-        .is_err());
+        assert!(
+            parse_rules(
+                "iptables",
+                r#"-A INPUT -m comment --comment "eth0 -j ACCEPT"#
+            )
+            .is_err()
+        );
         assert!(parse_rules("iptables", r#"-A INPUT -m comment --comment "eth0"x"#).is_err());
     }
 

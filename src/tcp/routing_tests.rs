@@ -1,6 +1,6 @@
 use super::connection::{protocol_tests, security_tests};
 use super::routing::{AlpnMatch, SelectedTarget};
-use super::tls::{parse_alpn_config, TlsMode};
+use super::tls::{TlsMode, parse_alpn_config};
 use super::*;
 use crate::config::{HttpProtocols, NoneOrSome, SniValue};
 use crate::test_util::identity;
@@ -137,10 +137,12 @@ fn ipv4_catch_all_spellings_have_equal_specificity() {
                 tls_target(0, &[tls_mask], &[]),
                 &["api.example.com"],
             );
-            assert!(routes
-                .ip_targets(peer("192.0.2.1"))
-                .direct_target()
-                .is_none());
+            assert!(
+                routes
+                    .ip_targets(peer("192.0.2.1"))
+                    .direct_target()
+                    .is_none()
+            );
             assert!(Arc::ptr_eq(
                 &select(&routes, "192.0.2.1", Some("api.example.com"), &[]).unwrap(),
                 &tls,
@@ -220,12 +222,16 @@ fn non_tls_registration_masks_host_bits_before_ipv4_alias_lookups() {
     }
 
     let mut routes = RoutingTable::default();
-    assert!(routes
-        .insert_non_tls(&masks(&["::ffff:0:0/80", "::/80"]), raw_target())
-        .is_err());
-    assert!(routes
-        .insert_non_tls(&masks(&["192.0.2.123/26", "192.0.2.64/26"]), raw_target())
-        .is_err());
+    assert!(
+        routes
+            .insert_non_tls(&masks(&["::ffff:0:0/80", "::/80"]), raw_target())
+            .is_err()
+    );
+    assert!(
+        routes
+            .insert_non_tls(&masks(&["192.0.2.123/26", "192.0.2.64/26"]), raw_target())
+            .is_err()
+    );
 }
 
 #[test]
@@ -581,9 +587,11 @@ fn raw_prefix_ties_keep_the_first_target_but_duplicate_masks_in_one_target_fail(
             .unwrap(),
         &first
     ));
-    assert!(routes
-        .insert_non_tls(&masks(&["10.0.0.0/8", "10.1.2.3/8"]), raw_target())
-        .is_err());
+    assert!(
+        routes
+            .insert_non_tls(&masks(&["10.0.0.0/8", "10.1.2.3/8"]), raw_target())
+            .is_err()
+    );
 }
 
 #[test]
@@ -623,10 +631,12 @@ fn missing_eligible_targets_reject_and_ipv4_catch_all_does_not_admit_ipv6() {
             .unwrap(),
         &http
     ));
-    assert!(routes
-        .ip_targets(peer("192.0.2.1"))
-        .fallback(true)
-        .is_none());
+    assert!(
+        routes
+            .ip_targets(peer("192.0.2.1"))
+            .fallback(true)
+            .is_none()
+    );
     assert!(select(&routes, "192.0.2.1", Some("example.com"), &[]).is_none());
     assert!(routes.ip_targets(peer("2001:db8::1")).is_empty());
 }

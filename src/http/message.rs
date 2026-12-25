@@ -501,9 +501,11 @@ mod tests {
         let blocked = activity.wait(std::future::pending::<io::Result<()>>());
         tokio::pin!(blocked);
         for _ in 0..5 {
-            assert!(tokio::time::timeout(Duration::from_secs(9), &mut blocked)
-                .await
-                .is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(9), &mut blocked)
+                    .await
+                    .is_err()
+            );
             activity.touch();
         }
         assert_eq!(blocked.await.unwrap_err().kind(), io::ErrorKind::TimedOut);

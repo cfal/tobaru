@@ -13,7 +13,7 @@ use tokio::task::coop;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 
 const DEFAULT_BUF_SIZE: usize = 16384;
 
@@ -289,7 +289,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{rngs::Xoshiro256PlusPlus, RngExt, SeedableRng};
+    use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
     use std::io::ErrorKind;
     use std::task::Waker;
     use std::time::Duration;
@@ -424,7 +424,7 @@ mod tests {
             ensure(!buf.is_empty(), "write of empty slice")?;
             match me.fault {
                 Some(f @ Fault::Write(n)) if me.sent >= n => {
-                    return Poll::Ready(Err(fault_error(f)))
+                    return Poll::Ready(Err(fault_error(f)));
                 }
                 Some(Fault::Zero(n)) if me.sent >= n => return Poll::Ready(Ok(0)),
                 _ => {}
@@ -452,7 +452,7 @@ mod tests {
             }
             match me.fault {
                 Some(f @ Fault::Flush(n)) if me.flushes == n => {
-                    return Poll::Ready(Err(fault_error(f)))
+                    return Poll::Ready(Err(fault_error(f)));
                 }
                 _ => {}
             }

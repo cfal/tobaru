@@ -9,9 +9,9 @@ use crate::backend::{Backend, BackendFailure, BackendOptions};
 use crate::config::{
     IpMask, IpMaskSelection, RawTcpActionConfig, TcpAction, TcpKeepaliveOption, TcpTargetConfig,
 };
-use crate::firewall::{configure_iptables, Protocol};
-use crate::http::target::HttpTarget;
+use crate::firewall::{Protocol, configure_iptables};
 use crate::http::Transport;
+use crate::http::target::HttpTarget;
 use crate::net::accept_retry;
 use crate::net::counter::Counter;
 use crate::net::destinations::Destinations;

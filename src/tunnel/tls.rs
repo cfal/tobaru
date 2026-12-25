@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::net::TcpStream;
 
-use super::protocol::{invalid, ALPN};
+use super::protocol::{ALPN, invalid};
 use crate::config::tunnel::{TunnelClientConfig, TunnelServerConfig};
 use crate::tls::files::{read_client_identity, tls_error, tls_pair_error};
 use crate::tls::{

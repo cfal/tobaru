@@ -1,5 +1,5 @@
 //! Checks HTTP protocol selection, read-ahead and detection failures.
-use super::{handle, HttpTarget, Transport};
+use super::{HttpTarget, Transport, handle};
 use crate::config::{HttpProtocols, NoneOrOne};
 use crate::net::failure::is_reported;
 use serde_json::json;

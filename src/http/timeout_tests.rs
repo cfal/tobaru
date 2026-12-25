@@ -1,6 +1,6 @@
 use super::*;
 use std::io::ErrorKind;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 #[async_trait::async_trait]
 impl crate::net::stream::AsyncStream for tokio::io::DuplexStream {

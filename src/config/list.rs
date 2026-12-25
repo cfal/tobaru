@@ -200,14 +200,13 @@ mod tests {
                 "http_action:\n    type: serve-message\n    status_code: 999\n",
                 "serve-message requires a final HTTP status code between 200 and 599",
             ),
-            (
-                json!({}),
-                "http_action: {}\n",
-                "missing field `type`",
-            ),
+            (json!({}), "http_action: {}\n", "missing field `type`"),
         ] {
             assert_eq!(action(value.clone()).unwrap_err(), expected, "{value}");
-            assert_eq!(yaml::<PathConfigs>(yaml_text).map(|_| ()).unwrap_err(), expected);
+            assert_eq!(
+                yaml::<PathConfigs>(yaml_text).map(|_| ()).unwrap_err(),
+                expected
+            );
         }
         type Forward = super::super::HttpForwardConfig;
         for (value, yaml_text) in [

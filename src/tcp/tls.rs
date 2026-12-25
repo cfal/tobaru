@@ -9,7 +9,7 @@ use log::debug;
 use tokio::net::TcpStream;
 
 use super::Target;
-use crate::config::{parse_fingerprints, AlpnValue, IpMask, ServerTlsConfig};
+use crate::config::{AlpnValue, IpMask, ServerTlsConfig, parse_fingerprints};
 use crate::net::stream::EstablishedStream;
 use crate::tls::files::{tls_error, tls_pair_error};
 use crate::tls::{create_server_config, load_certs, load_private_key};
@@ -303,7 +303,7 @@ pub(super) async fn handle_terminate_with_parsed(
 mod tests {
     use super::*;
     use crate::tcp::connection::security_tests;
-    use crate::test_util::{identity, pair, write_test_pems, Files};
+    use crate::test_util::{Files, identity, pair, write_test_pems};
 
     #[tokio::test]
     async fn tls_file_errors_name_the_setting_and_path() {

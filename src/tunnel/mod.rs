@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
 
-use crate::config::{tunnel::TunnelReference, RuntimeConfig, TargetConfigs};
+use crate::config::{RuntimeConfig, TargetConfigs, tunnel::TunnelReference};
 use crate::net::counter::Counters;
 use broker::{Endpoint, Peer};
 use state::Gate;

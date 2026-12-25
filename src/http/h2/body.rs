@@ -1,5 +1,5 @@
 use super::h2_error;
-use crate::http::message::{invalid, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE};
+use crate::http::message::{BodyFrame, CHUNK_SIZE, ReceiveBody, Respond, SendBody, invalid};
 use bytes::Bytes;
 use http::{HeaderMap, Response};
 use parking_lot::Mutex;
@@ -218,7 +218,7 @@ impl SendBody for H2Response {
                         Poll::Ready(Some(Ok(n))) => n,
                         Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(h2_error(error))),
                         Poll::Ready(None) => {
-                            return Poll::Ready(Err(invalid("HTTP/2 stream closed")))
+                            return Poll::Ready(Err(invalid("HTTP/2 stream closed")));
                         }
                     }
                 };

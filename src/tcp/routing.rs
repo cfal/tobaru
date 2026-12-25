@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use ip_network_table_deps_treebitmap::{address::Address, IpLookupTable};
+use ip_network_table_deps_treebitmap::{IpLookupTable, address::Address};
 
 use super::{Target, TlsTarget};
 use crate::config::{IpMask, NoneOrSome, SniValue};

@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::task::Poll;
 use std::time::Duration;

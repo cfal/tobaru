@@ -647,29 +647,33 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
                 };
                 let mut output =
                     crate::http::bridge::H1Response::new(Vec::new(), http::Method::POST, false);
-                assert!(exchange::forward(
-                    &context,
-                    exchange::Plan {
-                        action: &action,
-                        base_path: "/",
-                        request_id: "test"
-                    },
-                    Request::builder()
-                        .method("POST")
-                        .uri(format!("http://example.test{path}"))
-                        .header("host", "example.test")
-                        .header("expect", "100-continue")
-                        .body(())
-                        .unwrap(),
-                    &mut body,
-                    &mut output,
-                    true,
-                )
-                .await
-                .unwrap());
-                assert!(String::from_utf8(output.body.io)
+                assert!(
+                    exchange::forward(
+                        &context,
+                        exchange::Plan {
+                            action: &action,
+                            base_path: "/",
+                            request_id: "test"
+                        },
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("http://example.test{path}"))
+                            .header("host", "example.test")
+                            .header("expect", "100-continue")
+                            .body(())
+                            .unwrap(),
+                        &mut body,
+                        &mut output,
+                        true,
+                    )
+                    .await
                     .unwrap()
-                    .contains("EOF received"));
+                );
+                assert!(
+                    String::from_utf8(output.body.io)
+                        .unwrap()
+                        .contains("EOF received")
+                );
                 assert_eq!(context.backends.available_permits(), 1);
             }
         }

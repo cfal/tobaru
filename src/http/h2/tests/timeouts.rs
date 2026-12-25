@@ -66,9 +66,11 @@ async fn upstream_latency_is_unbounded_in_all_four_protocol_combinations() {
                         io.read_exact(&mut bytes).await.unwrap();
                         assert_eq!(&bytes, b"1\r\nx\r\n0\r\n\r\n");
                     } else {
-                        assert!(String::from_utf8_lossy(&request)
-                            .to_ascii_lowercase()
-                            .contains("content-length: 1"));
+                        assert!(
+                            String::from_utf8_lossy(&request)
+                                .to_ascii_lowercase()
+                                .contains("content-length: 1")
+                        );
                         assert_eq!(io.read_u8().await.unwrap(), b'x');
                     }
                     backend_events.send("uploaded").await.unwrap();
@@ -292,10 +294,11 @@ async fn active_upload_timeout_after_final_headers_releases_admission() {
         };
         let http = make_http();
         let admission = http.h2_admission.backends.clone();
-        assert!(http
-            .http_timeouts
-            .upstream_body_progress_timeout_secs
-            .is_none());
+        assert!(
+            http.http_timeouts
+                .upstream_body_progress_timeout_secs
+                .is_none()
+        );
         if frontend_h2 {
             let (mut client, _driver, _server) = configured_frontend(http).await;
             let (response, mut upload) = client

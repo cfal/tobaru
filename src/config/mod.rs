@@ -36,9 +36,9 @@ pub use server::{
 };
 pub use shortcut::static_http_server;
 pub use sni_value::SniValue;
-pub(crate) use tls::parse_fingerprints;
 use tls::ClientTlsConfig;
-pub use tls::{process_fingerprints, ServerTlsConfig};
+pub(crate) use tls::parse_fingerprints;
+pub use tls::{ServerTlsConfig, process_fingerprints};
 
 fn default_true() -> bool {
     true
@@ -110,7 +110,9 @@ impl<'de> serde::de::Deserialize<'de> for Config {
             let config = serde_json::from_value(serde_json::Value::Object(map))
                 .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
             for (old, new) in deprecated {
-                warn!("{old} is deprecated and has been renamed to {new}. This will be removed in future versions.");
+                warn!(
+                    "{old} is deprecated and has been renamed to {new}. This will be removed in future versions."
+                );
             }
             Ok(Config::ServerConfig(config))
         }

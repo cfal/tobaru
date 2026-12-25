@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::body::drain_request;
 use super::header_map::HeaderMap;
-use super::{string_util, Outcome, Request, Session};
+use super::{Outcome, Request, Session, string_util};
 use crate::http::target::Action;
 use crate::net::with_timeout;
 

@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 use crate::config::HttpValueMatch;
 use crate::http::h2::tests::action;
 use crate::http::target::{Action, Route};
-use crate::test_util::{checked, closed_port, identity, listener as backend, Files, Task};
+use crate::test_util::{Files, Task, checked, closed_port, identity, listener as backend};
 
 impl Task<std::io::Result<()>> {
     async fn finish(mut self) {
@@ -383,9 +383,11 @@ async fn duplicate_routing_headers_cannot_fall_through_to_the_default_action() {
                 .unwrap();
             assert!(rest(&mut client).await.is_empty());
             let error = (&mut task.0).await.unwrap().unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("Multiple fields for required request header"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("Multiple fields for required request header")
+            );
         }
     })
     .await;
@@ -977,9 +979,11 @@ async fn head_and_bodyless_statuses_allow_the_following_request() {
                 .write_all(format!("{method} / HTTP/1.1\r\nHost: a.test\r\n\r\n").as_bytes())
                 .await
                 .unwrap();
-            assert!(head(&mut client)
-                .await
-                .starts_with(&format!("HTTP/1.1 {status}")));
+            assert!(
+                head(&mut client)
+                    .await
+                    .starts_with(&format!("HTTP/1.1 {status}"))
+            );
         }
         assert_eq!(rest(&mut client).await, b"OK");
         task.finish().await;

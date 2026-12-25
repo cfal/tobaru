@@ -1,7 +1,7 @@
 use super::load::deserialize_configs;
 use super::*;
 use crate::test_util::Files;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[test]
 fn yaml_scalar_types_and_json_value_conversion_remain_compatible() {
@@ -164,10 +164,16 @@ fn repeated_keys_are_rejected_in_yaml_and_json_at_every_depth() {
     ] {
         let error = yaml(yaml_text).expect("YAML with a repeated key was accepted");
         assert!(error.contains(&format!("duplicate key `{key}`")), "{error}");
-        assert!(error.contains("at line ") && error.contains(" column "), "{error}");
+        assert!(
+            error.contains("at line ") && error.contains(" column "),
+            "{error}"
+        );
         let error = json(json_text).expect("JSON with a repeated key was accepted");
         assert!(error.contains(&format!("duplicate key `{key}`")), "{error}");
-        assert!(error.contains("at line ") && error.contains(" column "), "{error}");
+        assert!(
+            error.contains("at line ") && error.contains(" column "),
+            "{error}"
+        );
     }
     let error = json("{\"address\": \"127.0.0.1:8080\", \"address\": \"127.0.0.1:8081\"}").unwrap();
     assert!(error.contains("duplicate key `address`"), "{error}");
@@ -345,9 +351,11 @@ fn all_configuration_blocks_accept_their_documented_settings() {
 #[test]
 fn empty_yaml_files_contribute_no_entries() {
     for text in ["", "  # empty\n\n# comment\n"] {
-        assert!(deserialize_configs(text.into(), "empty.yml")
-            .unwrap()
-            .is_empty());
+        assert!(
+            deserialize_configs(text.into(), "empty.yml")
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -383,12 +391,24 @@ fn yaml_errors_point_at_the_offending_key() {
 #[test]
 fn positional_lists_cannot_bypass_mapping_checks() {
     let cases = [
-        ("address: localhost:80\n  target: {allowlist: all, default_http_action: close, http_paths: {/x: [[{}, {type: forward, location: x:80, typo: 1}]]}}","http_paths"),
-        ("address: localhost:80\n  target: {allowlist: all, location: x:80, server_tls: []}","server_tls"),
-        ("address: localhost:80\n  target: {allowlist: all, default_http_action: {type: forward, location: x:80, request_header_patch: []}}","request_header_patch"),
+        (
+            "address: localhost:80\n  target: {allowlist: all, default_http_action: close, http_paths: {/x: [[{}, {type: forward, location: x:80, typo: 1}]]}}",
+            "http_paths",
+        ),
+        (
+            "address: localhost:80\n  target: {allowlist: all, location: x:80, server_tls: []}",
+            "server_tls",
+        ),
+        (
+            "address: localhost:80\n  target: {allowlist: all, default_http_action: {type: forward, location: x:80, request_header_patch: []}}",
+            "request_header_patch",
+        ),
         ("tunnel_server: edge\n  peers: {home: []}", "peers"),
         ("tunnel_client: home\n  services: {web: [x:80]}", "services"),
-        ("address: localhost:80\n  target: {allowlist: all, location: {tunnel: [a,b,c]}}","tunnel"),
+        (
+            "address: localhost:80\n  target: {allowlist: all, location: {tunnel: [a,b,c]}}",
+            "tunnel",
+        ),
     ];
     for (entry, path) in cases {
         let message = deserialize_configs(format!("- {entry}"), "config.yml")
@@ -404,7 +424,9 @@ fn positional_lists_cannot_bypass_mapping_checks() {
 #[test]
 fn only_named_transports_are_accepted() {
     for transport in ["0", "1", "upd", "UDP", "null", "true", "[]", "{}"] {
-        let text = format!("- address: 127.0.0.1:80\n  transport: {transport}\n  target: {{allowlist: all, location: 'localhost:80', typo: true}}");
+        let text = format!(
+            "- address: 127.0.0.1:80\n  transport: {transport}\n  target: {{allowlist: all, location: 'localhost:80', typo: true}}"
+        );
         let message = deserialize_configs(text, "config.yml")
             .unwrap_err()
             .to_string();

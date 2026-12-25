@@ -7,14 +7,14 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{Duration, Instant, timeout};
 
 use super::control::Pumps;
 use super::dns::Resolver;
-use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{acquire, before, unavailable, Gate, Stop};
+use super::protocol::{self, Code, Id, Message, invalid};
+use super::state::{Gate, Stop, acquire, before, unavailable};
 use super::tls;
-use crate::config::{tunnel::TunnelClientConfig, Location};
+use crate::config::{Location, tunnel::TunnelClientConfig};
 use crate::net::counter::{Counter, Permit};
 use crate::net::stream::AsyncStream;
 
@@ -395,7 +395,7 @@ fn report_child(result: Result<(), tokio::task::JoinError>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{ends_at, settle, Tls};
+    use super::super::test_support::{Tls, ends_at, settle};
     use super::*;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
@@ -843,9 +843,11 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .await;
-        assert!(timeout(Duration::from_millis(50), origin.accept())
-            .await
-            .is_err());
+        assert!(
+            timeout(Duration::from_millis(50), origin.accept())
+                .await
+                .is_err()
+        );
         assert_eq!(client.active.count(), 0);
         protocol::write(
             &mut stream,
@@ -921,11 +923,13 @@ mod tests {
         tokio::time::pause();
         assert!(timeout(Duration::from_secs(59), &mut task).await.is_err());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(timeout(Duration::from_millis(1), task)
-            .await
-            .expect("control exceeded its sixty-second receive deadline")
-            .unwrap()
-            .is_err());
+        assert!(
+            timeout(Duration::from_millis(1), task)
+                .await
+                .expect("control exceeded its sixty-second receive deadline")
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[tokio::test]

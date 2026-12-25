@@ -1,10 +1,10 @@
+use super::super::Context;
 use super::super::tests::{
     action, collect, configured_frontend, h2_backend, head, is_proxy_reset, runtime,
     shared_frontend, testing_context,
 };
-use super::super::Context;
 use super::*;
-use crate::test_util::{checked, listener as backend, Task};
+use crate::test_util::{Task, checked, listener as backend};
 use http::{Request, Response};
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;

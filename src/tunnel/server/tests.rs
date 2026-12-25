@@ -1,4 +1,4 @@
-use super::super::test_support::{ends_at, expect_create_data, harness, settle, Tls};
+use super::super::test_support::{Tls, ends_at, expect_create_data, harness, settle};
 use super::*;
 use std::task::Poll;
 use tokio::io::AsyncReadExt;
@@ -153,19 +153,21 @@ async fn pre_open_bytes_or_eof_requeue_the_same_demand_before_later_callers() {
             agent.shutdown().await.unwrap();
             assert_eq!(channel.io.read(&mut [0]).await.unwrap(), 0);
         }
-        assert!(timeout(
-            Duration::from_secs(1),
-            serve_data(
-                peer.clone(),
-                session.clone(),
-                channel,
-                open,
-                Instant::now() + Duration::from_secs(10)
-            ),
-        )
-        .await
-        .unwrap()
-        .is_err());
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                serve_data(
+                    peer.clone(),
+                    session.clone(),
+                    channel,
+                    open,
+                    Instant::now() + Duration::from_secs(10)
+                ),
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
         let closed = timeout(Duration::from_secs(1), agent.read(&mut [0]))
             .await
             .unwrap();
@@ -207,19 +209,21 @@ async fn retirement_or_replacement_after_assignment_prevents_open() {
             )))
             .unwrap();
         }
-        assert!(timeout(
-            Duration::from_secs(1),
-            serve_data(
-                peer.clone(),
-                session.clone(),
-                channel,
-                open,
-                Instant::now() + Duration::from_secs(10)
-            ),
-        )
-        .await
-        .unwrap()
-        .is_err());
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                serve_data(
+                    peer.clone(),
+                    session.clone(),
+                    channel,
+                    open,
+                    Instant::now() + Duration::from_secs(10)
+                ),
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
         let closed = timeout(Duration::from_secs(1), agent.read(&mut [0]))
             .await
             .unwrap();
@@ -408,11 +412,13 @@ async fn ready_after_retirement_or_session_close_cannot_handoff() {
         protocol::write(&mut agent, &Message::Ready {})
             .await
             .unwrap();
-        assert!(timeout(Duration::from_secs(1), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err());
+        assert!(
+            timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
         assert!(caller.await.unwrap().is_err());
         assert_released(&peer);
     }
@@ -627,11 +633,13 @@ async fn authenticated_attachment_cannot_commit_after_retirement_or_replacement(
         )
         .await
         .unwrap();
-        assert!(timeout(Duration::from_secs(1), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err());
+        assert!(
+            timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
         assert!(protocol::read(&mut agent).await.is_err());
         session.close();
         assert!(caller.await.unwrap().is_err());
@@ -714,10 +722,12 @@ async fn authenticated_control_replacement_closes_old_demand_and_preserves_new_s
             .unwrap()
             .is_err()
     );
-    assert!(timeout(Duration::from_secs(1), old_caller)
-        .await
-        .unwrap()
-        .is_err());
+    assert!(
+        timeout(Duration::from_secs(1), old_caller)
+            .await
+            .unwrap()
+            .is_err()
+    );
     assert!(old_session.stop.is_cancelled());
     assert!(peer.session(&old_id).is_err());
     assert!(!peer.session(&new_id).unwrap().stop.is_cancelled());
@@ -1027,9 +1037,11 @@ async fn stalled_origin_tls_uses_the_remaining_tunnel_setup_budget() {
     assert_eq!(peer.pending.count(), 0);
     assert_eq!(peer.active.count(), 1);
     tokio::time::pause();
-    assert!(timeout_at(deadline - Duration::from_secs(1), &mut setup)
-        .await
-        .is_err());
+    assert!(
+        timeout_at(deadline - Duration::from_secs(1), &mut setup)
+            .await
+            .is_err()
+    );
     let result = timeout_at(deadline + Duration::from_millis(1), setup)
         .await
         .expect("origin TLS restarted or escaped the tunnel setup deadline")

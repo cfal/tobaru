@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::time::{timeout_at, Duration, Instant};
+use tokio::time::{Duration, Instant, timeout_at};
 
 use super::broker::{Endpoint, Peer, Session};
-use super::protocol::{Id, Message, ALPN};
+use super::protocol::{ALPN, Id, Message};
 use super::state::Gate;
 use super::stream::ServerIo;
 use crate::test_util::identity;

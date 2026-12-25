@@ -3,11 +3,11 @@ use std::io;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Duration, Instant};
 
 use super::protocol::{Id, Message};
-use super::state::{acquire, before, busy, timed_out, unavailable, Gate, Stop};
+use super::state::{Gate, Stop, acquire, before, busy, timed_out, unavailable};
 use super::stream::DataStream;
 use crate::config::tunnel::TunnelPeerConfig;
 use crate::net::counter::{Counter, Permit};
@@ -684,10 +684,11 @@ mod tests {
         peer.gate.retire();
         assert!(peer.install(old).is_err());
         assert!(new.request_data(&peer).is_err());
-        assert!(peer
-            .open("web", Instant::now() + Duration::from_secs(1))
-            .await
-            .is_err());
+        assert!(
+            peer.open("web", Instant::now() + Duration::from_secs(1))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
