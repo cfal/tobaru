@@ -115,8 +115,9 @@ Passthrough leaves negotiation to the backend. HTTP actions dispatch negotiated
 ALPN names. Use `[h2, http/1.1, none]` to accept both standard protocols and clients
 without ALPN. `any` does not by itself negotiate HTTP/2.
 
-For terminating HTTP targets, omitted ALPN is derived from `http_protocols`:
-`[h2, http/1.1, none]` by default, `[http/1.1, none]` for H1-only, or `[h2]` for
+When both settings are omitted, terminating HTTP targets negotiate no ALPN.
+With explicit `http_protocols`, omitted ALPN derives from the enabled protocols.
+The list is `[h2, http/1.1, none]` for both, `[http/1.1, none]` for H1-only, or `[h2]` for
 H2-only. Explicit ALPN lists are preserved and rejected if they permit a disabled
 HTTP protocol. Custom names, `any`, and `none` require H1 enabled. Explicit empty
 lists or `null` retain the generic no-ALPN behavior and also require H1 enabled.

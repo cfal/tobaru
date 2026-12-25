@@ -113,9 +113,9 @@ behavior is unchanged. There is no added graceful signal-shutdown facility.
 Use `RUST_LOG=info` for agent registration/reconnect and reload diagnostics. Channel
 failures require `RUST_LOG=debug` and a debug-enabled build, such as `cargo build`.
 Release binaries compile out these debug messages regardless of `RUST_LOG`.
-A connected agent is not an origin health check. Existing HTTP
-failure behavior remains: H1 paths may close a connection while H2-related paths can
-produce gateway errors. There is no automatic fallback to another destination.
+A connected agent is not an origin health check. Failures before a response
+close HTTP/1 or reset the HTTP/2 stream. There is no automatic fallback to
+another destination.
 
 ## HTTP and TLS Timeouts
 
@@ -193,10 +193,12 @@ Legacy H1 chunked trailers permit at most 128 fields and 64 KiB of field lines i
 their CRLFs, excluding the final empty line. Over-limit fields are rejected before being
 forwarded. H2 and translation paths retain their separate bounded field-list accounting.
 
-H1 access logs omit query strings and escape control characters in paths. Request-line
-and malformed-header errors do not echo raw contents. Paths may still contain sensitive
-application identifiers; use appropriate log access controls, filters, rotation, and
-deployment rate limits. Startup/configuration errors are not suppressed.
+HTTP/1 and HTTP/2 access logs omit queries and header values. They record up to
+64 characters of the method and 256 characters of the path after escaping control
+characters. Error details are escaped and limited to 200 characters. Unmatched
+TLS connections include the requested SNI and ALPN names with the same combined
+limit. Paths can still contain sensitive identifiers. Restrict log access and
+configure rotation, retention and rate limits.
 
 ## Deployment Contracts
 

@@ -48,7 +48,17 @@ impl Drop for SectionLease {
     }
 }
 
+const PREFACE_LENGTH: usize = 24;
+
 impl<T> TimedIo<T> {
+    pub fn incomplete_frame(&self) -> bool {
+        self.filled != 0 || self.header_open
+    }
+
+    pub fn awaiting_first_byte(&self) -> bool {
+        self.preface == PREFACE_LENGTH && self.initial.is_empty()
+    }
+
     pub fn new(
         inner: T,
         initial: Vec<u8>,
@@ -61,7 +71,7 @@ impl<T> TimedIo<T> {
         let state = Self {
             inner,
             initial: initial.into(),
-            preface: if server { 24 } else { 0 },
+            preface: if server { PREFACE_LENGTH } else { 0 },
             header: [0; 9],
             filled: 0,
             remaining: 0,

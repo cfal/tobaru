@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -8,14 +9,15 @@ use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use radix_trie::Trie;
 use rustls::pki_types::ServerName;
-use tokio::fs::File;
+#[cfg(test)]
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::{timeout, Duration};
 
 use crate::async_stream::AsyncStream;
 use crate::config::{
-    AlpnValue, HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
+    parse_fingerprints, read_client_identity, tls_error, tls_pair_error, AlpnValue,
+    HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
     HttpServeMessageConfig, HttpTcpActionConfig, HttpTimeouts, HttpValueMatch, IpMask,
     IpMaskSelection, Location, NetLocation, NoneOrOne, RawTcpActionConfig, TcpAction,
     TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
@@ -93,17 +95,11 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
     fn try_from(tcp_target_location: TcpTargetLocation) -> std::io::Result<Self> {
         let (location, client_tls) = tcp_target_location.into_components();
 
-        // Load client certificate if specified
         let client_cert = if client_tls.has_client_cert() {
-            let key_path = client_tls.key().unwrap();
-            let cert_path = client_tls.cert().unwrap();
-
-            // Read cert and key files synchronously during initialization
-            // This is OK since we're in the setup phase
-            let cert_bytes = std::fs::read(cert_path)?;
-            let key_bytes = std::fs::read(key_path)?;
-
-            Some((cert_bytes, key_bytes))
+            Some(read_client_identity(
+                client_tls.cert().unwrap(),
+                client_tls.key().unwrap(),
+            )?)
         } else {
             None
         };
@@ -117,8 +113,8 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
             .map(|s| s.into_bytes())
             .collect();
 
-        // Extract server fingerprints
         let server_fingerprints: Vec<String> = client_tls.server_fingerprints().clone().into_vec();
+        parse_fingerprints("client_tls.server_fingerprints", &server_fingerprints)?;
 
         // Determine if SNI should be enabled
         // Only disable SNI when explicitly set to None (via YAML null)
@@ -134,7 +130,11 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
                         alpn_protocols,
                         enable_sni,
                         server_fingerprints,
-                    )?
+                    )
+                    .map_err(|e| match (client_tls.cert(), client_tls.key()) {
+                        (Some(cert), Some(key)) => tls_pair_error("client_tls", cert, key)(e),
+                        _ => e,
+                    })?
                     .into(),
                     backend_server_name(&location, client_tls.sni_hostname())?,
                 ))
@@ -238,7 +238,9 @@ impl TryFrom<HttpPathAction> for TargetHttpActionData {
                 response_id_header_name,
             },
             HttpPathAction::ServeDirectory(config) => {
-                config.validate_not_found().map_err(std::io::Error::other)?;
+                config
+                    .validate_response_id_header()
+                    .map_err(std::io::Error::other)?;
                 TargetHttpActionData::ServeDirectory {
                     path: config.path,
                     not_found_content: config.not_found_content,
@@ -521,21 +523,28 @@ pub async fn prepare_tcp_server(
                     let cert = tls_config.cert.as_ref().unwrap();
                     let key = tls_config.key.as_ref().unwrap();
 
-                    let mut cert_file = File::open(cert).await?;
-                    let mut cert_bytes = vec![];
-                    cert_file.read_to_end(&mut cert_bytes).await?;
-                    let certs = load_certs(&cert_bytes)?;
-
-                    let mut key_file = File::open(key).await?;
-                    let mut key_bytes = vec![];
-                    key_file.read_to_end(&mut key_bytes).await?;
-                    let private_key = load_private_key(&key_bytes)?;
-
+                    let cert_bytes = tokio::fs::read(cert)
+                        .await
+                        .map_err(tls_error("server_tls.cert", cert))?;
+                    let certs =
+                        load_certs(&cert_bytes).map_err(tls_error("server_tls.cert", cert))?;
+                    let key_bytes = tokio::fs::read(key)
+                        .await
+                        .map_err(tls_error("server_tls.key", key))?;
+                    let private_key =
+                        load_private_key(&key_bytes).map_err(tls_error("server_tls.key", key))?;
                     let mut ca_cert_bytes_vec = vec![];
-                    for ca_path in tls_config.client_ca_certs.iter() {
-                        let mut f = File::open(ca_path).await?;
-                        let mut bytes = vec![];
-                        f.read_to_end(&mut bytes).await?;
+                    for (index, path) in tls_config.client_ca_certs.iter().enumerate() {
+                        let setting = format!("server_tls.client_ca_certs[{index}]");
+                        let bytes = tokio::fs::read(path)
+                            .await
+                            .map_err(tls_error(&setting, path))?;
+                        for ca in load_certs(&bytes).map_err(tls_error(&setting, path))? {
+                            rustls::RootCertStore::empty()
+                                .add(ca)
+                                .map_err(std::io::Error::other)
+                                .map_err(tls_error(&setting, path))?;
+                        }
                         ca_cert_bytes_vec.push(bytes);
                     }
 
@@ -545,7 +554,14 @@ pub async fn prepare_tcp_server(
                         &tls_config.alpn_protocols,
                         &tls_config.client_fingerprints,
                         &ca_cert_bytes_vec,
-                    )?;
+                    )
+                    .or_else(|error| {
+                        parse_fingerprints(
+                            "server_tls.client_fingerprints",
+                            &tls_config.client_fingerprints.clone().into_vec(),
+                        )?;
+                        Err(tls_pair_error("server_tls", cert, key)(error))
+                    })?;
 
                     TlsMode::Terminate {
                         alpn_tls_config,
@@ -666,7 +682,11 @@ pub async fn prepare_tcp_server(
                     process_tls_stream(stream, &addr, ip, ip_targets, &routes).await
                 };
                 if let Err(e) = result {
-                    error!("{} finished with error: {:?}", addr, e);
+                    if let Some(backend) = BackendFailure::get(&e) {
+                        warn!("{addr} {backend}");
+                    } else if !e.get_ref().is_some_and(|error| error.is::<Reported>()) {
+                        log::info!("{addr} connection ended: {}", log_detail(&e));
+                    }
                 } else {
                     debug!("{} finished successfully", addr);
                 }
@@ -743,6 +763,9 @@ async fn handle_terminate_with_parsed(
             }
         });
 
+        // `accept_with` feeds synchronously; release the bytes before awaiting.
+        drop(client_hello_frame);
+
         if let Some(e) = accept_error {
             return Err(e);
         }
@@ -767,6 +790,15 @@ async fn handle_terminate_with_parsed(
         },
         target_data.target_data.clone(),
     ))
+}
+
+/// Takes ownership so the bytes are freed on return before bidirectional copy starts.
+async fn write_replay(
+    target_stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    data: Vec<u8>,
+) -> std::io::Result<usize> {
+    crate::util::write_all(target_stream, &data).await?;
+    Ok(data.len())
 }
 
 /// Handle passthrough stream - forward ClientHello + remaining data without decryption
@@ -816,13 +848,11 @@ async fn handle_passthrough_stream(
     .await?;
 
     // Forward the buffered ClientHello first
-    crate::util::write_all(&mut target_stream, &client_hello_frame).await?;
+    let client_hello_len = write_replay(&mut target_stream, client_hello_frame).await?;
 
     debug!(
         "Forwarded ClientHello ({} bytes) from {} to {}",
-        client_hello_frame.len(),
-        addr,
-        target_location.location,
+        client_hello_len, addr, target_location.location,
     );
 
     // Flush target_stream (contains ClientHello) before starting bidirectional copy
@@ -849,8 +879,7 @@ async fn run_buffered_fallback(
     target_data: Arc<TargetData>,
     reader: crate::tls_reader::TlsReader,
 ) -> std::io::Result<()> {
-    let (mut buf, _pos, end) = reader.into_inner();
-    buf.truncate(end);
+    let buf = reader.into_replay();
     let initial_data = if buf.is_empty() { None } else { Some(buf) };
     run_stream_action(Box::new(stream), addr, target_data, initial_data).await
 }
@@ -880,20 +909,30 @@ async fn process_tls_stream(
                 );
                 return run_buffered_fallback(stream, addr, target, reader).await;
             }
-            return Err(e);
+            if idle_end(&e) && reader.is_empty() {
+                return Ok(());
+            }
+            log::info!("{addr} TLS ClientHello failed: {}", log_detail(&e));
+            return Err(reported(e));
         }
         Err(elapsed) => {
             if let Some(target) = ip_targets.fallback(reader.starts_with_tls()) {
-                warn!(
-                    "TLS ClientHello parse timed out for {}, using fallback target",
-                    addr
-                );
+                if reader.starts_with_tls() {
+                    log::info!("{addr} TLS ClientHello timed out, using fallback target");
+                } else {
+                    debug!("{addr} idle connection, using fallback target");
+                }
                 return run_buffered_fallback(stream, addr, target, reader).await;
             }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("TLS ClientHello parse timed out: {}", elapsed),
-            ));
+            let error = io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("TLS ClientHello parse timed out: {elapsed}"),
+            );
+            if reader.is_empty() {
+                debug!("{addr} idle TLS connection timed out");
+                return Err(reported(error));
+            }
+            return Err(error);
         }
     };
 
@@ -907,11 +946,9 @@ async fn process_tls_stream(
         return run_buffered_fallback(stream, addr, target, reader).await;
     }
 
-    let (mut buf, _pos, end) = reader.into_inner();
-    buf.truncate(end);
-
     // Selection is final: execution errors must not retry through another route.
     if let Some(SelectedTarget::Tls(target, alpn)) = selected {
+        let buf = reader.into_replay();
         let tls_config = match &target.tls_mode {
             TlsMode::Passthrough => {
                 return handle_passthrough_stream(stream, addr, buf, target).await;
@@ -925,7 +962,12 @@ async fn process_tls_stream(
             },
         };
         let (tls_stream, target_data) =
-            handle_terminate_with_parsed(stream, addr, buf, target, tls_config).await?;
+            handle_terminate_with_parsed(stream, addr, buf, target, tls_config)
+                .await
+                .map_err(|error| {
+                    log::info!("{addr} TLS handshake failed: {}", log_detail(&error));
+                    reported(error)
+                })?;
         return run_stream_action_with_protocol(
             tls_stream.io,
             addr,
@@ -938,10 +980,24 @@ async fn process_tls_stream(
     }
 
     // No matching target found
-    Err(std::io::Error::other(format!(
-        "No matching TLS target for {} with SNI: {:?}, ALPN: {:?}",
-        addr, parsed.server_name, parsed.alpn_protocols
-    )))
+    let mut names = format!(
+        "SNI: {}, ALPN: ",
+        parsed.server_name.as_deref().unwrap_or("-")
+    );
+    if parsed.alpn_protocols.is_empty() {
+        names.push('-');
+    }
+    for (index, protocol) in parsed.alpn_protocols.iter().enumerate() {
+        if names.chars().count() >= LOG_DETAIL_LIMIT {
+            break;
+        }
+        if index != 0 {
+            names.push_str(", ");
+        }
+        names.push_str(&String::from_utf8_lossy(protocol));
+    }
+    log::info!("{addr} no matching TLS target for {}", log_detail(names));
+    Err(reported(io::Error::other("No matching TLS target")))
 }
 
 async fn run_stream_action(
@@ -990,13 +1046,12 @@ async fn run_stream_action_with_protocol(
             };
 
             // Write initial data if present (passthrough-style approach)
-            if let Some(ref data) = initial_data {
-                crate::util::write_all(&mut target_stream, data).await?;
+            let has_initial_data = initial_data.is_some();
+            if let Some(data) = initial_data {
+                let len = write_replay(&mut target_stream, data).await?;
                 debug!(
                     "Forwarded initial data ({} bytes) from {} to {}",
-                    data.len(),
-                    addr,
-                    target_location.location,
+                    len, addr, target_location.location,
                 );
             }
 
@@ -1006,7 +1061,7 @@ async fn run_stream_action_with_protocol(
                 &mut source_stream,
                 &mut target_stream,
                 false,
-                initial_data.is_some(),
+                has_initial_data,
             )
             .await;
 
@@ -1032,12 +1087,25 @@ async fn run_stream_action_with_protocol(
                     .http_timeouts
                     .request_header_timeout_secs
                     .resolve(Some(http.http2.header_timeout_secs));
-                crate::http::detect::protocol(
+                let detected = crate::http::detect::protocol(
                     &mut source_stream,
                     &mut initial_data,
                     seconds.map(|seconds| Duration::from_secs(seconds.get())),
                 )
-                .await?
+                .await;
+                match detected {
+                    Err(error)
+                        if initial_data.as_ref().is_none_or(Vec::is_empty) && idle_end(&error) =>
+                    {
+                        debug!("{addr} idle HTTP connection ended");
+                        return Err(reported(error));
+                    }
+                    Err(error) => {
+                        crate::http::log_incomplete_request(addr, &error);
+                        return Err(reported(error));
+                    }
+                    Ok(protocol) => protocol,
+                }
             } else if http.http_protocols.http2 {
                 HttpProtocol::Http2
             } else {
@@ -1121,6 +1189,73 @@ async fn maybe_wrap_tls<S: AsyncStream + 'static>(
     }
 }
 
+pub(crate) fn idle_end(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+const LOG_DETAIL_LIMIT: usize = 200;
+
+pub(crate) fn log_detail(value: impl std::fmt::Display) -> String {
+    value
+        .to_string()
+        .escape_debug()
+        .take(LOG_DETAIL_LIMIT)
+        .collect()
+}
+
+#[derive(Debug)]
+pub(crate) struct BackendFailure {
+    location: String,
+    cause: io::Error,
+}
+
+impl BackendFailure {
+    pub(crate) fn at(target: &TargetLocationData, cause: io::Error) -> io::Error {
+        io::Error::new(
+            cause.kind(),
+            Self {
+                location: target.location.to_string(),
+                cause,
+            },
+        )
+    }
+
+    pub(crate) fn get(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for BackendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot reach {}: ", self.location.escape_debug())?;
+        f.write_str(&log_detail(&self.cause))
+    }
+}
+
+impl std::error::Error for BackendFailure {}
+
+// Preserves the result for callers without logging an already reported request again.
+#[derive(Debug)]
+struct Reported(io::Error);
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Reported {}
+
+pub(crate) fn reported(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Reported(error))
+}
+
 pub async fn setup_target_stream(
     addr: &std::net::SocketAddr,
     target_location: &TargetLocationData,
@@ -1129,7 +1264,8 @@ pub async fn setup_target_stream(
 ) -> std::io::Result<Box<dyn AsyncStream>> {
     Ok(
         setup_http_target_stream(addr, target_location, tcp_nodelay, tcp_keepalive)
-            .await?
+            .await
+            .map_err(|error| BackendFailure::at(target_location, error))?
             .io,
     )
 }
@@ -1200,6 +1336,86 @@ pub async fn setup_http_target_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::http::session_tests::Files;
+
+    #[tokio::test]
+    async fn tls_file_errors_name_the_setting_and_path() {
+        let files = Files::new();
+        let unparsable = files.0.join("unparsable.pem");
+        std::fs::write(&unparsable, "not a PEM file").unwrap();
+        let first = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = files.0.join("cert.pem");
+        let key = files.0.join("key.pem");
+        std::fs::write(&cert, first.cert.pem()).unwrap();
+        std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut admissions = Admissions::default();
+        let admission = admissions.for_listener(address);
+        let prepare = |targets: Vec<TcpTargetConfig>| {
+            let admission = admission.clone();
+            async move {
+                prepare_tcp_server(
+                    address,
+                    false,
+                    true,
+                    TcpKeepaliveOption::default(),
+                    targets,
+                    None,
+                    admission,
+                    &crate::tunnel::Registry::default(),
+                )
+                .await
+            }
+        };
+        let target = |server_tls: serde_json::Value| {
+            serde_json::from_value::<TcpTargetConfig>(serde_json::json!({
+                "allowlist": "all", "server_tls": server_tls, "location": "127.0.0.1:9"
+            }))
+            .unwrap()
+        };
+        let missing = "/does/not/exist.pem";
+        for path in [missing, unparsable.to_str().unwrap()] {
+            for (setting, tls) in [
+                ("cert", serde_json::json!({"cert":path,"key":key})),
+                ("key", serde_json::json!({"cert":cert,"key":path})),
+                (
+                    "client_ca_certs[0]",
+                    serde_json::json!({"cert":cert,"key":key,"client_ca_certs":[path]}),
+                ),
+            ] {
+                let error = prepare(vec![target(tls.clone())])
+                    .await
+                    .err()
+                    .expect("accepted")
+                    .to_string();
+                assert!(
+                    error.contains(&format!("server_tls.{setting}")) && error.contains(path),
+                    "{error}"
+                );
+                if setting != "client_ca_certs[0]" {
+                    let location = serde_json::from_value::<TcpTargetLocation>(
+                        serde_json::json!({"address":"backend:443","client_tls":tls}),
+                    )
+                    .unwrap();
+                    let error = TargetLocationData::try_from(location)
+                        .err()
+                        .expect("accepted")
+                        .to_string();
+                    assert!(
+                        error.contains(&format!("client_tls.{setting}"))
+                            && error.contains(path)
+                            && !error.contains(if setting == "cert" {
+                                "client_tls.key"
+                            } else {
+                                "client_tls.cert"
+                            }),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn termination_times_out_when_the_peer_stops_after_client_hello() {

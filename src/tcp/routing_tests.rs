@@ -14,10 +14,7 @@ fn raw_target() -> Arc<TargetData> {
 }
 
 fn masks(values: &[&str]) -> Vec<IpMask> {
-    values
-        .iter()
-        .map(|value| IpMask::try_from(*value).unwrap())
-        .collect()
+    values.iter().map(|value| value.parse().unwrap()).collect()
 }
 
 fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTargetData {

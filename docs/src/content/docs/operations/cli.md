@@ -102,6 +102,11 @@ sudo tobaru --clear-iptables-matching config.yaml
 sudo tobaru --clear-iptables-all
 ```
 
+`--clear-iptables-matching` removes only rules whose comment exactly matches a
+configured `tobaru-rs@ADDRESS`. `--clear-iptables-all` removes rules with a valid
+`tobaru-rs@ADDRESS` comment or the legacy plain `tobaru-rs` comment. Cleanup
+removes DROP rules before ACCEPT rules so allowed clients retain access.
+
 ## Hot Reloading
 
 Configuration files are automatically watched for changes and reloaded without restart.
@@ -119,9 +124,20 @@ URL shortcuts are reconstructed on reload but have no file to watch themselves.
 RUST_LOG=warn tobaru config.yaml
 ```
 
-Release builds compile out debug and trace logging. Access logs omit queries,
-but paths can still contain sensitive identifiers; configure access controls,
-rotation, and retention. See [metadata and logging limits](/operations/limits/#http-metadata-and-logging).
+HTTP/1 and HTTP/2 log one line per request handled by tobaru. The client
+address includes the port. An unreadable request line appears as `- -`.
+
+```text
+[http] 192.0.2.7:51234 GET /app [forward]
+[http] 192.0.2.7:51234 GET /nope [close]
+[http] 192.0.2.7:51234 GET /app [no answer: Multiple fields for required request header: x-key]
+```
+
+Request outcomes, including failures after a response starts, and TLS handshake
+failures use `info`. Backend connection failures use `warn` and include the
+backend address. Internal failures use `error`. Idle disconnects and refused
+HTTP/2 streams use `debug`. Release builds compile out debug and trace logging.
+See [metadata and logging limits](/operations/limits/#http-metadata-and-logging).
 
 ## URL-Based Configuration
 

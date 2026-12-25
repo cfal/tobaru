@@ -80,12 +80,14 @@ async function checkHttp2(port, cache) {
   client.on('error', () => {});
   try {
     for (const [method, path, status, body] of [
+      ['POST', '/', 501, ''],
       ['GET', '/index.html?test=1', 200, 'index'], ['HEAD', '/', 200, ''],
       ['GET', '/missing', 404, 'Not Found'], ['HEAD', '/missing', 404, ''],
       ['GET', '/empty/', 404, 'Not Found'], ['GET', '/not-file/', 404, 'Not Found'],
     ]) {
       const stream = client.request({ ':method': method, ':path': path }, { signal });
       const chunks = [];
+      stream.end();
       stream.on('data', chunk => chunks.push(chunk));
       const [[headers]] = await Promise.all([
         once(stream, 'response', { signal }),
@@ -93,7 +95,7 @@ async function checkHttp2(port, cache) {
       ]);
       assert.equal(headers[':status'], status);
       assert.equal(headers['cache-control'], status === 200 ? `max-age=${cache}` : undefined);
-      assert.equal(headers['content-type'], status === 200 ? 'text/html' : 'text/plain');
+      assert.equal(headers['content-type'], status === 501 ? undefined : status === 200 ? 'text/html' : 'text/plain');
       if (status === 404) assert.equal(headers['content-length'], String(Buffer.byteLength('Not Found')));
       assert.equal(Buffer.concat(chunks).toString(), body);
     }

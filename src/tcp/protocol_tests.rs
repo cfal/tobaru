@@ -34,7 +34,7 @@ async fn optional_tls_hands_off_after_four_plaintext_bytes() {
         let owner = tokio::spawn(async move {
             let mut routes = RoutingTable::default();
             routes
-                .insert_non_tls(&[IpMask::all()], target(HttpProtocols::default()))
+                .insert_non_tls(&[IpMask::all()], target(HttpProtocols::BOTH))
                 .unwrap();
             let ip = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
             process_tls_stream(server, &peer, ip, routes.ip_targets(ip), &routes).await
@@ -65,7 +65,7 @@ async fn h1_dispatch_replays_read_ahead_and_preserves_extension_methods() {
                 let owner = tokio::spawn(run_stream_action(
                     Box::new(server),
                     &PEER,
-                    target(HttpProtocols::default()),
+                    target(HttpProtocols::BOTH),
                     initial,
                 ));
                 client
@@ -91,16 +91,17 @@ async fn h1_dispatch_replays_read_ahead_and_preserves_extension_methods() {
 async fn h2_dispatch_replays_preface_and_settings_read_ahead() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for (protocols, tls, alpn) in [
-            (HttpProtocols::default(), false, None),
+            (HttpProtocols::BOTH, false, None),
             (
                 HttpProtocols {
                     http1: false,
                     http2: true,
+                    explicit: true,
                 },
                 false,
                 None,
             ),
-            (HttpProtocols::default(), true, Some(b"h2".to_vec())),
+            (HttpProtocols::BOTH, true, Some(b"h2".to_vec())),
         ] {
             for buffered in [0, 1, 3, 4, 24, 33] {
                 let (client, mut server) = UnixStream::pair().unwrap();
@@ -163,7 +164,7 @@ async fn tls_h1_and_no_alpn_never_sniff_the_reserved_method() {
             let owner = tokio::spawn(run_stream_action_with_protocol(
                 Box::new(server),
                 &PEER,
-                target(HttpProtocols::default()),
+                target(HttpProtocols::BOTH),
                 None,
                 alpn,
                 true,
@@ -188,10 +189,12 @@ async fn disabled_protocols_and_invalid_h2_prefaces_never_fall_back() {
         let h1 = HttpProtocols {
             http1: true,
             http2: false,
+            explicit: true,
         };
         let h2 = HttpProtocols {
             http1: false,
             http2: true,
+            explicit: true,
         };
         for (protocols, tls, alpn, request) in [
             (h1, false, None, &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..]),
@@ -202,19 +205,19 @@ async fn disabled_protocols_and_invalid_h2_prefaces_never_fall_back() {
                 &b"GET / HTTP/1.1\r\nHost: example\r\n\r\n"[..],
             ),
             (
-                HttpProtocols::default(),
+                HttpProtocols::BOTH,
                 false,
                 None,
                 &b"PRI / HTTP/1.1\r\nHost: example\r\n\r\n"[..],
             ),
             (
-                HttpProtocols::default(),
+                HttpProtocols::BOTH,
                 true,
                 Some(b"http/1.1".to_vec()),
                 &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
             ),
             (
-                HttpProtocols::default(),
+                HttpProtocols::BOTH,
                 true,
                 Some(b"h2".to_vec()),
                 &b"GET / HTTP/1.1\r\nHost: example\r\n\r\n"[..],
@@ -245,7 +248,7 @@ async fn disabled_protocols_and_invalid_h2_prefaces_never_fall_back() {
 #[tokio::test(start_paused = true)]
 async fn detection_uses_the_request_header_timeout_override() {
     let (_client, server) = UnixStream::pair().unwrap();
-    let mut target = target(HttpProtocols::default());
+    let mut target = target(HttpProtocols::BOTH);
     let TargetActionData::Http(http) = &mut Arc::get_mut(&mut target).unwrap().action_data else {
         unreachable!()
     };
@@ -262,7 +265,7 @@ async fn detection_uses_the_request_header_timeout_override() {
 #[tokio::test]
 async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
     for (protocols, allowed) in [
-        (None, false),
+        (None, true),
         (Some(json!(["http1", "http2"])), false),
         (Some(json!(["http2"])), false),
         (Some(json!(["http1"])), true),

@@ -11,9 +11,10 @@ fn session<'a>(
         12345,
     ));
     Session {
+        access: Default::default(),
         h2: super::h2::Context::testing(),
         tls: false,
-        stream: Box::new(frontend),
+        stream: super::ResponseStream::new(Box::new(frontend)),
         reader: Some(line_reader::LineReader::new()),
         cached_target: Some(CachedTarget {
             action,

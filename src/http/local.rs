@@ -1,7 +1,6 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use log::info;
 use mime_guess::MimeGuess;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -29,12 +28,8 @@ impl Session<'_> {
         };
 
         if request.data.headers().expect_100()? {
+            self.access.outcome = "serve message: expectation failed".into();
             write_all(&mut self.stream, b"HTTP/1.1 417 Expectation Failed\r\n\r\n").await?;
-            info!(
-                "[http] {} {} [serve message: expectation failed]",
-                request.verb,
-                string_util::log_path(&request.path)
-            );
         } else {
             with_timeout(
                 self.timeouts.local_body_timeout_secs,
@@ -42,9 +37,9 @@ impl Session<'_> {
                 drain_request(&mut self.stream, request.data),
             )
             .await?;
-            let mut response = format!("HTTP/1.1 {}", status_code);
+            self.access.outcome = format!("serve message: {status_code}").into();
+            let mut response = format!("HTTP/1.1 {} ", status_code);
             if let Some(message) = status_message {
-                response.push(' ');
                 response.push_str(message);
             }
             response.push_str("\r\n");
@@ -67,12 +62,6 @@ impl Session<'_> {
                 write_all(&mut self.stream, b"0\r\n\r\n").await?;
             }
         }
-        info!(
-            "[http] {} {} [serve message: {}]",
-            request.verb,
-            string_util::log_path(&request.path),
-            status_code
-        );
         Ok(Outcome::Close)
     }
 
@@ -94,6 +83,7 @@ impl Session<'_> {
             Outcome::Continue
         };
         if request.verb != "GET" && request.verb != "HEAD" {
+            self.access.outcome = "serve file: method not implemented".into();
             let mut response = String::from(
                 "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n",
             );
@@ -106,6 +96,7 @@ impl Session<'_> {
         }
         let file_path = static_file_path(path, &request.path, request.base_path)?;
         if request.data.headers().expect_100()? {
+            self.access.outcome = "serve file: expectation failed".into();
             write_all(&mut self.stream, b"HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
             return Ok(Outcome::Close);
         }
@@ -129,19 +120,10 @@ impl Session<'_> {
                     request.verb == "HEAD",
                 )
                 .await?;
-                info!(
-                    "[http] {} {} [serve file: not found]",
-                    request.verb,
-                    string_util::log_path(&request.path)
-                );
+                self.access.outcome = "serve file: not found".into();
                 return Ok(outcome);
             }
             Err(error) => {
-                info!(
-                    "[http] {} {} [serve file: invalid path]",
-                    request.verb,
-                    string_util::log_path(&request.path)
-                );
                 return Err(io::Error::other(format!(
                     "Could not canonicalize path: {}",
                     error
@@ -159,21 +141,20 @@ impl Session<'_> {
                 request.verb == "HEAD",
             )
             .await?;
-            info!(
-                "[http] {} {} [serve file: invalid, not a file]",
-                request.verb,
-                string_util::log_path(&request.path)
-            );
+            self.access.outcome = "serve file: invalid, not a file".into();
             return Ok(outcome);
         }
 
         let mime_type = MimeGuess::from_path(&canonical_path).first_or_octet_stream();
         let mut file = File::open(canonical_path).await?;
         let mut buffer = allocate_vec(4096);
-        let mut response = format!(
-            "HTTP/1.1 200\r\ntransfer-encoding: chunked\r\ncontent-type: {}\r\n",
-            mime_type.essence_str()
-        );
+        let mut response = String::from("HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\n");
+        if !response_headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("content-type"))
+        {
+            response.push_str(&format!("content-type: {}\r\n", mime_type.essence_str()));
+        }
         response_headers.append_headers_to_string(&mut response);
         if let Some(name) = response_id_header_name {
             (name, &request.id).append_header_to_string(&mut response);
@@ -191,12 +172,7 @@ impl Session<'_> {
             }
             self.stream.write_all(b"0\r\n\r\n").await?;
         }
-        info!(
-            "[http] {} {} [serve file: {}]",
-            request.verb,
-            string_util::log_path(&request.path),
-            mime_type.essence_str()
-        );
+        self.access.outcome = format!("serve file: {}", mime_type.essence_str()).into();
         Ok(outcome)
     }
 }
@@ -218,7 +194,7 @@ async fn write_not_found<W: AsyncWrite + Unpin>(
     head: bool,
 ) -> io::Result<()> {
     let body = content.unwrap_or_default().as_bytes();
-    let mut response = format!("HTTP/1.1 404\r\ncontent-length: {}\r\n", body.len());
+    let mut response = format!("HTTP/1.1 404 \r\ncontent-length: {}\r\n", body.len());
     if content.is_some() {
         response.push_str("content-type: text/plain\r\n");
     }

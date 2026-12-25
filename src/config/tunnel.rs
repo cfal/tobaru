@@ -147,7 +147,10 @@ impl TunnelServerConfig {
                 !peer.client_fingerprints.is_empty(),
                 "Tunnel peer requires client_fingerprints",
             )?;
-            for pin in crate::rustls_util::process_fingerprints(&peer.client_fingerprints)? {
+            for pin in super::parse_fingerprints(
+                &format!("peers[{name:?}].client_fingerprints"),
+                &peer.client_fingerprints,
+            )? {
                 require(
                     fingerprints.insert(pin),
                     "Tunnel fingerprint belongs to multiple peers",
@@ -187,7 +190,10 @@ impl TunnelClientConfig {
             self.client_tls.verify || !self.client_tls.server_fingerprints.is_empty(),
             "Tunnel server verification or fingerprint pinning is required",
         )?;
-        crate::rustls_util::process_fingerprints(&self.client_tls.server_fingerprints)?;
+        super::parse_fingerprints(
+            "client_tls.server_fingerprints",
+            &self.client_tls.server_fingerprints,
+        )?;
         rustls::pki_types::ServerName::try_from(self.server_name()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

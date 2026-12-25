@@ -3,6 +3,25 @@ use std::collections::HashMap;
 use super::string_util::{path_prefix_matches, update_base_path};
 use crate::config::HttpHeaderPatch;
 
+// Browsers ignore tabs and treat a backslash like a slash in the authority prefix.
+fn names_host(value: &str) -> bool {
+    value
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.trim_start_matches('\t').starts_with(['/', '\\']))
+}
+
+pub(super) fn rewrite_location(value: &str, prefix: &str, base_path: &str) -> Option<String> {
+    if names_host(value) || !path_prefix_matches(value, prefix) {
+        return None;
+    }
+    let mut rewritten = update_base_path(value, prefix, base_path);
+    if names_host(&rewritten) {
+        let slashes = rewritten.len() - rewritten.trim_start_matches(['/', '\\', '\t']).len();
+        rewritten.drain(1..slashes);
+    }
+    Some(rewritten)
+}
+
 #[derive(Default)]
 pub struct Headers(Vec<(String, String)>);
 
@@ -99,14 +118,12 @@ pub trait HeaderMap {
 
     fn update_path_headers(&mut self, base_path: &str, target_base_path: &Option<String>) {
         if let Some(prefix) = target_base_path {
-            let location = self.header_values("location").last().map(str::to_owned);
-            if let Some(location) =
-                location.filter(|location| path_prefix_matches(location, prefix))
-            {
-                self.set_header(
-                    "location".into(),
-                    update_base_path(&location, prefix, base_path),
-                );
+            let replacement = self
+                .header_values("location")
+                .last()
+                .and_then(|value| rewrite_location(value, prefix, base_path));
+            if let Some(location) = replacement {
+                self.set_header("location".into(), location);
             }
         }
     }
@@ -166,6 +183,12 @@ mod tests {
     fn root_redirect_rewriting_preserves_empty_path_references() {
         use super::HeaderMap;
         for (location, expected) in [
+            ("//other.example/x", "//other.example/x"),
+            ("/\\other.example/x", "/\\other.example/x"),
+            ("/\tnext", "/public/\tnext"),
+            ("/\t/other.example", "/\t/other.example"),
+            ("/\t\\other.example", "/\t\\other.example"),
+            ("/\t\t/other.example", "/\t\t/other.example"),
             ("?step=2", "?step=2"),
             ("#section", "#section"),
             ("", ""),
@@ -182,18 +205,22 @@ mod tests {
     #[test]
     fn redirect_rewriting_respects_path_boundaries() {
         use super::HeaderMap;
-        for (location, expected) in [
-            ("/internal/next", "/public/next"),
-            ("/internal?x=1", "/public?x=1"),
-            ("/internal-other", "/internal-other"),
+        for (base_path, location, expected) in [
+            ("/public", "/internal/next", "/public/next"),
+            ("/public", "/internal?x=1", "/public?x=1"),
+            ("/public", "/internal-other", "/internal-other"),
+            ("/", "/internal//other.example/x/", "/other.example/x/"),
+            ("/", "/internal/\\other.example/x/", "/other.example/x/"),
+            ("/", "/internal/\t/\\other.example/x/", "/other.example/x/"),
             (
+                "/public",
                 "https://example.com/internal",
                 "https://example.com/internal",
             ),
         ] {
             let mut headers =
                 std::collections::HashMap::from([("location".into(), location.into())]);
-            headers.update_path_headers("/public", &Some("/internal".into()));
+            headers.update_path_headers(base_path, &Some("/internal".into()));
             assert_eq!(headers["location"], expected);
         }
     }

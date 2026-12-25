@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 
 use super::protocol::{invalid, ALPN};
 use crate::config::tunnel::{TunnelClientConfig, TunnelServerConfig};
+use crate::config::{read_client_identity, tls_error, tls_pair_error};
 use crate::rustls_util::{
     create_client_config_with_cert, create_server_config, load_certs, load_private_key,
 };
@@ -22,26 +23,33 @@ pub fn server(config: &TunnelServerConfig) -> io::Result<Arc<rustls::ServerConfi
         .flat_map(|peer| &peer.client_fingerprints)
         .cloned()
         .collect();
-    Ok(Arc::new(create_server_config(
-        load_certs(&std::fs::read(&config.server_tls.cert)?)?,
-        &load_private_key(&std::fs::read(&config.server_tls.key)?)?,
-        vec![ALPN.to_vec()],
-        &pins,
-        &[],
-    )?))
+    let tls = &config.server_tls;
+    Ok(Arc::new(
+        create_server_config(
+            load_certs(&std::fs::read(&tls.cert).map_err(tls_error("server_tls.cert", &tls.cert))?)
+                .map_err(tls_error("server_tls.cert", &tls.cert))?,
+            &load_private_key(
+                &std::fs::read(&tls.key).map_err(tls_error("server_tls.key", &tls.key))?,
+            )
+            .map_err(tls_error("server_tls.key", &tls.key))?,
+            vec![ALPN.to_vec()],
+            &pins,
+            &[],
+        )
+        .map_err(tls_pair_error("server_tls", &tls.cert, &tls.key))?,
+    ))
 }
 
 pub fn client(config: &TunnelClientConfig) -> io::Result<tokio_rustls::TlsConnector> {
+    let tls = &config.client_tls;
     Ok(create_client_config_with_cert(
         config.client_tls.verify,
-        Some((
-            std::fs::read(&config.client_tls.cert)?,
-            std::fs::read(&config.client_tls.key)?,
-        )),
+        Some(read_client_identity(&tls.cert, &tls.key)?),
         vec![ALPN.to_vec()],
         true,
         config.client_tls.server_fingerprints.clone(),
-    )?
+    )
+    .map_err(tls_pair_error("client_tls", &tls.cert, &tls.key))?
     .into())
 }
 
@@ -63,5 +71,36 @@ pub fn require_alpn(value: Option<&[u8]>) -> io::Result<()> {
         Ok(())
     } else {
         Err(invalid())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tls_file_errors_name_the_setting_and_path() {
+        let missing = "/does/not/exist.pem";
+        let server_config = json!({"tunnel_server": "edge", "address": "0.0.0.0:0",
+                "server_tls": {"cert": missing, "key": missing}, "peers": {}});
+        let client_config = json!({"tunnel_client": "home", "server": "public.example:7443",
+            "services": {}, "client_tls": {"cert": missing, "key": missing}});
+        for (setting, error) in [
+            (
+                "server_tls.cert",
+                server(&serde_json::from_value(server_config).unwrap()).err(),
+            ),
+            (
+                "client_tls.cert",
+                client(&serde_json::from_value(client_config).unwrap()).err(),
+            ),
+        ] {
+            let message = error.expect("accepted").to_string();
+            assert!(
+                message.contains(setting) && message.contains(missing),
+                "{message}"
+            );
+        }
     }
 }

@@ -5,12 +5,10 @@ title: HTTP routing
 HTTP path-based routing is available when TLS is terminated or for plain HTTP.
 An HTTP target requires `default_http_action`; `http_paths` is optional. Do not
 mix HTTP settings with target-level raw forwarding `location`/`locations`.
-The parser does not reject these mixed fields: with an inferred protocol,
-`default_http_action` selects HTTP and raw locations are ignored. With raw
-locations but no `default_http_action`, the target forwards raw bytes and
-`http_paths` is ignored. Path rules then provide no access restriction.
-Explicit `protocol: http` selects HTTP and requires `default_http_action`, but
-does not make unknown raw fields an error.
+Explicit `protocol: raw` or `protocol: http` selects the protocol. Otherwise,
+either `default_http_action` or `http_paths` selects HTTP. HTTP requires
+`default_http_action`. Put backend locations inside a `forward` action.
+A raw target cannot contain HTTP settings.
 
 ```yaml
 target:
@@ -119,3 +117,20 @@ default_http_action:
 ```
 
 When possible, prefer SNI-level routing (`sni_hostnames`) over Host header matching. SNI routing operates at the TLS layer before HTTP parsing, avoiding the overhead of decryption and request parsing. Host header routing is useful for plain HTTP, or when multiple virtual hosts share the same TLS certificate.
+
+## Hidden routes
+
+With `default_http_action: close`, unmatched requests and failures before a
+response starts have the same ending. HTTP/1 shuts down the connection, including
+a TLS close notification when applicable. A failure after writing response bytes
+cuts the connection short. A plaintext body delimited by connection closure can
+look complete even if truncated. See [HTTP/2 stream handling](/http/http2/#unanswered-streams).
+
+- Hide only paths that no other route would answer. With a public `/` and a keyed
+  `/admin`, a missing key selects the default action, so the difference is visible.
+- Timing and flow control can differ, especially during backend timeouts.
+- Repeated or invalid required headers fail without an answer. A default action
+  that answers other requests reveals this difference. Forwarding a rejected
+  value would expose the default backend to an ambiguous header.
+- The HTTP/2 library returns 431 for headers exceeding `max_header_list_size`
+  before routing, regardless of path.

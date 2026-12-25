@@ -2,7 +2,6 @@ use std::io;
 use std::pin::Pin;
 use std::task::Poll;
 
-use log::info;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::body::{forward_body, request_framing, response_framing, write_head, Framing};
@@ -195,11 +194,7 @@ impl<'a> Session<'a> {
                 return Err(io::Error::other("Invalid upstream protocol upgrade"));
             }
             write_head(&mut self.stream, &response).await?;
-            info!(
-                "[http] {} {} [forward-ws]",
-                request.verb,
-                string_util::log_path(&request.path)
-            );
+            self.access.outcome = "forward-ws".into();
             return Ok(Outcome::Tunnel(target.stream, response.into_reader()));
         }
 
@@ -235,11 +230,7 @@ impl<'a> Session<'a> {
                 reader = &mut drain => reader?,
             }
         };
-        info!(
-            "[http] {} {} [forward]",
-            request.verb,
-            string_util::log_path(&request.path)
-        );
+        self.access.outcome = "forward".into();
         if close {
             if upload_complete {
                 let _ = target.stream.try_shutdown().await;
@@ -272,7 +263,7 @@ async fn transport_is_idle<R: AsyncRead + Unpin>(stream: &mut R) -> bool {
 }
 
 async fn exchange(
-    client: &mut Box<dyn AsyncStream>,
+    client: &mut super::ResponseStream,
     target: &mut Box<dyn AsyncStream>,
     request_reader: LineReader,
     response_reader: LineReader,

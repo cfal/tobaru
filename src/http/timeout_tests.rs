@@ -8,9 +8,10 @@ fn session<'a>(
     timeouts: HttpTimeouts,
 ) -> Session<'a> {
     Session {
+        access: Default::default(),
         h2: super::h2::Context::testing(),
         tls: false,
-        stream: Box::new(stream),
+        stream: super::ResponseStream::new(Box::new(stream)),
         reader: Some(line_reader::LineReader::new()),
         cached_target: None,
         addr,

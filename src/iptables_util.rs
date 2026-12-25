@@ -1,6 +1,7 @@
-use log::{debug, error};
+use log::{debug, error, warn};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::process::Output;
+use std::process::{ExitStatus, Output};
 
 use ip_network_table_deps_treebitmap::address::Address;
 use tokio::process::Command;
@@ -24,30 +25,36 @@ impl Protocol {
     }
 }
 
-async fn run(program: &str, args: &[&str]) -> std::io::Result<Vec<String>> {
+async fn run(program: &str, args: &[&str]) -> std::io::Result<String> {
+    let output = execute(program, args).await?;
+    log_stderr(&output.stderr, output.status.success());
+
+    if !output.status.success() {
+        return Err(command_error(program, output.status));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn execute(program: &str, args: &[&str]) -> std::io::Result<Output> {
     debug!("Running {} with arguments: {:?}", program, args);
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = Command::new(program).args(args).output().await?;
+    Command::new(program).args(args).output().await
+}
 
-    if !stderr.is_empty() {
-        let stderr_str = String::from_utf8_lossy(&stderr);
-        error!("iptables error messages: {}", stderr_str);
+fn log_stderr(stderr: &[u8], success: bool) {
+    if stderr.is_empty() {
+        return;
     }
-
-    if !status.success() {
-        return Err(std::io::Error::other(format!(
-            "{program} exited with {status}"
-        )));
+    let message = String::from_utf8_lossy(stderr);
+    if success {
+        warn!("iptables messages: {message}");
+    } else {
+        error!("iptables error messages: {message}");
     }
+}
 
-    Ok(String::from_utf8(stdout)
-        .map_err(std::io::Error::other)?
-        .split('\n')
-        .map(|s| s.to_string())
-        .collect())
+fn command_error(program: &str, status: ExitStatus) -> std::io::Error {
+    std::io::Error::other(format!("{program} exited with {status}"))
 }
 
 fn create_comment(socket_addr: &SocketAddr) -> String {
@@ -167,44 +174,134 @@ pub async fn configure_iptables(
     Ok(())
 }
 
-pub async fn clear_matching_iptables(socket_addr: SocketAddr) -> std::io::Result<()> {
-    let comment = create_comment(&socket_addr);
-    clear_iptables(&comment).await
+pub async fn clear_matching_iptables(addresses: &HashSet<SocketAddr>) -> std::io::Result<()> {
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    let comments = addresses.iter().map(create_comment).collect();
+    clear_iptables(Some(&comments)).await
 }
 
 pub async fn clear_all_iptables() -> std::io::Result<()> {
-    clear_iptables("tobaru-rs").await
+    clear_iptables(None).await
 }
 
-async fn clear_iptables(comment: &str) -> std::io::Result<()> {
+async fn clear_iptables(comments: Option<&HashSet<String>>) -> std::io::Result<()> {
     for program in &[IPTABLES_PATH, IP6TABLES_PATH] {
-        // Iterate through line backwards so that rule numbers don't change as we remove them.
-        for line in run(
-            program,
-            &["--wait", "5", "-n", "-L", "INPUT", "--line-numbers"],
-        )
-        .await?
-        .into_iter()
-        .rev()
-        {
-            if matches_comment(&line, comment) {
-                let rule_number = line.trim_start().split(' ').next().unwrap();
-                run(program, &["--wait", "5", "-D", "INPUT", rule_number]).await?;
-            }
+        // Deletion takes the first identical rule, even across repeated starts.
+        let (drops, others): (Vec<_>, Vec<_>) = list_rules(program)
+            .await?
+            .into_iter()
+            .filter(|rule| matches_comment(rule, comments))
+            .partition(|rule| rule.windows(2).any(|pair| pair == ["-j", "DROP"]));
+        for rule in drops.into_iter().chain(others) {
+            delete_rule(program, &rule).await?;
         }
     }
     Ok(())
 }
 
-fn matches_comment(line: &str, expected: &str) -> bool {
-    let Some((_, tail)) = line.split_once("/*") else {
-        return false;
+async fn list_rules(program: &str) -> std::io::Result<Vec<Vec<String>>> {
+    parse_rules(
+        program,
+        &run(program, &["--wait", "5", "-S", "INPUT"]).await?,
+    )
+}
+
+async fn delete_rule(program: &str, rule: &[String]) -> std::io::Result<()> {
+    let mut args = vec!["--wait", "5", "-D", "INPUT"];
+    args.extend(rule.iter().map(String::as_str));
+    let output = execute(program, &args).await?;
+    if output.status.success() {
+        log_stderr(&output.stderr, true);
+        return Ok(());
+    }
+
+    let still_present = match list_rules(program).await {
+        Ok(rules) => rules.iter().any(|candidate| candidate == rule),
+        Err(error) => {
+            log_stderr(&output.stderr, false);
+            return Err(error);
+        }
     };
-    let Some((comment, _)) = tail.split_once("*/") else {
-        return false;
-    };
-    let comment = comment.trim();
-    comment == expected || (expected == "tobaru-rs" && comment.starts_with("tobaru-rs@"))
+    if !still_present {
+        return Ok(());
+    }
+
+    log_stderr(&output.stderr, false);
+    Err(command_error(program, output.status))
+}
+
+fn parse_rules(program: &str, output: &str) -> std::io::Result<Vec<Vec<String>>> {
+    let mut rules = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    let mut chars = output.chars().peekable();
+    while chars.peek().is_some() || !args.is_empty() {
+        let ch = chars.next().unwrap_or('\n');
+        if ch == '\n' {
+            if args
+                .get(..2)
+                .is_some_and(|prefix| prefix == ["-A", "INPUT"])
+            {
+                rules.push(args.split_off(2));
+            }
+            args.clear();
+        } else if ch == '"'
+            && !matches!(
+                args.last().map(String::as_str),
+                Some("-j" | "-g" | "-i" | "-o")
+            )
+        {
+            let start = chars.clone();
+            let invalid = || {
+                let preview: String = std::iter::once(ch).chain(start.clone()).take(40).collect();
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{program}: invalid quoted iptables argument: {}",
+                        preview.escape_debug()
+                    ),
+                )
+            };
+            let mut value = String::new();
+            loop {
+                match chars.next().ok_or_else(invalid)? {
+                    '"' => break,
+                    '\\' => value.push(chars.next().ok_or_else(invalid)?),
+                    c => value.push(c),
+                }
+            }
+            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                return Err(invalid());
+            }
+            args.push(value);
+        } else if !ch.is_whitespace() {
+            let mut value = String::from(ch);
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                value.push(c);
+            }
+            args.push(value);
+        }
+    }
+    Ok(rules)
+}
+
+fn matches_comment(rule: &[String], expected: Option<&HashSet<String>>) -> bool {
+    rule.windows(4).any(|args| {
+        if args[0] != "-m" || args[1] != "comment" || args[2] != "--comment" {
+            return false;
+        }
+        let comment = &args[3];
+        match expected {
+            Some(comments) => comments.contains(comment),
+            None => {
+                comment == "tobaru-rs"
+                    || comment
+                        .strip_prefix("tobaru-rs@")
+                        .is_some_and(|address| address.parse::<SocketAddr>().is_ok())
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -228,7 +325,7 @@ mod tests {
             ("::192.0.2.123/122", None),
             ("::1/128", None),
         ] {
-            let mask = IpMask::try_from(input).unwrap();
+            let mask = input.parse::<IpMask>().unwrap();
             let actual = ipv4_mask(&mask).map(|(addr, prefix)| format!("{addr}/{prefix}"));
             assert_eq!(actual.as_deref(), expected, "{input}");
         }
@@ -245,7 +342,7 @@ mod tests {
         ] {
             for prefix in 0..=128 {
                 let input = format!("{address}/{prefix}");
-                let mask = IpMask::try_from(input.as_str()).unwrap();
+                let mask = input.parse::<IpMask>().unwrap();
                 let ipv6_bits = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
                 for peer in [
                     0,
@@ -269,14 +366,114 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_parses_listing() {
+        let parse_rule = |line: &str| parse_rules("iptables", line).unwrap().pop();
+        let rule = parse_rule(
+            r#"-A INPUT -m comment --comment "tobaru-rs@[::]:8080" -m string --string "a\"b\\c\'d e" -j DROP"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule,
+            [
+                "-m",
+                "comment",
+                "--comment",
+                "tobaru-rs@[::]:8080",
+                "-m",
+                "string",
+                "--string",
+                "a\"b\\c'd e",
+                "-j",
+                "DROP",
+            ]
+        );
+        assert_eq!(
+            parse_rule("-A INPUT -m comment --comment tobaru-rs -j DROP").unwrap(),
+            ["-m", "comment", "--comment", "tobaru-rs", "-j", "DROP"]
+        );
+        assert_eq!(
+            parse_rule("-A INPUT -j foreign-chain\\").unwrap(),
+            ["-j", "foreign-chain\\"]
+        );
+        assert_eq!(parse_rule("-P INPUT ACCEPT"), None);
+        assert_eq!(parse_rule("comment\" -j ACCEPT"), None);
+        assert_eq!(parse_rule("-A INPUT2 -j DROP"), None);
+        assert!(parse_rules(
+            "iptables",
+            r#"-A INPUT -m comment --comment "eth0 -j ACCEPT"#
+        )
+        .is_err());
+        assert!(parse_rules("iptables", r#"-A INPUT -m comment --comment "eth0"x"#).is_err());
+    }
+
+    #[test]
+    fn cleanup_limits_malformed_argument_preview() {
+        let input = format!("-A INPUT --comment \"{}tail", "é".repeat(39));
+        let error = parse_rules("ip6tables", &input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"ip6tables: invalid quoted iptables argument: \"{}"#,
+                "é".repeat(39)
+            )
+        );
+    }
+
+    #[test]
     fn cleanup_matches_complete_rule_ownership() {
-        let line = "1 DROP tcp /* tobaru-rs@127.0.0.1:8080 */";
-        assert!(matches_comment(line, "tobaru-rs@127.0.0.1:8080"));
-        assert!(matches_comment(line, "tobaru-rs"));
-        assert!(!matches_comment(line, "tobaru-rs@127.0.0.1:80"));
+        let rule = |comment: &str| {
+            vec![
+                "-j".to_string(),
+                "DROP".to_string(),
+                "-m".to_string(),
+                "comment".to_string(),
+                "--comment".to_string(),
+                comment.to_string(),
+            ]
+        };
+        let configured = HashSet::from(["tobaru-rs@127.0.0.1:8080".to_owned()]);
+        for invalid in [
+            "--comment tobaru-rs",
+            "-m string --comment tobaru-rs",
+            "-m comment -x --comment tobaru-rs",
+        ] {
+            let args = invalid
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(!matches_comment(&args, None));
+        }
+        let ipv4 = rule("tobaru-rs@127.0.0.1:8080");
+        assert!(matches_comment(&ipv4, Some(&configured)));
+        assert!(matches_comment(&ipv4, None));
         assert!(!matches_comment(
-            "1 DROP /* unrelated-tobaru-rs */",
-            "tobaru-rs"
+            &rule("tobaru-rs@127.0.0.1:80"),
+            Some(&configured)
+        ));
+        let with_earlier_string = ["-m", "string", "--string", "--comment"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(ipv4.clone())
+            .collect::<Vec<_>>();
+        assert!(matches_comment(&with_earlier_string, None));
+        assert!(matches_comment(&rule("tobaru-rs@[::]:8080"), None));
+        assert!(matches_comment(&rule("tobaru-rs"), None));
+        assert!(!matches_comment(&rule("tobaru-rs"), Some(&configured)));
+        for comment in [
+            "unrelated-tobaru-rs",
+            "tobaru-rsx@127.0.0.1:8080",
+            "tobaru-rs@",
+            "tobaru-rs@localhost:8080",
+            "tobaru-rs@127.0.0.1:8080-extra",
+        ] {
+            assert!(!matches_comment(&rule(comment), None), "{comment}");
+        }
+        assert!(!matches_comment(
+            &[
+                "--string".to_string(),
+                "tobaru-rs@127.0.0.1:8080".to_string()
+            ],
+            None
         ));
     }
 
@@ -284,6 +481,10 @@ mod tests {
     async fn command_failures_are_errors_not_panics() {
         assert!(run("/does/not/exist", &[]).await.is_err());
         assert!(run("/bin/sh", &["-c", "exit 1"]).await.is_err());
-        assert_eq!(run("/bin/sh", &["-c", "printf ok"]).await.unwrap(), ["ok"]);
+        assert_eq!(run("/bin/sh", &["-c", "printf ok"]).await.unwrap(), "ok");
+        assert_eq!(
+            run("/bin/sh", &["-c", "printf '\\377'"]).await.unwrap(),
+            "\u{fffd}"
+        );
     }
 }

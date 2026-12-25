@@ -32,7 +32,9 @@ The `address`, `addresses`, and `location` field names are accepted as aliases f
 `replacement_path` replaces the selected route's mount prefix, preserving the
 remaining path and query. For example, a `/api/` route with `replacement_path: /v1/`
 maps `/api/users?active=1` to `/v1/users?active=1`. It does not decode or normalize
-path segments.
+path segments. Tobaru reverses this mapping for backend `Location` paths that
+match the replacement prefix on a path boundary. A redirect such as
+`//other.example/x` names a host and stays unchanged, even with `replacement_path: /`.
 
 Backend reuse is local to a client connection and the selected HTTP action.
 Changing Host/header rules to select another action opens a different backend
@@ -74,19 +76,22 @@ http_action:
   response_id_header_name: string  # Add a unique request ID header
 ```
 
+`response_id_header_name` cannot be `Content-Type` (case-insensitive).
+
 ## serve-directory
 
-Serves static files from a directory. MIME types are automatically detected.
+Serves static files from a directory. MIME types are automatically detected unless
+`response_headers` sets `Content-Type` (case-insensitive), which is sent instead.
 
 Missing files and directory indexes return 404. By default the response body is
 empty. Setting `not_found_content` supplies a plain-text body and
 `Content-Type: text/plain`; HEAD returns the same headers without a body.
 File `response_headers` do not apply to 404 responses, but the response ID header
 is retained. `tobaru static` sets `not_found_content` to `Not Found`.
-When `not_found_content` is set, `response_id_header_name` cannot be `Content-Type`
-(case-insensitive). HTTP/2 preflight also checks the generated 404 headers,
-including the response ID, against HTTP/2 field restrictions and the configured
-header-list limit.
+`response_id_header_name` cannot be `Content-Type` (case-insensitive) on
+`serve-directory` or `serve-message`. When `not_found_content` is set, HTTP/2
+preflight also checks the generated 404 headers, including the response ID,
+against HTTP/2 field restrictions and the configured header-list limit.
 
 After route selection, the query is removed and the file path is percent-decoded.
 Decoded parent-directory segments and NUL bytes are rejected; names such as
@@ -107,7 +112,7 @@ http_action:
 
 ## close
 
-Immediately closes the connection.
+Closes HTTP/1 without a response. On HTTP/2 it resets the stream. See [unanswered streams](/http/http2/#unanswered-streams).
 
 ```yaml
 http_action:

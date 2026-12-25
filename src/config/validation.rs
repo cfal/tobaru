@@ -8,7 +8,7 @@ impl HttpProtocols {
         let Some(tls) = tls else {
             return Ok(protocols);
         };
-        if matches!(tls.alpn_protocols, NoneOrSome::Unspecified) {
+        if protocols.explicit && matches!(tls.alpn_protocols, NoneOrSome::Unspecified) {
             let mut alpn = Vec::new();
             if protocols.http2 {
                 alpn.push(AlpnValue::Specified("h2".into()));
@@ -23,14 +23,15 @@ impl HttpProtocols {
             return Err(std::io::Error::other("HTTP/2-only TLS requires ALPN h2"));
         }
         for value in tls.alpn_protocols.iter() {
-            let enabled = match value {
-                AlpnValue::Specified(name) if name == "h2" => protocols.http2,
-                // Custom ALPN and wildcard/no-ALPN fallbacks retain H1 semantics.
-                _ => protocols.http1,
-            };
-            if !enabled {
+            if matches!(value, AlpnValue::Specified(name) if name == "h2") {
+                if !protocols.http2 {
+                    return Err(std::io::Error::other(
+                        "server_tls.alpn_protocols lists h2, but http_protocols does not enable http2",
+                    ));
+                }
+            } else if !protocols.http1 {
                 return Err(std::io::Error::other(
-                    "server_tls.alpn_protocols permits a protocol disabled by http_protocols",
+                    "server_tls.alpn_protocols permits HTTP/1, but http_protocols does not enable http1",
                 ));
             }
         }
@@ -87,6 +88,14 @@ fn local_response_headers(
     Ok(())
 }
 
+fn local_response_id_header(name: &str) -> Result<(), String> {
+    non_framing_header(name)?;
+    if name.eq_ignore_ascii_case("content-type") {
+        return Err(format!("HTTP header is managed by the server: {name}"));
+    }
+    Ok(())
+}
+
 impl HttpHeaderPatch {
     fn validate(&self) -> Result<(), String> {
         headers(&self.default_headers)?;
@@ -99,14 +108,9 @@ impl HttpHeaderPatch {
 }
 
 impl HttpServeDirectoryConfig {
-    pub(crate) fn validate_not_found(&self) -> Result<(), String> {
-        if self.not_found_content.is_some() {
-            if let Some(name) = &self.response_id_header_name {
-                non_framing_header(name)?;
-                if name.eq_ignore_ascii_case("content-type") {
-                    return Err(format!("HTTP header is managed by the server: {name}"));
-                }
-            }
+    pub(crate) fn validate_response_id_header(&self) -> Result<(), String> {
+        if let Some(name) = &self.response_id_header_name {
+            local_response_id_header(name)?;
         }
         Ok(())
     }
@@ -114,8 +118,8 @@ impl HttpServeDirectoryConfig {
 
 impl HttpPathAction {
     pub(super) fn validate(&self) -> Result<(), String> {
-        let id_names = match self {
-            Self::CloseConnection => return Ok(()),
+        match self {
+            Self::CloseConnection => {}
             Self::ServeMessage(config) => {
                 if !(200..600).contains(&config.status_code) {
                     return Err(
@@ -127,12 +131,13 @@ impl HttpPathAction {
                     header_value(message)?;
                 }
                 local_response_headers(&config.response_headers)?;
-                [None, config.response_id_header_name.as_deref()]
+                if let Some(name) = config.response_id_header_name.as_deref() {
+                    local_response_id_header(name)?;
+                }
             }
             Self::ServeDirectory(config) => {
-                config.validate_not_found()?;
+                config.validate_response_id_header()?;
                 local_response_headers(&config.response_headers)?;
-                [None, config.response_id_header_name.as_deref()]
             }
             Self::Forward(config) => {
                 if let Some(path) = &config.replacement_path {
@@ -146,14 +151,16 @@ impl HttpPathAction {
                 {
                     patch.validate()?;
                 }
-                [
+                for name in [
                     config.request_id_header_name.as_deref(),
                     config.response_id_header_name.as_deref(),
                 ]
+                .into_iter()
+                .flatten()
+                {
+                    non_framing_header(name)?;
+                }
             }
-        };
-        for name in id_names.into_iter().flatten() {
-            non_framing_header(name)?;
         }
         Ok(())
     }
@@ -173,7 +180,8 @@ mod tests {
             config.http_protocols,
             HttpProtocols {
                 http1: true,
-                http2: true
+                http2: false,
+                explicit: false
             }
         );
         assert_eq!(config.http2.max_concurrent_streams.get(), 64);
@@ -225,19 +233,41 @@ mod tests {
             (json!(["http2", "http1"]), true, true),
         ] {
             let protocols: HttpProtocols = serde_json::from_value(value).unwrap();
-            assert_eq!(protocols, HttpProtocols { http1, http2 });
+            assert_eq!(
+                protocols,
+                HttpProtocols {
+                    http1,
+                    http2,
+                    explicit: true
+                }
+            );
             assert_eq!(HttpProtocols::resolve(protocols, None).unwrap(), protocols);
         }
     }
 
     #[test]
     fn http_tls_derives_alpn_only_when_unspecified() {
+        let mut tls: ServerTlsConfig = serde_json::from_value(json!({})).unwrap();
+        HttpProtocols::resolve(HttpProtocols::default(), Some(&mut tls)).unwrap();
+        assert!(matches!(tls.alpn_protocols, NoneOrSome::Unspecified));
+        let mut tls: ServerTlsConfig =
+            serde_json::from_value(json!({"alpn_protocols":["h2"]})).unwrap();
+        assert!(
+            HttpProtocols::resolve(HttpProtocols::default(), Some(&mut tls))
+                .unwrap_err()
+                .to_string()
+                .contains("lists h2, but http_protocols does not enable http2")
+        );
         for (http1, http2, expected) in [
             (true, true, vec!["h2", "http/1.1", "none"]),
             (true, false, vec!["http/1.1", "none"]),
             (false, true, vec!["h2"]),
         ] {
-            let protocols = HttpProtocols { http1, http2 };
+            let protocols = HttpProtocols {
+                http1,
+                http2,
+                explicit: true,
+            };
             let mut tls: ServerTlsConfig = serde_json::from_value(json!({})).unwrap();
             assert_eq!(
                 HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap(),
@@ -254,18 +284,32 @@ mod tests {
                 .collect();
             assert_eq!(names, expected);
         }
-        for alpn in [
-            json!([]),
-            json!(null),
-            json!(["legacy-http", "none"]),
-            json!(["any", "none"]),
-            json!(["http/1.1"]),
+        let protocols = serde_json::from_value(json!(["http2"])).unwrap();
+        let mut tls: ServerTlsConfig =
+            serde_json::from_value(json!({"alpn_protocols":["h2"]})).unwrap();
+        HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
+        assert_eq!(
+            tls.alpn_protocols.into_vec(),
+            vec![AlpnValue::Specified("h2".into())]
+        );
+        for protocols in [
+            HttpProtocols::default(),
+            HttpProtocols::BOTH,
+            serde_json::from_value(json!(["http1"])).unwrap(),
         ] {
-            let mut tls: ServerTlsConfig =
-                serde_json::from_value(json!({"alpn_protocols":alpn})).unwrap();
-            let before = tls.alpn_protocols.clone().into_vec();
-            HttpProtocols::resolve(HttpProtocols::default(), Some(&mut tls)).unwrap();
-            assert_eq!(tls.alpn_protocols.into_vec(), before);
+            for alpn in [
+                json!([]),
+                json!(null),
+                json!(["legacy-http", "none"]),
+                json!(["any", "none"]),
+                json!(["http/1.1"]),
+            ] {
+                let mut tls: ServerTlsConfig =
+                    serde_json::from_value(json!({"alpn_protocols":alpn})).unwrap();
+                let before = tls.alpn_protocols.clone().into_vec();
+                HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
+                assert_eq!(tls.alpn_protocols.into_vec(), before);
+            }
         }
     }
 
@@ -324,32 +368,47 @@ mod tests {
     }
 
     #[test]
-    fn directory_not_found_content_reserves_content_type_for_serde() {
-        for name in ["content-type", "Content-Type", "CONTENT-TYPE"] {
-            for content in [Some("Not Found"), Some(""), None] {
+    fn local_actions_reserve_content_type_for_response_id() {
+        for name in [
+            "content-type",
+            "Content-Type",
+            "CONTENT-TYPE",
+            "cOnTeNt-TyPe",
+        ] {
+            for content in [None, Some("Not Found"), Some("")] {
                 let result = serde_json::from_value::<HttpPathAction>(json!({
                     "type":"serve-directory", "path":".",
                     "not_found_content":content, "response_id_header_name":name
                 }));
-                if content.is_some() {
-                    assert!(result.is_err(), "{name}, {content:?}");
-                    assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("managed by the server"));
-                } else {
-                    assert!(result.is_ok());
-                }
+                assert!(result.is_err(), "{name}, {content:?}");
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("managed by the server"));
             }
+            let result = serde_json::from_value::<HttpPathAction>(json!({
+                "type":"serve-message", "status_code":200, "response_id_header_name":name
+            }));
+            assert!(result.is_err(), "{name}");
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("managed by the server"));
             assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"serve-directory", "path":".", "response_id_header_name":name
+                "type":"forward", "location":"localhost:80", "response_id_header_name":name
             }))
             .is_ok());
+        }
+        for action in [
+            json!({"type":"serve-message", "status_code":200, "response_id_header_name":"x-request-id"}),
+            json!({"type":"serve-directory", "path":".", "response_id_header_name":"x-request-id"}),
+        ] {
+            assert!(serde_json::from_value::<HttpPathAction>(action).is_ok());
         }
     }
 
     #[test]
-    fn directory_not_found_content_reserves_content_type_for_typed_configs() {
+    fn directory_typed_configs_reserve_content_type_for_response_id() {
         for name in [
             "content-type",
             "Content-Type",
@@ -365,11 +424,15 @@ mod tests {
                         response_id_header_name: Some(name.into()),
                     });
                 let result = crate::tcp::TargetHttpActionData::try_from(config);
-                assert_eq!(
-                    result.is_err(),
-                    content.is_some() && name.eq_ignore_ascii_case("content-type"),
-                    "{name}, {content:?}"
-                );
+                if name.eq_ignore_ascii_case("content-type") {
+                    assert!(result
+                        .err()
+                        .expect("content-type id header rejected")
+                        .to_string()
+                        .contains("managed by the server"));
+                } else {
+                    assert!(result.is_ok(), "{name}, {content:?}");
+                }
             }
         }
     }

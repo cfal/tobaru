@@ -12,10 +12,10 @@ impl IpMask {
     }
 }
 
-impl TryFrom<&str> for IpMask {
-    type Error = std::io::Error;
+impl std::str::FromStr for IpMask {
+    type Err = std::io::Error;
 
-    fn try_from(mask_str: &str) -> std::io::Result<Self> {
+    fn from_str(mask_str: &str) -> std::io::Result<Self> {
         if mask_str == "all" {
             return Ok(IpMask::all());
         }
@@ -100,7 +100,7 @@ impl<'de> Deserialize<'de> for IpMask {
     {
         let mask_str = String::deserialize(deserializer)?;
 
-        let mask = mask_str.as_str().try_into().map_err(|_| {
+        let mask = mask_str.parse().map_err(|_| {
             serde::de::Error::invalid_value(
                 serde::de::Unexpected::Other("invalid ip mask"),
                 &"invalid ip mask",
@@ -136,7 +136,7 @@ mod tests {
             ("all", "::", 0),
         ] {
             for IpMask(address, prefix) in [
-                IpMask::try_from(input).unwrap(),
+                input.parse::<IpMask>().unwrap(),
                 serde_json::from_value(serde_json::json!(input)).unwrap(),
                 serde_yaml::from_str(input).unwrap(),
             ] {
@@ -146,7 +146,7 @@ mod tests {
                     "{input}"
                 );
                 assert_eq!(prefix, expected_prefix, "{input}");
-                let round_trip = IpMask::try_from(format!("{address}/{prefix}").as_str()).unwrap();
+                let round_trip = format!("{address}/{prefix}").parse::<IpMask>().unwrap();
                 assert_eq!((round_trip.0, round_trip.1), (address, prefix));
             }
         }
@@ -156,7 +156,7 @@ mod tests {
     fn every_prefix_clears_only_host_bits_and_can_be_inserted() {
         for prefix in 0..=128 {
             let input = format!("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/{prefix}");
-            let IpMask(address, stored_prefix) = IpMask::try_from(input.as_str()).unwrap();
+            let IpMask(address, stored_prefix) = input.parse::<IpMask>().unwrap();
             let expected = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
             assert_eq!(address, Ipv6Addr::from(expected), "{input}");
             assert_eq!(stored_prefix, prefix);
@@ -166,7 +166,7 @@ mod tests {
         }
         for prefix in 0..=32 {
             let input = format!("255.255.255.255/{prefix}");
-            let IpMask(address, stored_prefix) = IpMask::try_from(input.as_str()).unwrap();
+            let IpMask(address, stored_prefix) = input.parse::<IpMask>().unwrap();
             let expected = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
             assert_eq!(
                 address,
@@ -187,7 +187,7 @@ mod tests {
     fn ipv4_prefixes_are_validated_before_mapping() {
         for prefix in ["33", "128", "4294967200", "4294967295", "4294967296"] {
             let input = format!("127.0.0.1/{prefix}");
-            assert!(IpMask::try_from(input.as_str()).is_err(), "{input}");
+            assert!(input.parse::<IpMask>().is_err(), "{input}");
             assert!(serde_json::from_value::<IpMask>(serde_json::json!(input)).is_err());
         }
         for (input, expected) in [
@@ -200,9 +200,9 @@ mod tests {
             ("::1/0", 0),
             ("::1/128", 128),
         ] {
-            assert_eq!(IpMask::try_from(input).unwrap().1, expected, "{input}");
+            assert_eq!(input.parse::<IpMask>().unwrap().1, expected, "{input}");
         }
-        assert!(IpMask::try_from("::1/129").is_err());
+        assert!("::1/129".parse::<IpMask>().is_err());
     }
 
     #[test]
@@ -213,7 +213,7 @@ mod tests {
             ("127.0.0.1/0", "203.0.113.42", true),
             ("127.0.0.1/0", "::1", false),
         ] {
-            let IpMask(address, prefix) = IpMask::try_from(input).unwrap();
+            let IpMask(address, prefix) = input.parse::<IpMask>().unwrap();
             let mut table = IpLookupTable::new();
             table.insert(address, prefix, ());
             let peer = peer

@@ -83,13 +83,20 @@ impl ConfigWatcher {
     fn refresh(&mut self, config_paths: &[String]) -> io::Result<()> {
         let mut paths = HashSet::new();
         for config_path in config_paths {
-            let path = std::path::absolute(config_path)?;
-            let parent = std::fs::canonicalize(path.parent().unwrap_or(Path::new("/")))?;
+            let with_path = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot watch config file {config_path}: {error}"),
+                )
+            };
+            let path = std::path::absolute(config_path).map_err(with_path)?;
+            let parent = std::fs::canonicalize(path.parent().unwrap_or(Path::new("/")))
+                .map_err(with_path)?;
             let name = path
                 .file_name()
-                .ok_or_else(|| io::Error::other("Invalid config path"))?;
+                .ok_or_else(|| with_path(io::Error::other("Invalid config path")))?;
             paths.insert(parent.join(name));
-            paths.insert(std::fs::canonicalize(&path)?);
+            paths.insert(std::fs::canonicalize(&path).map_err(with_path)?);
         }
         let parents: HashSet<_> = paths
             .iter()
@@ -227,10 +234,7 @@ fn firewall_addresses(configs: &[ServerConfig]) -> HashSet<SocketAddr> {
 }
 
 async fn clear_rules(addresses: &HashSet<SocketAddr>) -> io::Result<()> {
-    for address in addresses {
-        iptables_util::clear_matching_iptables(*address).await?;
-    }
-    Ok(())
+    iptables_util::clear_matching_iptables(addresses).await
 }
 
 pub async fn run_standalone(config: ServerConfig, dry_run: bool) -> io::Result<()> {

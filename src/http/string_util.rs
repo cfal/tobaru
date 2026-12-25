@@ -1,8 +1,8 @@
 use super::header_map::HeaderMap;
 use super::http_parser::ParsedHttpData;
 
-pub(super) fn log_path(path: &str) -> impl std::fmt::Display + '_ {
-    path.split('?').next().unwrap().escape_debug()
+pub(super) fn log_path(path: &str) -> impl Iterator<Item = char> + '_ {
+    path.split('?').next().unwrap().escape_debug().take(256)
 }
 
 pub fn create_message(data: &ParsedHttpData) -> String {
@@ -75,6 +75,10 @@ fn replace_path_prefix(request_path: &str, base_path: &str, new_base_path: &str)
 
 #[test]
 fn logged_paths_exclude_queries_and_escape_control_characters() {
+    assert_eq!(
+        log_path(&"a".repeat(1024)).collect::<String>(),
+        "a".repeat(256)
+    );
     for (path, expected) in [
         ("/download?token=secret&x=1", "/download"),
         ("/a%3Fb?key=secret", "/a%3Fb"),
@@ -82,7 +86,7 @@ fn logged_paths_exclude_queries_and_escape_control_characters() {
         ("/a\u{85}\u{2028}", "/a\\u{85}\\u{2028}"),
         ("/plain", "/plain"),
     ] {
-        assert_eq!(log_path(path).to_string(), expected);
+        assert_eq!(log_path(path).collect::<String>(), expected);
     }
 }
 

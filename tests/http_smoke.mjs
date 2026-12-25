@@ -41,6 +41,10 @@ backend.on('connection', socket => {
   socket.on('close', () => sockets.delete(socket));
 });
 
+// Separates log entries even when a reset lets the kernel reuse a source port.
+let nextClient = 2;
+const logAddress = () => `127.0.0.${nextClient++}`;
+
 async function listen(server) {
   server.listen(0, '0.0.0.0');
   await once(server, 'listening', { signal });
@@ -61,7 +65,7 @@ async function waitForLog(message) {
 }
 
 async function assertAcceptRecovery(configPath, config) {
-  const reservation = net.createServer();
+  const reservation = net.createServer(socket => socket.destroy());
   const port = await listen(reservation);
   await close(reservation);
   writeFileSync(configPath, JSON.stringify([{ ...config, address: `0.0.0.0:${port}` }]));
@@ -133,13 +137,13 @@ function request(port, method, path, body) {
   });
 }
 
-const reservation = net.createServer();
+const reservation = net.createServer(socket => socket.destroy());
 try {
   const backendPort = await listen(backend);
   const port = await listen(reservation);
   await close(reservation);
   const config = [{ address: `0.0.0.0:${port}`, transport: 'tcp', target: {
-    allowlist: '127.0.0.1/32',
+    allowlist: '127.0.0.0/8',
     default_http_action: { type: 'forward', location: `127.0.0.1:${backendPort}` },
   } }];
   const configPath = join(directory, 'config.json');
@@ -197,6 +201,49 @@ try {
   assert.equal((wire.match(/HTTP\/1\.1 200/g) ?? []).length, 2);
   assert.equal((wire.match(/working/g) ?? []).length, 2);
   assert.equal(connections, 2, 'Each frontend connection owns its backend');
+
+  const idle = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  await once(idle, 'connect', { signal });
+  const idleClient = `${idle.localAddress}:${idle.localPort}`;
+  idle.end();
+  await once(idle, 'close', { signal });
+  const reset = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  await once(reset, 'connect', { signal });
+  const resetClient = `${reset.localAddress}:${reset.localPort}`;
+  reset.resetAndDestroy();
+  await once(reset, 'close', { signal });
+  const interrupted = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  await once(interrupted, 'connect', { signal });
+  const interruptedClient = `${interrupted.localAddress}:${interrupted.localPort}`;
+  interrupted.write('GET /interrupted HTTP/1.1\r\nHost: ex');
+  interrupted.resetAndDestroy();
+  await once(interrupted, 'close', { signal });
+  const invalid = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  await once(invalid, 'connect', { signal });
+  const invalidClient = `${invalid.localAddress}:${invalid.localPort}`;
+  invalid.end('bad-start?secret-query-value\r\nHost: secret-header-value\r\n\r\n');
+  await once(invalid, 'close', { signal });
+  const legacy = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  await once(legacy, 'connect', { signal });
+  const legacyClient = `${legacy.localAddress}:${legacy.localPort}`;
+  legacy.end('GET /ten?secret-query-value HTTP/1.0\r\n\r\n');
+  await once(legacy, 'close', { signal });
+  const longPath = '/' + 'a'.repeat(255);
+  await request(port, 'GET', longPath + 'hidden-tail?secret-query-value');
+  await waitForLog(longPath);
+  const entries = logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line));
+  assert.equal(entries.filter(line => line.includes(idleClient)).length, 0);
+  assert.equal(entries.filter(line => line.includes(resetClient)).length, 0);
+  const interruptedLines = entries.filter(line => line.includes(interruptedClient));
+  assert.equal(interruptedLines.length, 1);
+  assert.match(interruptedLines[0], / INFO .* GET \/interrupted \[no answer: .*reset/i);
+  const legacyLines = entries.filter(line => line.includes(legacyClient));
+  assert.equal(legacyLines.length, 1);
+  assert(legacyLines[0].includes(`[http] ${legacyClient} GET /ten [no answer: Not a http/1.1 request]`), legacyLines[0]);
+  const malformed = entries.filter(line => line.includes(invalidClient));
+  assert.equal(malformed.length, 1);
+  assert(malformed[0].includes(`[http] ${invalidClient} - - [no answer: Not a http/1.1 request]`));
+  assert.doesNotMatch(logs, / ERROR |hidden-tail|secret-query-value|secret-header-value/);
 
   const failurePath = join(directory, 'invalid.json');
   const assertFailure = args => {

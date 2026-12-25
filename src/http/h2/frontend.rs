@@ -1,5 +1,4 @@
 use super::exchange;
-use crate::http::message::Respond;
 use crate::http::{bridge, header_map::HeaderMap, message, Outcome, Request, Session};
 use http::{HeaderName, HeaderValue};
 
@@ -10,12 +9,7 @@ impl Session<'_> {
     ) -> std::io::Result<Outcome> {
         self.close_target().await;
         if request.data.headers().websocket_upgrade() {
-            crate::util::write_all(
-                &mut self.stream,
-                b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-            return Ok(Outcome::Close);
+            return Err(message::invalid("Unsupported upgrade to HTTP/2 backend"));
         }
         let close = request.data.headers().connection_close();
         // http::Uri drops fragments; never change the target after routing.
@@ -73,24 +67,8 @@ impl Session<'_> {
             &mut response,
             framing != bridge::Framing::Empty,
         )
-        .await;
-        let result = match result {
-            Ok(complete) => complete,
-            Err(error) => {
-                if !response.final_sent() {
-                    response.early_final();
-                    let _ = message::progress(
-                        self.h2.config.body_progress_timeout_secs.get(),
-                        response.head(
-                            http::Response::builder().status(502).body(()).unwrap(),
-                            true,
-                        ),
-                    )
-                    .await;
-                }
-                return Err(error);
-            }
-        };
+        .await?;
+        self.access.outcome = "forward".into();
         self.reader = Some(source.reader);
         Ok(if close || !result || !response.reusable() {
             Outcome::Close

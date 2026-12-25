@@ -130,10 +130,10 @@ async fn assert_retired(stream: &mut (impl AsyncRead + Unpin)) {
     }
 }
 
-struct Files(PathBuf);
+pub(crate) struct Files(pub(crate) PathBuf);
 
 impl Files {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = PathBuf::from(std::env::var_os("HOME").unwrap())
             .join("tmp")
@@ -533,7 +533,7 @@ async fn directory_not_found_content_preserves_head_and_keepalive_framing() {
                     );
                     client.write_all(request.as_bytes()).await.unwrap();
                     let response = head(&mut client).await;
-                    assert!(response.starts_with("HTTP/1.1 404\r\n"));
+                    assert!(response.starts_with("HTTP/1.1 404 \r\n"));
                     assert_eq!(values(&response, "content-type"), ["text/plain"]);
                     assert_eq!(
                         values(&response, "content-length"),
@@ -561,7 +561,7 @@ async fn local_response_refactoring_preserves_empty_and_missing_wire_output() {
     checked(async {
         let (mut client, task) = session(message(""), Trie::new(), None);
         client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
-        assert_eq!(rest(&mut client).await, b"HTTP/1.1 200\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n0\r\n\r\n");
+        assert_eq!(rest(&mut client).await, b"HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n0\r\n\r\n");
         task.finish().await;
 
         let files = Files::new();
@@ -574,9 +574,95 @@ async fn local_response_refactoring_preserves_empty_and_missing_wire_output() {
                 let response = head(&mut client).await;
                 let id = values(&response, "x-id")[0];
                 assert!(id.ends_with(&format!("#{index}")));
-                assert_eq!(response, format!("HTTP/1.1 404\r\ncontent-length: 0\r\nconnection: {connection}\r\nx-id: {id}\r\n\r\n"));
+                assert_eq!(response, format!("HTTP/1.1 404 \r\ncontent-length: 0\r\nconnection: {connection}\r\nx-id: {id}\r\n\r\n"));
             }
             assert!(rest(&mut client).await.is_empty());
+            task.finish().await;
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn directory_content_type_header_is_single_configured_or_guessed() {
+    checked(async {
+        let files = Files::new();
+        std::fs::write(files.0.join("page.html"), "hello").unwrap();
+        for (headers, expected_type) in [
+            (json!({"Content-Type": "application/x-configured"}), "application/x-configured"),
+            (json!({"cOnTeNt-TyPe": "text/x-mixed"}), "text/x-mixed"),
+            (json!({"CONTENT-TYPE": "text/x-upper"}), "text/x-upper"),
+            (json!({"content-type": "text/x-lower"}), "text/x-lower"),
+            (json!({"x-file": "yes"}), "text/html"),
+            (json!({}), "text/html"),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let default = action(json!({
+                    "type": "serve-directory",
+                    "path": files.0,
+                    "response_headers": headers,
+                }));
+                let (mut client, task) = session(default, Trie::new(), None);
+                client.write_all(format!("{method} /page.html HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let response = head(&mut client).await;
+                assert!(response.starts_with("HTTP/1.1 200 \r\n"), "{method}: {response}");
+                assert_eq!(values(&response, "content-type"), [expected_type], "{method}: {response}");
+                let body = rest(&mut client).await;
+                if method == "GET" {
+                    assert_eq!(body, b"5\r\nhello\r\n0\r\n\r\n");
+                } else {
+                    assert!(body.is_empty());
+                }
+                task.finish().await;
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn local_status_lines_end_with_space_before_reason() {
+    checked(async {
+        let (mut client, task) = session(
+            action(json!({"type": "serve-message", "status_code": 200})),
+            Trie::new(),
+            None,
+        );
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        assert_eq!(rest(&mut client).await, b"HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n0\r\n\r\n");
+        task.finish().await;
+
+        for (status_message, expected_status_line) in [
+            (None, "HTTP/1.1 204 "),
+            (Some(""), "HTTP/1.1 204 "),
+            (Some("No Content Here"), "HTTP/1.1 204 No Content Here"),
+        ] {
+            let (mut client, task) = session(
+                action(json!({"type": "serve-message", "status_code": 204, "status_message": status_message})),
+                Trie::new(),
+                None,
+            );
+            client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert_eq!(head(&mut client).await, format!("{expected_status_line}\r\nconnection: close\r\n\r\n"));
+            task.finish().await;
+        }
+
+        let files = Files::new();
+        std::fs::write(files.0.join("page.html"), "hello").unwrap();
+        let default = action(json!({"type": "serve-directory", "path": files.0}));
+        let (mut client, task) = session(default, Trie::new(), None);
+        client.write_all(b"GET /page.html HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        assert_eq!(head(&mut client).await, "HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n");
+        assert_eq!(rest(&mut client).await, b"5\r\nhello\r\n0\r\n\r\n");
+        task.finish().await;
+
+        for (content, expected_head, expected_body) in [
+            (None, "HTTP/1.1 404 \r\ncontent-length: 0\r\nconnection: close\r\n\r\n", &b""[..]),
+            (Some("missing"), "HTTP/1.1 404 \r\ncontent-length: 7\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n", &b"missing"[..]),
+        ] {
+            let default = action(json!({"type": "serve-directory", "path": files.0, "not_found_content": content}));
+            let (mut client, task) = session(default, Trie::new(), None);
+            client.write_all(b"GET /missing HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert_eq!(head(&mut client).await, expected_head);
+            assert_eq!(rest(&mut client).await, expected_body);
             task.finish().await;
         }
     }).await;
@@ -756,6 +842,26 @@ async fn duplicate_fields_and_mixed_case_patches_survive_forwarding() {
         let response = head(&mut client).await;
         assert_eq!(values(&response, "set-cookie"), ["a=1", "a=2"]);
         assert!(rest(&mut client).await.is_empty());
+        task.finish().await;
+        (&mut upstream.0).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn backend_two_content_type_fields_reach_http1_client_in_order() {
+    checked(async {
+        let (listener, address) = backend().await;
+        let mut upstream = Task(tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            head(&mut stream).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        }));
+        let (mut client, task) = session(forward(address), Trie::new(), None);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        let response = head(&mut client).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(values(&response, "content-type"), ["text/plain", "application/json"]);
+        assert_eq!(rest(&mut client).await, b"{}");
         task.finish().await;
         (&mut upstream.0).await.unwrap();
     }).await;
@@ -1339,9 +1445,10 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
             let paths = Trie::new();
             let address = "127.0.0.1:12345".parse().unwrap();
             let mut session = super::Session {
+                access: Default::default(),
                 h2: super::h2::Context::testing(),
                 tls: false,
-                stream: Box::new(frontend), reader: Some(super::line_reader::LineReader::new()),
+                stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
                 cached_target: Some(super::CachedTarget { action: &default, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
                 addr: &address, tcp_nodelay: true, tcp_keepalive: None, timeouts: crate::config::HttpTimeouts::default(),
             };
@@ -1455,8 +1562,7 @@ async fn frontend_eof_releases_the_cached_backend_without_another_request() {
         head(&mut client).await;
         client.shutdown().await.unwrap();
         assert!(rest(&mut client).await.is_empty());
-        let error = (&mut task.0).await.unwrap().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        (&mut task.0).await.unwrap().unwrap();
         (&mut upstream.0).await.unwrap();
     })
     .await;
@@ -1577,4 +1683,194 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
             }
         }
     }).await;
+}
+
+fn shutdown_target(
+    root: PathBuf,
+    addr: std::net::SocketAddr,
+    stall_addr: std::net::SocketAddr,
+) -> crate::tcp::HttpTargetData {
+    let mut paths = Trie::new();
+    paths.insert("/timeout".into(), vec![route(forward(stall_addr))]);
+    paths.insert(
+        "/ok/".into(),
+        vec![route(action(json!({"type":"serve-directory","path":root})))],
+    );
+    let mut keyed = route(message("secret"));
+    keyed
+        .required_request_headers
+        .insert("x-key".into(), HttpValueMatch::Single("secret".into()));
+    paths.insert("/private".into(), vec![keyed]);
+    let mut host = route(message("secret"));
+    host.required_request_headers.insert(
+        "host".into(),
+        HttpValueMatch::Hostnames(vec!["example.test".into()]),
+    );
+    paths.insert("/host".into(), vec![host]);
+    paths.insert("/h1".into(), vec![route(forward(addr))]);
+    paths.insert(
+        "/h2".into(),
+        vec![route(action(
+            json!({"type":"forward","location":addr.to_string(),"upstream_protocol":"http2"}),
+        ))],
+    );
+    crate::tcp::HttpTargetData {
+        http_protocols: Default::default(),
+        http2: Default::default(),
+        h2_admission: crate::http::h2::Admission::new(Default::default(), None),
+        path_configs: paths,
+        default_http_action: action(json!("close")),
+        http_timeouts: crate::config::HttpTimeouts {
+            response_header_timeout_secs: std::num::NonZeroU64::new(1),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn unanswered_requests_share_tcp_and_tls_shutdown() {
+    use crate::async_stream::AsyncStream;
+    use crate::rustls_util::{
+        create_client_config_with_cert, create_server_config, load_certs, load_private_key,
+    };
+    use std::sync::Arc;
+    let matrix = async {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = identity.cert.pem().into_bytes();
+        let key = identity.signing_key.serialize_pem().into_bytes();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            create_server_config(
+                load_certs(&cert).unwrap(),
+                &load_private_key(&key).unwrap(),
+                vec![],
+                &[],
+                &[],
+            )
+            .unwrap(),
+        ));
+        let connector = tokio_rustls::TlsConnector::from(
+            create_client_config_with_cert(false, None, vec![], true, vec![]).unwrap(),
+        );
+        let (dead, addr) = backend().await;
+        drop(dead);
+        let (_stalled, stall_addr) = backend().await;
+        let files = Files::new();
+        std::fs::write(files.0.join("test"), b"ok").unwrap();
+        let check = async |tls: bool, later: bool, upload: bool| {
+            let (listener, frontend) = backend().await;
+            let (partial, partial_addr) = backend().await;
+            let mut baseline = None;
+            for path in [
+                "/unknown",
+                "/private",
+                "/h1",
+                "/h2",
+                "/h2/upgrade",
+                "/host",
+                "/malformed",
+                "/timeout",
+                "/partial",
+            ] {
+                let (client, server) =
+                    tokio::join!(tokio::net::TcpStream::connect(frontend), listener.accept());
+                let (server, peer) = server.unwrap();
+                let acceptor = acceptor.clone();
+                let root = files.0.clone();
+                let mut task = Task(tokio::spawn(async move {
+                    let stream: Box<dyn AsyncStream> = if tls {
+                        Box::new(acceptor.accept(server).await.unwrap())
+                    } else {
+                        Box::new(server)
+                    };
+                    let mut http = shutdown_target(root, addr, stall_addr);
+                    http.path_configs
+                        .insert("/partial".into(), vec![route(forward(partial_addr))]);
+                    super::handle_http_stream_with_tls(true, None, &http, stream, &peer, None, tls)
+                        .await
+                }));
+                let client = client.unwrap();
+                let mut client: Box<dyn AsyncStream> = if tls {
+                    Box::new(
+                        connector
+                            .connect(
+                                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                                client,
+                            )
+                            .await
+                            .unwrap(),
+                    )
+                } else {
+                    Box::new(client)
+                };
+                if later {
+                    client
+                        .write_all(b"HEAD /ok/test HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                        .await
+                        .unwrap();
+                    client.flush().await.unwrap();
+                    assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+                }
+                let host = if path == "/host" {
+                    "example.test."
+                } else {
+                    "example.test"
+                };
+                let (method, headers) = match path {
+                    "/malformed" => ("POST", "bad header\r\n"),
+                    "/h2/upgrade" => ("GET", "Connection: Upgrade\r\nUpgrade: websocket\r\n"),
+                    _ => ("POST", "X-Key: a\r\nX-Key: b\r\n"),
+                };
+                let length = if upload { 32768 } else { 0 };
+                let mut request=format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {length}\r\n\r\n"
+                ).into_bytes();
+                if upload {
+                    request.extend([b'x'; 32768]);
+                }
+                client.write_all(&request).await.unwrap();
+                client.flush().await.unwrap();
+                if path == "/partial" {
+                    let (mut upstream, _) = partial.accept().await.unwrap();
+                    head(&mut upstream).await;
+                    upstream.read_exact(&mut vec![0; length]).await.unwrap();
+                    upstream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
+                        .await
+                        .unwrap();
+                    drop(upstream);
+                    assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+                    assert_eq!(client.read_u8().await.unwrap(), b'x');
+                    let end = client.read(&mut [0; 1]).await.map_err(|e| e.kind());
+                    if tls {
+                        assert!(end.is_err(), "unexpected close_notify");
+                    } else {
+                        assert!(!matches!(end, Ok(1)));
+                    }
+                    assert!((&mut task.0).await.unwrap().is_err());
+                    continue;
+                }
+                let result = client.read(&mut [0; 1]).await.map_err(|e| e.kind());
+                assert_eq!(
+                    result,
+                    *baseline.get_or_insert(result),
+                    "{tls} {later} {upload} {path}"
+                );
+                assert_eq!(result, Ok(0), "{tls} {later} {upload} {path}");
+                let result = (&mut task.0).await.unwrap();
+                assert_eq!(result.is_ok(), path == "/unknown", "{path} {result:?}");
+            }
+        };
+        let mut cases = Vec::new();
+        for tls in [false, true] {
+            for later in [false, true] {
+                for upload in [false, true] {
+                    cases.push(check(tls, later, upload));
+                }
+            }
+        }
+        futures::future::join_all(cases).await;
+    };
+    tokio::time::timeout(Duration::from_secs(60), matrix)
+        .await
+        .unwrap();
 }

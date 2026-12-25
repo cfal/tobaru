@@ -20,7 +20,7 @@ fn raw_target(address: SocketAddr) -> Arc<TargetData> {
         tcp_keepalive: None,
         action_data: TargetActionData::Raw {
             location_data: vec![TargetLocationData {
-                location: Location::Address(address.to_string().as_str().try_into().unwrap()),
+                location: Location::Address(address.to_string().parse().unwrap()),
                 tls_connector: None,
                 tunnel: None,
             }],
@@ -284,7 +284,7 @@ async fn check_idle_http_fallback(with_raw: bool) {
     let mut routes = RoutingTable::default();
     routes
         .insert_non_tls(
-            &[IpMask::try_from("127.0.0.1/32").unwrap()],
+            &["127.0.0.1/32".parse::<IpMask>().unwrap()],
             protocol_tests::target(HttpProtocols::default()),
         )
         .unwrap();
@@ -652,4 +652,76 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
     assert!(timeout(Duration::from_millis(10), raw_backend.accept())
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
+    timeout(Duration::from_secs(5), async {
+        let config = crate::rustls_util::create_client_config_with_cert(
+            false,
+            None,
+            vec![b"h2".to_vec()],
+            true,
+            vec![],
+        )
+        .unwrap();
+        let mut tls = rustls::ClientConnection::new(
+            config,
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        tls.write_tls(&mut hello).unwrap();
+        let mut initial_wire = hello;
+        initial_wire.extend_from_slice(b"sent together with ClientHello");
+
+        let (backend, address) = listener().await;
+        let (mut client, server, peer) = pair().await;
+        let mut routes = RoutingTable::default();
+        let names = serde_json::from_value(serde_json::json!("localhost")).unwrap();
+        routes.insert_tls(&names, Arc::new(tls_target(address)));
+
+        client.write_all(&initial_wire).await.unwrap();
+        let proxy = process_tls_stream(
+            server,
+            &peer,
+            Ipv6Addr::LOCALHOST,
+            routes.ip_targets(Ipv6Addr::LOCALHOST),
+            &routes,
+        );
+
+        let upstream = async {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            let mut initial = vec![0; initial_wire.len()];
+            stream.read_exact(&mut initial).await.unwrap();
+            assert_eq!(initial, initial_wire);
+
+            stream.write_all(b"first-reply").await.unwrap();
+            let mut later = vec![0; b"later bytes".len()];
+            stream.read_exact(&mut later).await.unwrap();
+            assert_eq!(later, b"later bytes");
+            stream.write_all(b"second-reply").await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut extra = Vec::new();
+            stream.read_to_end(&mut extra).await.unwrap();
+            assert!(extra.is_empty());
+        };
+        let downstream = async {
+            let mut reply = [0; 12];
+            client.read_exact(&mut reply[..11]).await.unwrap();
+            assert_eq!(&reply[..11], b"first-reply");
+            client.write_all(b"later bytes").await.unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"second-reply");
+            client.shutdown().await.unwrap();
+            let mut extra = Vec::new();
+            client.read_to_end(&mut extra).await.unwrap();
+            assert!(extra.is_empty());
+        };
+        let (result, (), ()) = tokio::join!(proxy, upstream, downstream);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
 }

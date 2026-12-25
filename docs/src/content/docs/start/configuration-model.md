@@ -2,7 +2,7 @@
 title: Configuration model
 ---
 
-A configuration file is a YAML array containing one or more entries. Each entry can be:
+A configuration file contains a YAML array of entries. Each entry can be:
 
 - **Server Config** -- defines a listener with one or more forwarding targets
 - **IP Group** -- defines a reusable named set of IP ranges
@@ -26,21 +26,25 @@ See [reverse tunnels](/config/reverse-tunnels/) for tunnel roles and routing.
     - 10.0.0.0/8
 ```
 
-Multiple config files can be passed on the command line and are merged together. This is useful for separating IP group definitions from server definitions.
+Tobaru combines the configuration files you pass on the command line.
+An empty YAML document or one that parses as `null` contributes no entries.
+For example, you can keep an empty file for optional listeners alongside
+your main configuration.
 
 Ordinary **Server Config** entries require `address` and `target` or `targets`.
-Their `transport` defaults to `tcp`; set it explicitly for clarity or use `udp` for datagrams. Each
+Omitting `transport` selects `tcp`. If present, it must be `tcp` or `udp`. Each
 target requires an `allowlist`. A TCP target chooses either raw forwarding through
 `location`/`locations`, or HTTP handling with a required `default_http_action`
 and optional `http_paths`. Do not combine raw and HTTP actions in one target.
 
-The optional target-level `protocol` selects `raw` or `http` explicitly. Without
-it, `default_http_action` selects HTTP; `http_paths` alone is not sufficient.
-Mixed raw and HTTP fields are not rejected: inferred HTTP ignores target-level
-raw locations, while raw locations with `http_paths` but no `default_http_action`
-forward raw bytes and ignore the path rules. Do not rely on those ignored rules
-for access control. Explicit `protocol: http` requires a default HTTP action but
-still does not reject unknown raw fields.
+Explicit `protocol: raw` or `protocol: http` selects the protocol. Otherwise,
+either `default_http_action` or `http_paths` selects HTTP. HTTP requires
+`default_http_action`. Put backend locations inside a `forward` action.
+A raw target cannot contain HTTP settings.
+
+Unknown, misplaced and repeated keys fail validation. Use only one spelling
+of each setting, including aliases such as `target` and `targets`. Header names
+are case-insensitive. Expand YAML merge keys (`<<`) before loading the file.
 
 Relative certificate, key, UNIX socket, and static directory paths resolve from
 the process working directory, not from the configuration file's directory.

@@ -13,7 +13,7 @@ pub(crate) use exchange::Context;
 use super::{
     local,
     message::{self, invalid, io_error, progress, Respond, SendBody},
-    routing,
+    routing, Access,
 };
 use crate::async_stream::AsyncStream;
 use crate::config::Http2Config;
@@ -21,7 +21,10 @@ use crate::tcp::{HttpTargetData, TargetActionData, TargetData, TargetHttpActionD
 use body::{H2Body, H2Response};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Semaphore};
@@ -127,6 +130,28 @@ pub(crate) fn validate_config(http: &HttpTargetData) -> std::io::Result<()> {
     Ok(())
 }
 
+fn h2_error(error: h2::Error) -> std::io::Error {
+    // Display includes peer-supplied GOAWAY debug data.
+    if let Some(reason) = error.reason() {
+        let event = if error.is_reset() {
+            "stream reset"
+        } else {
+            "connection closed"
+        };
+        let direction = if error.is_remote() {
+            "by peer"
+        } else {
+            "locally"
+        };
+        return std::io::Error::other(format!("HTTP/2 {event} {direction}: {reason:?}"));
+    }
+    if error.is_io() {
+        error.into_io().unwrap()
+    } else {
+        io_error(error)
+    }
+}
+
 pub(crate) async fn handle(
     stream: Box<dyn AsyncStream>,
     addr: std::net::SocketAddr,
@@ -141,7 +166,7 @@ pub(crate) async fn handle(
         .connections
         .clone()
         .try_acquire_owned()
-        .map_err(io_error)?;
+        .map_err(|_| std::io::Error::other("max_connections reached"))?;
     let config = http.http2;
     let context = Arc::new(Context::new(
         addr,
@@ -154,7 +179,7 @@ pub(crate) async fn handle(
         .http_timeouts
         .request_header_timeout_secs
         .resolve(Some(config.header_timeout_secs));
-    let io = io::TimedIo::new(
+    let mut io = io::TimedIo::new(
         stream,
         initial.unwrap_or_default(),
         true,
@@ -163,27 +188,42 @@ pub(crate) async fn handle(
         config.max_concurrent_streams.get() as usize,
     );
     let mut watchdog = io.watchdog();
-    let handshake = progress(config.connect_timeout_secs.get(), async {
-        h2::server::Builder::new()
-            .max_concurrent_streams(config.max_concurrent_streams.get())
-            .max_header_list_size(config.max_header_list_size.get())
-            .initial_window_size(65535)
-            .initial_connection_window_size(1024 * 1024)
-            .max_send_buffer_size(16384)
-            .max_concurrent_reset_streams(64)
-            .max_pending_accept_reset_streams(64)
-            .reset_stream_duration(Duration::from_secs(1))
-            .handshake(io)
-            .await
-            .map_err(io_error)
-    });
-    let mut connection = tokio::select! {
-        result = handshake => result?,
-        error = &mut watchdog => return Err(error),
-        _ = retired(&mut reload) => return Ok(()),
+    let mut connection = {
+        let handshake = progress(config.connect_timeout_secs.get(), async {
+            h2::server::Builder::new()
+                .max_concurrent_streams(config.max_concurrent_streams.get())
+                .max_header_list_size(config.max_header_list_size.get())
+                .initial_window_size(65535)
+                .initial_connection_window_size(1024 * 1024)
+                .max_send_buffer_size(16384)
+                .max_concurrent_reset_streams(64)
+                .max_pending_accept_reset_streams(64)
+                .reset_stream_duration(Duration::from_secs(1))
+                .handshake(&mut io)
+                .await
+                .map_err(h2_error)
+        });
+        let result = tokio::select! {
+            result = handshake => result,
+            error = &mut watchdog => Err(error),
+            _ = retired(&mut reload) => return Ok(()),
+        };
+        match result {
+            Ok(connection) => connection,
+            Err(_) => {
+                // Consumes the result to release the handshake borrow before inspecting io.
+                let error = result.err().unwrap();
+                if io.awaiting_first_byte() && crate::tcp::idle_end(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        }
     };
     let mut tasks = JoinSet::new();
-    let (close_tx, mut close_rx) = tokio::sync::mpsc::channel(1);
+    let answered = Arc::new(AtomicBool::new(false));
+    let mut admitted = 0;
+    let limit = config.max_concurrent_streams.get();
     let idle_timeout = http.http_timeouts.keepalive_idle_timeout_secs;
     let idle_wait = || {
         crate::tokio_util::with_timeout(
@@ -197,40 +237,55 @@ pub(crate) async fn handle(
     let mut draining = false;
     let mut deadline = tokio::time::Instant::now();
     let result = loop {
+        let unanswered =
+            !draining && admitted != 0 && tasks.is_empty() && !answered.load(Ordering::Acquire);
         tokio::select! {
             biased;
             error = &mut watchdog => break Err(error),
-            _ = retired(&mut reload), if !draining => {
-                draining = true;
-                deadline = tokio::time::Instant::now() + Duration::from_secs(config.drain_timeout_secs.get());
-                connection.graceful_shutdown();
-            }
-            Some(()) = close_rx.recv() => { connection.abrupt_shutdown(h2::Reason::NO_ERROR); break Ok(()); }
+            _ = retired(&mut reload), if !draining => {}
             _ = tokio::time::sleep_until(deadline), if draining => { connection.abrupt_shutdown(h2::Reason::CANCEL); break Ok(()); }
-            _ = &mut idle, if tasks.is_empty() && !draining => {
-                draining = true;
-                deadline = tokio::time::Instant::now() + Duration::from_secs(config.drain_timeout_secs.get());
-                connection.graceful_shutdown();
-            }
+            _ = &mut idle, if tasks.is_empty() && !draining => {}
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Err(error) = result { log::warn!("[h2] stream task failed: {error}"); }
+                if let Err(error) = result { log::error!("[h2] stream task failed: {error}"); }
                 idle.set(idle_wait());
+                continue;
             }
-            next = connection.accept() => match next {
+            // Refused requests cannot postpone GOAWAY after the budget is spent.
+            next = connection.accept(), if !unanswered || admitted < limit => match next {
                 Some(Ok((request, mut response))) => {
-                    if draining || tasks.len() >= config.max_concurrent_streams.get() as usize {
+                    let pending = !answered.load(Ordering::Acquire);
+                    if draining || tasks.len() >= limit as usize || (pending && admitted == limit) {
+                        if log::log_enabled!(log::Level::Debug) {
+                            let mut access = Access::default();
+                            access.identify(request.method().as_str(), request.uri().path());
+                            access.write(&addr, log::Level::Debug, "refused stream");
+                        }
                         response.send_reset(h2::Reason::REFUSED_STREAM);
                         continue;
                     }
-                    let context = context.clone();
-                    let target = target.clone();
-                    let close = close_tx.clone();
-                    tasks.spawn(async move { serve_stream(request, response, context, target, close).await; });
+                    if pending { admitted += 1; }
+                    spawn_stream(&mut tasks, request, response, context.clone(), target.clone(), answered.clone());
+                    continue;
                 }
-                Some(Err(error)) => break Err(io_error(error)),
+                Some(Err(error)) => break Err(h2_error(error)),
                 None => break Ok(()),
-            }
+            },
+            // Gives already queued requests priority over closing after a miss.
+            _ = std::future::ready(()), if unanswered => {}
         }
+        draining = true;
+        deadline =
+            tokio::time::Instant::now() + Duration::from_secs(config.drain_timeout_secs.get());
+        connection.graceful_shutdown();
+    };
+    drop(connection);
+    let result = match (result, io.incomplete_frame()) {
+        (Ok(()), true) if !draining => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Incomplete HTTP/2 frame or header block",
+        )),
+        (Err(error), false) if tasks.is_empty() && crate::tcp::idle_end(&error) => Ok(()),
+        (result, _) => result,
     };
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -238,34 +293,66 @@ pub(crate) async fn handle(
     result
 }
 
-async fn serve_stream(
+fn spawn_stream(
+    tasks: &mut JoinSet<()>,
     request: Request<h2::RecvStream>,
     response: h2::server::SendResponse<Bytes>,
     context: Arc<Context>,
     target: Arc<TargetData>,
-    close: tokio::sync::mpsc::Sender<()>,
+    answered: Arc<AtomicBool>,
+) {
+    let mut access = Access::default();
+    access.identify(request.method().as_str(), request.uri().path());
+    let stream_log = StreamLog {
+        access,
+        addr: context.addr,
+        response: H2Response::new(response, answered),
+        result: None,
+    };
+    tasks.spawn(serve_stream(request, stream_log, context, target));
+}
+
+// Owns the log before spawn because the task may be aborted before its first poll.
+struct StreamLog {
+    access: Access,
+    addr: std::net::SocketAddr,
+    response: H2Response,
+    result: Option<std::io::Result<()>>,
+}
+
+impl Drop for StreamLog {
+    fn drop(&mut self) {
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err(std::io::ErrorKind::ConnectionAborted.into()));
+        self.access.finish(
+            &self.addr,
+            result.is_err() && self.response.started(),
+            result.as_ref().err(),
+        );
+    }
+}
+
+async fn serve_stream(
+    request: Request<h2::RecvStream>,
+    mut stream_log: StreamLog,
+    context: Arc<Context>,
+    target: Arc<TargetData>,
 ) {
     let stream_id = request.body().stream_id();
     let (parts, body) = request.into_parts();
     let mut request = Request::from_parts(parts, ());
-    let mut response = H2Response::new(response);
-    let monitor = response.clone();
+    let mut response = stream_log.response.clone();
     let limit = context.config.max_header_list_size.get() as usize;
-    if request.method() == http::Method::CONNECT {
-        let _ = response
-            .head(Response::builder().status(501).body(()).unwrap(), true)
-            .await;
-        return;
-    }
     if let Err(error) = message::normalize_request(&mut request, limit) {
-        log::debug!("[h2] invalid request: {error}");
-        let _ = response
-            .head(Response::builder().status(400).body(()).unwrap(), true)
-            .await;
+        stream_log.result = Some(Err(error));
+        response.reset(h2::Reason::PROTOCOL_ERROR);
         return;
     }
     let has_body = !body.is_end_stream();
     let mut body = H2Body::new(body);
+    let access = &mut stream_log.access;
     let operation = async {
         let TargetActionData::Http(http) = &target.action_data else {
             unreachable!()
@@ -289,9 +376,11 @@ async fn serve_stream(
         let request_id = format!("{:x}#{}", rand::random::<u64>(), stream_id.as_u32());
         match action {
             TargetHttpActionData::CloseConnection => {
-                let _ = close.try_send(());
+                access.outcome = "close".into();
+                response.reset(h2::Reason::INTERNAL_ERROR);
             }
             TargetHttpActionData::Forward { .. } => {
+                access.outcome = "forward".into();
                 exchange::forward(
                     &context,
                     exchange::Plan {
@@ -314,23 +403,18 @@ async fn serve_stream(
                     &request_id,
                     &mut response,
                     context.config,
+                    access,
                 )
                 .await?
             }
         }
         Ok::<_, std::io::Error>(())
     };
-    let result = tokio::select! { biased; result = monitor.cancelled() => result, result = operation => result };
-    if let Err(error) = result {
-        log::debug!("[h2] stream {}: {}", stream_id.as_u32(), error);
-        if !response.final_sent() {
-            let _ = response
-                .head(Response::builder().status(502).body(()).unwrap(), true)
-                .await;
-        } else {
-            response.reset(h2::Reason::INTERNAL_ERROR);
-        }
+    let result = tokio::select! { biased; result = stream_log.response.cancelled() => result, result = operation => result };
+    if result.is_err() {
+        response.reset(h2::Reason::INTERNAL_ERROR);
     }
+    stream_log.result = Some(result);
 }
 
 async fn local_response(
@@ -340,8 +424,15 @@ async fn local_response(
     id: &str,
     output: &mut H2Response,
     config: Http2Config,
+    access: &mut Access,
 ) -> std::io::Result<()> {
     if message::expect_continue(request.headers())? {
+        access.outcome = if matches!(action, TargetHttpActionData::ServeMessage { .. }) {
+            "serve message: expectation failed"
+        } else {
+            "serve file: expectation failed"
+        }
+        .into();
         return output
             .head(Response::builder().status(417).body(()).unwrap(), true)
             .await;
@@ -353,16 +444,19 @@ async fn local_response(
             response_headers,
             response_id_header_name,
             ..
-        } => (
-            local_head(
-                *status_code,
-                response_headers,
-                response_id_header_name.as_deref(),
-                id,
-            )?,
-            None,
-            content.as_bytes(),
-        ),
+        } => {
+            access.outcome = format!("serve message: {status_code}").into();
+            (
+                local_head(
+                    *status_code,
+                    response_headers,
+                    response_id_header_name.as_deref(),
+                    id,
+                )?,
+                None,
+                content.as_bytes(),
+            )
+        }
         TargetHttpActionData::ServeDirectory {
             path,
             not_found_content,
@@ -370,6 +464,7 @@ async fn local_response(
             response_id_header_name,
         } => {
             if request.method() != http::Method::GET && request.method() != http::Method::HEAD {
+                access.outcome = "serve file: method not implemented".into();
                 return output
                     .head(
                         local_head(
@@ -390,8 +485,14 @@ async fn local_response(
             let selected = local::resolve_file(path, &requested).await;
             let file = match selected {
                 Ok(path) if tokio::fs::metadata(&path).await?.is_file() => Some(path),
-                Ok(_) => None,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(_) => {
+                    access.outcome = "serve file: invalid, not a file".into();
+                    None
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    access.outcome = "serve file: not found".into();
+                    None
+                }
                 Err(error) => return Err(error),
             };
             if let Some(file) = file {
@@ -401,14 +502,10 @@ async fn local_response(
                     response_id_header_name.as_deref(),
                     id,
                 )?;
+                let mime = mime_guess::from_path(&file).first_or_octet_stream();
+                access.outcome = format!("serve file: {}", mime.essence_str()).into();
                 if !response.headers().contains_key("content-type") {
-                    message::set(
-                        response.headers_mut(),
-                        "content-type",
-                        mime_guess::from_path(&file)
-                            .first_or_octet_stream()
-                            .essence_str(),
-                    )?;
+                    message::set(response.headers_mut(), "content-type", mime.essence_str())?;
                 }
                 (response, Some(tokio::fs::File::open(file).await?), &b""[..])
             } else {
