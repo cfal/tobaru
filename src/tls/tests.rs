@@ -2,7 +2,6 @@
 
 use super::*;
 
-use crate::config::process_fingerprints;
 use crate::test_util::identity;
 use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
