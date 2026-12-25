@@ -87,7 +87,6 @@ If you filter logs with `RUST_LOG`, update your filters for these messages.
 | iptables messages | `tobaru::iptables_util` | `tobaru::firewall` |
 | `Failed to set tcp_nodelay on target stream: ...` | `tobaru::tcp` | `tobaru::backend` |
 | `Failed to set tcp_keepalive on target stream: ...` | `tobaru::tcp` | `tobaru::backend` |
-| `HTTP target on ... has disabled http_timeouts: ...` | `tobaru::tcp` | `tobaru::http::target` |
 
 ## HTTP/2 interoperability
 

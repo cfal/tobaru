@@ -229,6 +229,7 @@ impl std::fmt::Display for BackendFailure {
 
 impl std::error::Error for BackendFailure {}
 
+/// Names the backend in the error if the connection fails.
 pub(crate) async fn connect_named(
     addr: &std::net::SocketAddr,
     backend: &Backend,
@@ -239,6 +240,7 @@ pub(crate) async fn connect_named(
         .io)
 }
 
+/// Returns the plain error so callers can name the backend outside their own deadline.
 pub(crate) async fn connect(
     addr: &std::net::SocketAddr,
     backend: &Backend,
@@ -309,15 +311,16 @@ pub(crate) mod tests {
         tcp_keepalive: None,
     };
 
-    #[test]
-    fn prepared_backends_use_the_target_socket_options() {
-        use crate::config::TcpAction;
-        use crate::http::target::{Action, HttpTarget};
+    pub(crate) struct SocketCase {
+        settings: serde_json::Value,
+        nodelay: bool,
+        keepalive: Option<(u64, u64)>,
+    }
+
+    pub(crate) fn socket_cases() -> impl Iterator<Item = SocketCase> {
         use serde_json::json;
 
-        let tunnels = crate::tunnel::Registry::default();
-        let forward = json!({"type": "forward", "location": "127.0.0.1:80"});
-        for (settings, nodelay, keepalive) in [
+        [
             (json!({}), true, Some((120, 30))),
             (
                 json!({"tcp_nodelay": false, "tcp_keepalive": true}),
@@ -334,55 +337,49 @@ pub(crate) mod tests {
                 true,
                 Some((77, 19)),
             ),
-        ] {
-            let check = |backend: &Backend| {
-                assert_eq!(backend.options.tcp_nodelay, nodelay);
-                assert_eq!(
-                    backend
-                        .options
-                        .tcp_keepalive
-                        .map(|k| (k.idle_secs, k.interval_secs)),
-                    keepalive
-                );
+        ]
+        .into_iter()
+        .map(|(settings, nodelay, keepalive)| SocketCase {
+            settings,
+            nodelay,
+            keepalive,
+        })
+    }
+
+    impl SocketCase {
+        pub(crate) fn target(&self, mut config: serde_json::Value) -> TcpTargetConfig {
+            config["allowlist"] = "127.0.0.1/32".into();
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(self.settings.as_object().unwrap().clone());
+            serde_json::from_value(config).unwrap()
+        }
+
+        pub(crate) fn check(&self, backend: &Backend) {
+            assert_eq!(backend.options.tcp_nodelay, self.nodelay);
+            assert_eq!(
+                backend
+                    .options
+                    .tcp_keepalive
+                    .map(|k| (k.idle_secs, k.interval_secs)),
+                self.keepalive
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_backends_use_the_target_socket_options() {
+        let tunnels = crate::tunnel::Registry::default();
+        for case in socket_cases() {
+            let target = case.target(serde_json::json!({"location": "127.0.0.1:80"}));
+            let options = BackendOptions::from(&target);
+            let crate::config::TcpAction::Raw(raw) = target.action else {
+                unreachable!()
             };
-            for mut config in [
-                json!({"location": "127.0.0.1:80"}),
-                json!({"default_http_action": forward, "http_paths": {"/route/": {"http_action": forward}}}),
-            ] {
-                config["allowlist"] = json!("127.0.0.1/32");
-                config
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(settings.as_object().unwrap().clone());
-                let target: TcpTargetConfig = serde_json::from_value(config).unwrap();
-                let options = BackendOptions::from(&target);
-                match target.action {
-                    TcpAction::Raw(raw) => {
-                        let backends =
-                            Backend::prepare_all(raw.locations, None, options, &tunnels).unwrap();
-                        check(backends.next());
-                    }
-                    TcpAction::Http(config) => {
-                        let (_generation, retired) = tokio::sync::watch::channel(());
-                        let http = HttpTarget::prepare(
-                            *config,
-                            None,
-                            "127.0.0.1:0".parse().unwrap(),
-                            options,
-                            &tunnels,
-                            retired,
-                        )
-                        .unwrap();
-                        let route = &http.path_configs.get("/route/").unwrap()[0];
-                        for action in [&http.default_http_action, &route.http_action] {
-                            let Action::Forward { destinations, .. } = action else {
-                                unreachable!()
-                            };
-                            check(destinations.next());
-                        }
-                    }
-                }
-            }
+            let destinations =
+                Backend::prepare_all(raw.locations, None, options, &tunnels).unwrap();
+            case.check(destinations.next());
         }
     }
 

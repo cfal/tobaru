@@ -30,7 +30,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
-pub(crate) struct Admission {
+pub(super) struct Admission {
     connections: Arc<Semaphore>,
     backends: Arc<Semaphore>,
     physical_backends: Arc<Semaphore>,
@@ -57,7 +57,7 @@ async fn retired(generation: &mut Option<watch::Receiver<()>>) {
     }
 }
 
-pub(crate) fn validate_config(http: &HttpTarget) -> std::io::Result<()> {
+pub(super) fn validate_config(http: &HttpTarget) -> std::io::Result<()> {
     use radix_trie::TrieCommon;
     for action in std::iter::once(&http.default_http_action).chain(
         http.path_configs

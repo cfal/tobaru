@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct HttpTarget {
     pub(crate) http_protocols: HttpProtocols,
     pub(crate) http2: crate::config::Http2Config,
-    pub(crate) h2_admission: crate::http::h2::Admission,
-    pub(crate) path_configs: Trie<String, Vec<Route>>,
-    pub(crate) default_http_action: Action,
+    pub(super) h2_admission: crate::http::h2::Admission,
+    pub(super) path_configs: Trie<String, Vec<Route>>,
+    pub(super) default_http_action: Action,
     pub(crate) http_timeouts: HttpTimeouts,
 }
 
@@ -98,9 +98,9 @@ impl HttpTarget {
     }
 }
 
-pub(crate) struct Route {
-    pub(crate) required_request_headers: HashMap<String, HttpValueMatch>,
-    pub(crate) http_action: Action,
+pub(super) struct Route {
+    pub(super) required_request_headers: HashMap<String, HttpValueMatch>,
+    pub(super) http_action: Action,
 }
 
 // TODO: preprocess some of these fields, eg status_code/status_message/content into a single
@@ -199,6 +199,41 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_http_backends_use_the_target_socket_options() {
+        use serde_json::json;
+
+        let tunnels = crate::tunnel::Registry::default();
+        let forward = json!({"type": "forward", "location": "127.0.0.1:80"});
+        for case in crate::backend::tests::socket_cases() {
+            let target = case.target(json!({
+                "default_http_action": forward,
+                "http_paths": {"/route/": {"http_action": forward}}
+            }));
+            let options = BackendOptions::from(&target);
+            let crate::config::TcpAction::Http(config) = target.action else {
+                unreachable!()
+            };
+            let (_generation, retired) = tokio::sync::watch::channel(());
+            let http = HttpTarget::prepare(
+                *config,
+                None,
+                "127.0.0.1:0".parse().unwrap(),
+                options,
+                &tunnels,
+                retired,
+            )
+            .unwrap();
+            let route = &http.path_configs.get("/route/").unwrap()[0];
+            for action in [&http.default_http_action, &route.http_action] {
+                let Action::Forward { destinations, .. } = action else {
+                    unreachable!()
+                };
+                case.check(destinations.next());
+            }
+        }
+    }
 
     #[test]
     fn directory_typed_configs_reserve_content_type_for_response_id() {

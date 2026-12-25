@@ -68,3 +68,22 @@ async fn http1_only_target_checks_http2_backend_limits() {
     assert_eq!(error.kind(), std::io::ErrorKind::Other);
     assert_eq!(error.to_string(), "HTTP/2 limits exceed supported bounds");
 }
+
+#[tokio::test]
+async fn http2_backend_rejects_http1_alpn() {
+    let error = prepare(json!({
+        "allowlist": "127.0.0.1/32",
+        "default_http_action": {
+            "type": "forward",
+            "upstream_protocol": "http2",
+            "location": {
+                "address": "127.0.0.1:443",
+                "client_tls": {"alpn_protocols": ["http/1.1"]}
+            }
+        }
+    }))
+    .await
+    .err()
+    .expect("HTTP/1.1 ALPN accepted for HTTP/2 backend");
+    assert_eq!(error.to_string(), "HTTP/2 backend requires ALPN h2 only");
+}

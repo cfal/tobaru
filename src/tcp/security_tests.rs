@@ -621,7 +621,7 @@ enum End {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Backend {
+enum BackendBehavior {
     Refused,
     /// Closes as soon as the first byte of the ClientHello arrives, without reading it.
     ClosesAtOnce,
@@ -632,7 +632,7 @@ enum Backend {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Route {
+enum RoutingMode {
     /// The only target is raw, so the listener reads nothing before it connects.
     Direct,
     /// A TLS target for another name makes the listener inspect the ClientHello.
@@ -644,31 +644,36 @@ enum Route {
 
 const ANSWER: &[u8] = b"answer";
 
-async fn exchange(route: Route, backend: Backend, hello: &[u8], extra: usize) -> (Vec<u8>, End) {
+async fn exchange(
+    route: RoutingMode,
+    backend: BackendBehavior,
+    hello: &[u8],
+    extra: usize,
+) -> (Vec<u8>, End) {
     let refused = closed_port();
     let fallback = closed_port();
     let (listener, address) = listener().await;
     let address = match backend {
-        Backend::Refused => refused.1,
+        BackendBehavior::Refused => refused.1,
         _ => address,
     };
     let (mut client, server, peer) = pair().await;
     let ip = Ipv6Addr::LOCALHOST;
     let proxy = async {
         match route {
-            Route::Direct => {
+            RoutingMode::Direct => {
                 run_stream_action(Box::new(server), &peer, raw_target(address), None).await
             }
-            Route::Inspected | Route::Passthrough => {
+            RoutingMode::Inspected | RoutingMode::Passthrough => {
                 let mut routes = RoutingTable::default();
                 let raw = match route {
-                    Route::Passthrough => fallback.1,
+                    RoutingMode::Passthrough => fallback.1,
                     _ => address,
                 };
                 routes
                     .insert_non_tls(&[IpMask::all()], raw_target(raw))
                     .unwrap();
-                let name = if matches!(route, Route::Passthrough) {
+                let name = if matches!(route, RoutingMode::Passthrough) {
                     "localhost"
                 } else {
                     "other.example"
@@ -680,18 +685,18 @@ async fn exchange(route: Route, backend: Backend, hello: &[u8], extra: usize) ->
         }
     };
     let upstream = async {
-        if !matches!(backend, Backend::Refused) {
+        if !matches!(backend, BackendBehavior::Refused) {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut received = Vec::new();
             match backend {
                 // The rest of the ClientHello stays unread, so the kernel resets the proxy.
-                Backend::ClosesAtOnce => {
+                BackendBehavior::ClosesAtOnce => {
                     stream.read_u8().await.unwrap();
                 }
                 _ => {
                     stream.read_to_end(&mut received).await.unwrap();
                     assert_eq!(received.len(), hello.len() + extra, "{route:?}");
-                    if matches!(backend, Backend::Answers) {
+                    if matches!(backend, BackendBehavior::Answers) {
                         stream.write_all(ANSWER).await.unwrap();
                     }
                 }
@@ -733,8 +738,8 @@ async fn exchange(route: Route, backend: Backend, hello: &[u8], extra: usize) ->
         "{detail}"
     );
     // Only a refused backend is reported as a backend failure, which the accept loop warns about.
-    let refused = matches!(backend, Backend::Refused);
-    let failed = refused || matches!(backend, Backend::ClosesAtOnce);
+    let refused = matches!(backend, BackendBehavior::Refused);
+    let failed = refused || matches!(backend, BackendBehavior::ClosesAtOnce);
     assert_eq!(
         (failure.is_some(), result.is_err()),
         (refused, failed),
@@ -755,17 +760,21 @@ async fn passthrough_and_raw_connections_end_the_same_way() {
     // More than the proxy reads before it knows the route, so bytes are unread when it closes.
     let extra = crate::tls::reader::TLS_BUFFER_MAX_LEN + 32_768;
     let rows: [(_, _, &[u8]); 8] = [
-        (Backend::Refused, 0, &[]),
-        (Backend::Refused, extra, &[]),
-        (Backend::ClosesAtOnce, 0, &[]),
-        (Backend::ClosesAtOnce, extra, &[]),
-        (Backend::Answers, 0, ANSWER),
-        (Backend::Answers, extra, ANSWER),
-        (Backend::ClosesAfterClient, 0, &[]),
-        (Backend::ClosesAfterClient, extra, &[]),
+        (BackendBehavior::Refused, 0, &[]),
+        (BackendBehavior::Refused, extra, &[]),
+        (BackendBehavior::ClosesAtOnce, 0, &[]),
+        (BackendBehavior::ClosesAtOnce, extra, &[]),
+        (BackendBehavior::Answers, 0, ANSWER),
+        (BackendBehavior::Answers, extra, ANSWER),
+        (BackendBehavior::ClosesAfterClient, 0, &[]),
+        (BackendBehavior::ClosesAfterClient, extra, &[]),
     ];
     for (backend, sent, expected) in rows {
-        for route in [Route::Direct, Route::Inspected, Route::Passthrough] {
+        for route in [
+            RoutingMode::Direct,
+            RoutingMode::Inspected,
+            RoutingMode::Passthrough,
+        ] {
             let (received, end) = exchange(route, backend, &hello, sent).await;
             assert_eq!(
                 (received.as_slice(), end),
