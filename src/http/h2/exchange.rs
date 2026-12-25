@@ -147,8 +147,8 @@ pub(super) async fn forward(
     context: &Context,
     plan: Plan<'_>,
     mut request: Request<()>,
-    body: &mut (impl ReceiveBody + ?Sized),
-    output: &mut (impl Respond + ?Sized),
+    body: &mut impl ReceiveBody,
+    output: &mut impl Respond,
     has_body: bool,
 ) -> io::Result<bool> {
     let activity = message::Activity::new(context.config.body_progress_timeout_secs.get());
@@ -393,7 +393,7 @@ async fn response_h2(
     mut response: h2::client::ResponseFuture,
     plan: &Plan<'_>,
     method: &Method,
-    output: &mut (impl Respond + ?Sized),
+    output: &mut impl Respond,
     deadline: &HeaderDeadline,
     policy: &message::BodyPolicy<'_>,
     upload_state: &Upload,

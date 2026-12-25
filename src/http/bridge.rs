@@ -2,7 +2,6 @@ use super::line_reader::LineReader;
 use super::message::{
     self, invalid, io_error, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE,
 };
-use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use std::io;
@@ -126,7 +125,6 @@ impl<R> H1Body<R> {
     }
 }
 
-#[async_trait]
 impl<R: AsyncRead + Unpin + Send> ReceiveBody for H1Body<R> {
     fn watch_upload(&mut self, upload: &mut super::upload::Upload) {
         if !self.done && !self.reader.unparsed_data().is_empty() {
@@ -215,7 +213,6 @@ impl<W> H1Send<W> {
     }
 }
 
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> SendBody for H1Send<W> {
     async fn data(&mut self, data: Bytes) -> io::Result<()> {
         if self.finished {
@@ -326,7 +323,6 @@ impl<W> H1Response<W> {
     }
 }
 
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> Respond for H1Response<W> {
     fn early_final(&mut self) {
         self.close = true;
@@ -363,7 +359,6 @@ impl<W: AsyncWrite + Unpin + Send> Respond for H1Response<W> {
     }
 }
 
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> SendBody for H1Response<W> {
     async fn data(&mut self, data: Bytes) -> io::Result<()> {
         self.body.data(data).await

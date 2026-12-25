@@ -599,7 +599,6 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
         frame: Option<BodyFrame>,
     }
 
-    #[async_trait::async_trait]
     impl ReceiveBody for CompletedAfterFinal {
         fn watch_upload(&mut self, upload: &mut Upload) {
             self.upload = Some(upload.clone());
