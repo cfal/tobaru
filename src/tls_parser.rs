@@ -151,8 +151,8 @@ fn parse_body(mut data: &[u8]) -> io::Result<ParsedClientHello> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::pair;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     fn vector(data: &[u8]) -> Vec<u8> {
         let mut bytes = (data.len() as u16).to_be_bytes().to_vec();
@@ -191,14 +191,7 @@ mod tests {
     }
 
     async fn inspect(wire: &[u8]) -> io::Result<ParsedClientHello> {
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = (
-            std::net::Ipv4Addr::LOCALHOST,
-            listener.local_addr().unwrap().port(),
-        );
-        let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let mut client = client.unwrap();
-        let (mut server, _) = server.unwrap();
+        let (mut client, mut server, _) = pair().await;
         client.write_all(wire).await.unwrap();
         client.shutdown().await.unwrap();
         let mut reader = TlsReader::new();

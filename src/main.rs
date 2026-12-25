@@ -10,6 +10,8 @@ mod lifecycle;
 mod rustls_util;
 mod socket_util;
 mod tcp;
+#[cfg(test)]
+mod test_util;
 mod tls_parser;
 mod tls_reader;
 mod tokio_util;

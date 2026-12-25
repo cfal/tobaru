@@ -2,6 +2,13 @@ use super::*;
 use std::io::ErrorKind;
 use tokio::time::{sleep, Duration};
 
+#[async_trait::async_trait]
+impl crate::async_stream::AsyncStream for tokio::io::DuplexStream {
+    async fn try_shutdown(&mut self) -> std::io::Result<()> {
+        tokio::io::AsyncWriteExt::shutdown(self).await
+    }
+}
+
 fn session<'a>(
     stream: tokio::io::DuplexStream,
     addr: &'a std::net::SocketAddr,

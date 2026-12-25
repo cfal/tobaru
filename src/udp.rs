@@ -257,15 +257,6 @@ fn forward_packet(
     association.try_send(packet)
 }
 
-#[cfg(test)]
-struct TaskDropGuard<T>(tokio::task::JoinHandle<T>);
-#[cfg(test)]
-impl<T> Drop for TaskDropGuard<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn record_task_end(
     associations: &mut HashMap<SocketAddr, Association>,
     ended: &mut EndedQueue,
@@ -472,6 +463,7 @@ async fn run_forward_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::Task;
     use std::net::{Ipv4Addr, Shutdown};
     use tokio::io::Interest;
 
@@ -953,7 +945,7 @@ mod tests {
 
         tokio::time::pause();
         let start = Instant::now();
-        let mut task = TaskDropGuard(tokio::spawn(run_forward_from_target_task(
+        let mut task = Task(tokio::spawn(run_forward_from_target_task(
             forward_socket,
             server_socket,
             client_address,
@@ -1163,7 +1155,7 @@ mod tests {
                     client.local_addr().unwrap().port(),
                 );
                 let (tx, rx) = channel(1);
-                let task = TaskDropGuard(tokio::spawn(run_forward_tasks(
+                let task = Task(tokio::spawn(run_forward_tasks(
                     client_address,
                     server,
                     upstream.to_string().parse().unwrap(),
@@ -1243,11 +1235,7 @@ mod tests {
     async fn spawn_test_server(
         addresses: Vec<NetLocation>,
         max_associations: Option<NonZeroUsize>,
-    ) -> (
-        SocketAddr,
-        oneshot::Sender<()>,
-        TaskDropGuard<std::io::Result<()>>,
-    ) {
+    ) -> (SocketAddr, oneshot::Sender<()>, Task<std::io::Result<()>>) {
         let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server_address = server_socket.local_addr().unwrap();
         let target_data = Arc::new(UdpTargetData {
@@ -1260,7 +1248,7 @@ mod tests {
         let IpMask(addr, masklen) = IpMask::all();
         assert!(lookup_table.insert(addr, masklen, target_data).is_none());
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task = TaskDropGuard(tokio::spawn(run_udp_server(
+        let task = Task(tokio::spawn(run_udp_server(
             server_socket,
             server_address,
             false,
@@ -1472,7 +1460,7 @@ mod tests {
 
             let baseline = Instant::now();
             let last_active = Arc::new(Mutex::new(baseline));
-            let task = TaskDropGuard(tokio::spawn(run_forward_from_target_task(
+            let task = Task(tokio::spawn(run_forward_from_target_task(
                 forward_socket.clone(),
                 server_socket,
                 client_address,
@@ -1513,7 +1501,7 @@ mod tests {
             let baseline = Instant::now();
             let last_active = Arc::new(Mutex::new(baseline));
             let (tx, rx) = channel(8);
-            let task = TaskDropGuard(tokio::spawn(run_forward_to_target_task(
+            let task = Task(tokio::spawn(run_forward_to_target_task(
                 rx,
                 Arc::new(forward_socket),
                 last_active.clone(),
@@ -1557,7 +1545,7 @@ mod tests {
             let baseline = Instant::now();
             let last_active = Arc::new(Mutex::new(baseline));
             let (tx, rx) = channel(4);
-            let task = TaskDropGuard(tokio::spawn(run_forward_to_target_task(
+            let task = Task(tokio::spawn(run_forward_to_target_task(
                 rx,
                 forward_socket,
                 last_active.clone(),

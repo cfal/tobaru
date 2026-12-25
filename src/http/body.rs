@@ -227,7 +227,7 @@ where
 mod tests {
     use super::*;
     use crate::http::header_map::Headers;
-    use crate::http::test_io::{ReadStep, ScriptedIo};
+    use crate::test_util::{ReadStep, ScriptedIo};
     use std::io::ErrorKind;
     use tokio::io::AsyncReadExt;
 

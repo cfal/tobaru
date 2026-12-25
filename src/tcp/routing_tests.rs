@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{NoneOrSome, SniValue};
+use crate::test_util::identity;
 use crate::tls_parser::ParsedClientHello;
 
 fn raw_target() -> Arc<TargetData> {
@@ -399,7 +400,7 @@ fn dot_shorthand_and_multiple_patterns_use_the_best_matching_pattern() {
 
 #[test]
 fn termination_and_passthrough_have_equal_priority() {
-    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let identity = identity("localhost");
     let config = Arc::new(
         create_server_config(
             load_certs(identity.cert.pem().as_bytes()).unwrap(),

@@ -11,6 +11,7 @@ use super::stream::ServerIo;
 use crate::rustls_util::{
     create_client_config_with_cert, create_server_config, load_certs, load_private_key,
 };
+use crate::test_util::identity;
 
 #[track_caller]
 pub fn expect_create_data(messages: &mut mpsc::Receiver<Message>) -> Id {
@@ -55,7 +56,7 @@ pub struct Tls {
 
 impl Tls {
     pub fn new() -> Self {
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = identity("localhost");
         let fingerprint =
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der().as_ref())
                 .as_ref()

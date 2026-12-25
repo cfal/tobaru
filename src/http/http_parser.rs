@@ -171,7 +171,7 @@ impl ParsedHttpData {
 mod tests {
     use super::*;
     use crate::http::header_map::HeaderMap;
-    use crate::http::test_io::{ReadStep, ScriptedIo};
+    use crate::test_util::{ReadStep, ScriptedIo};
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
@@ -181,7 +181,7 @@ mod tests {
             split: usize,
             response: bool,
         ) -> Result<String, (std::io::ErrorKind, String)> {
-            let mut io = crate::http::test_io::ScriptedIo::split(wire, split);
+            let mut io = crate::test_util::ScriptedIo::split(wire, split);
             let result = if response {
                 super::ParsedHttpData::parse_response(&mut io, super::LineReader::new()).await
             } else {

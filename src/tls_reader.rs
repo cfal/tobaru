@@ -85,19 +85,12 @@ impl TlsReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::pair;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    async fn pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
-        (client.unwrap(), server.unwrap().0)
-    }
 
     #[tokio::test]
     async fn into_replay_includes_bytes_after_parser_position_without_spare_capacity() {
-        let (mut client, mut server) = pair().await;
+        let (mut client, mut server, _) = pair().await;
         let wire: Vec<u8> = (0..100u8)
             .map(|b| b.wrapping_mul(37).wrapping_add(1))
             .collect();
@@ -127,7 +120,7 @@ mod tests {
 
     #[tokio::test]
     async fn into_replay_after_parse_error_returns_all_read_ahead_bytes() {
-        let (mut client, mut server) = pair().await;
+        let (mut client, mut server, _) = pair().await;
         let mut wire = vec![0x16, 3, 3, 0, 0];
         wire.extend([0x42; 256]);
         client.write_all(&wire).await.unwrap();

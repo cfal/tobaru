@@ -1,12 +1,9 @@
 use super::*;
 
+use crate::test_util::identity;
 use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn identity() -> CertifiedKey<KeyPair> {
-    rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap()
-}
 
 fn pem(identity: &CertifiedKey<KeyPair>) -> (Vec<u8>, Vec<u8>) {
     (
@@ -104,8 +101,8 @@ fn bundled_roots_exclude_distrusted_emsign_cas() {
 
 #[test]
 fn loads_certificate_chain_from_mixed_pem() {
-    let first = identity();
-    let second = identity();
+    let first = identity("localhost");
+    let second = identity("localhost");
     let bundle = format!(
         "{}{}{}",
         first.cert.pem(),
@@ -151,7 +148,7 @@ fn fingerprints_require_a_full_sha256_digest() {
 #[test]
 fn rejects_pem_without_certificates() {
     assert_eq!(
-        load_certs(identity().signing_key.serialize_pem().as_bytes())
+        load_certs(identity("localhost").signing_key.serialize_pem().as_bytes())
             .unwrap_err()
             .to_string(),
         "No certs found"
@@ -168,8 +165,8 @@ fn rejects_malformed_certificate_pem() {
 
 #[test]
 fn tls_configuration_errors_are_recoverable() {
-    let first = identity();
-    let second = identity();
+    let first = identity("localhost");
+    let second = identity("localhost");
     assert!(create_server_config(
         load_certs(first.cert.pem().as_bytes()).unwrap(),
         &load_private_key(second.signing_key.serialize_pem().as_bytes()).unwrap(),
@@ -189,12 +186,15 @@ fn tls_configuration_errors_are_recoverable() {
 
 #[test]
 fn terminated_tls_does_not_accept_unconsumed_early_data() {
-    assert_eq!(server_config(&identity(), &[], &[]).max_early_data_size, 0);
+    assert_eq!(
+        server_config(&identity("localhost"), &[], &[]).max_early_data_size,
+        0
+    );
 }
 
 #[test]
 fn server_ca_validation_and_pin_are_both_required() {
-    let server = identity();
+    let server = identity("localhost");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server.cert.der().clone()).unwrap();
     let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
@@ -225,7 +225,7 @@ fn server_ca_validation_and_pin_are_both_required() {
 
 #[tokio::test]
 async fn server_verification_and_pinning() {
-    let server = identity();
+    let server = identity("localhost");
     for verify in [false, true] {
         for (pins, pin_matches) in [
             (vec![], true),
@@ -251,7 +251,7 @@ async fn outbound_tls13_key_shares_and_retries() {
     use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
     use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest};
 
-    let server = identity();
+    let server = identity("localhost");
     let (cert, key) = pem(&server);
     for (group, expected) in [
         (X25519MLKEM768, Full),
@@ -291,7 +291,7 @@ async fn outbound_tls13_key_shares_and_retries() {
 
 #[tokio::test]
 async fn tls12_handshake_and_shutdown() {
-    let server = identity();
+    let server = identity("localhost");
     let client = rustls::ClientConfig::builder_with_provider(get_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap()
@@ -322,9 +322,9 @@ async fn client_auth_accepts_ca_or_pin_but_rejects_unknown_and_anonymous() {
             .unwrap(),
         signing_key,
     };
-    let pinned_client = identity();
-    let unknown_client = identity();
-    let server = identity();
+    let pinned_client = identity("localhost");
+    let unknown_client = identity("localhost");
+    let server = identity("localhost");
     let pins = vec![fingerprint(&pinned_client)];
     let ca_certs = vec![ca_cert.pem().into_bytes()];
 

@@ -20,9 +20,7 @@ mod upload;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
-pub(crate) mod session_tests;
-#[cfg(test)]
-mod test_io;
+mod session_tests;
 #[cfg(test)]
 mod timeout_tests;
 

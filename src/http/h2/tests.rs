@@ -1,30 +1,17 @@
 use super::*;
 use crate::config::{HttpPathAction, HttpTimeouts};
 use crate::http::message::{BodyFrame, ReceiveBody};
+use crate::test_util::{checked, listener as backend, Files, Task};
 use http::{HeaderMap, HeaderValue};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
-use tokio::task::JoinHandle;
 
 mod forwarding;
 mod timeouts;
 mod wire;
-
-struct Task<T>(JoinHandle<T>);
-impl<T> Drop for Task<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-async fn checked(future: impl Future<Output = ()>) {
-    tokio::time::timeout(Duration::from_secs(8), future)
-        .await
-        .expect("test deadline");
-}
 
 fn action(value: Value) -> TargetHttpActionData {
     let config: HttpPathAction = serde_json::from_value(value).unwrap();
@@ -113,13 +100,6 @@ async fn head(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     data
 }
 
-async fn backend() -> (TcpListener, std::net::SocketAddr) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let mut addr = listener.local_addr().unwrap();
-    addr.set_ip("127.0.0.1".parse().unwrap());
-    (listener, addr)
-}
-
 async fn h2_backend<F, Fut>(handler: F) -> (std::net::SocketAddr, Arc<AtomicUsize>, Task<()>)
 where
     F: Fn(Request<h2::RecvStream>, h2::server::SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
@@ -182,11 +162,8 @@ async fn local_get_head_expect_and_sibling_requests() {
 #[tokio::test]
 async fn directory_not_found_content_is_opt_in_and_head_is_bodyless() {
     checked(async {
-        let root = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap()
-            .join("tmp")
-            .join(format!("tobaru-missing-root-{}", std::process::id()));
+        let files = Files::new();
+        let root = files.0.join("missing");
         assert!(!root.exists());
         for content in [None, Some("Not Found"), Some(""), Some("missing \u{2603}")] {
             let (mut client, _driver, _server) = frontend(action(json!({
@@ -235,7 +212,7 @@ async fn directory_not_found_content_is_opt_in_and_head_is_bodyless() {
 #[tokio::test]
 async fn directory_configured_mixed_case_content_type_has_single_value() {
     checked(async {
-        let files = crate::http::session_tests::Files::new();
+        let files = Files::new();
         let dir = &files.0;
         std::fs::write(dir.join("page.html"), "hello").unwrap();
         let (mut client, _driver, _server) = frontend(action(json!({

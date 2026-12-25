@@ -343,38 +343,8 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::Files;
     use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct WatchFiles(PathBuf);
-
-    impl WatchFiles {
-        fn new() -> Self {
-            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-            let parent = PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp");
-            std::fs::create_dir_all(&parent).unwrap();
-            loop {
-                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let root = parent.join(format!("tobaru-watch-{}-{id}", std::process::id()));
-                match std::fs::create_dir(&root) {
-                    Ok(()) => {
-                        let files = Self(std::fs::canonicalize(root).unwrap());
-                        std::fs::create_dir(files.0.join("a")).unwrap();
-                        std::fs::create_dir(files.0.join("b")).unwrap();
-                        return files;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("Cannot create watcher test directory: {error}"),
-                }
-            }
-        }
-    }
-
-    impl Drop for WatchFiles {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     async fn assert_file_changes_observed(
         changes: &mut Receiver<Event>,
@@ -423,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_watches_capture_changes_before_the_first_load() {
-        let files = WatchFiles::new();
+        let files = Files::new();
         let path = files.0.join("config.json");
         std::fs::write(&path, "old").unwrap();
         let (_watcher, mut changes) = watch_configs(&[path.to_str().unwrap().into()]).unwrap();
@@ -440,7 +410,9 @@ mod tests {
 
     #[tokio::test]
     async fn config_watches_follow_symlink_targets_and_retargeted_links() {
-        let files = WatchFiles::new();
+        let files = Files::new();
+        std::fs::create_dir(files.0.join("a")).unwrap();
+        std::fs::create_dir(files.0.join("b")).unwrap();
         let first = files.0.join("a/config.json");
         let second = files.0.join("b/config.json");
         let link = files.0.join("config.json");
@@ -552,7 +524,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_http_config_uses_validated_defaults_and_cache_headers() {
-        let files = WatchFiles::new();
+        let files = Files::new();
         for cache_secs in [0, 60, 3600] {
             let config = config::static_http_server(
                 "127.0.0.1:0".parse().unwrap(),
@@ -594,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_http_validates_roots_and_propagates_bind_failures() {
-        let files = WatchFiles::new();
+        let files = Files::new();
         let file = files.0.join("file");
         std::fs::write(&file, "not a directory").unwrap();
         for path in [file, files.0.join("missing")] {

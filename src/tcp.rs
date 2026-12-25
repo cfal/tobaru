@@ -41,6 +41,8 @@ mod routing_tests;
 #[cfg(test)]
 mod security_tests;
 
+const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct TargetLocationData {
     pub location: Location,
     pub tls_connector: Option<(tokio_rustls::TlsConnector, ServerName<'static>)>,
@@ -679,7 +681,8 @@ pub async fn prepare_tcp_server(
                 let result = if let Some(target) = ip_targets.direct_target() {
                     run_stream_action(Box::new(stream), &addr, target, None).await
                 } else {
-                    process_tls_stream(stream, &addr, ip, ip_targets, &routes).await
+                    process_tls_stream(stream, &addr, ip, ip_targets, &routes, CLIENT_HELLO_TIMEOUT)
+                        .await
                 };
                 if let Err(e) = result {
                     if let Some(backend) = BackendFailure::get(&e) {
@@ -890,12 +893,13 @@ async fn process_tls_stream(
     ip: Ipv6Addr,
     ip_targets: routing::IpTargets,
     routes: &RoutingTable,
+    client_hello_timeout: Duration,
 ) -> std::io::Result<()> {
     let mut reader = crate::tls_reader::TlsReader::new();
 
     // Try to parse ClientHello with timeout
     let parse_timeout = timeout(
-        Duration::from_secs(5),
+        client_hello_timeout,
         crate::tls_parser::parse_client_hello(&mut reader, &mut stream),
     );
 
@@ -1337,14 +1341,14 @@ pub async fn setup_http_target_stream(
 mod tests {
     use super::*;
 
-    use crate::http::session_tests::Files;
+    use crate::test_util::{identity, pair, Files};
 
     #[tokio::test]
     async fn tls_file_errors_name_the_setting_and_path() {
         let files = Files::new();
         let unparsable = files.0.join("unparsable.pem");
         std::fs::write(&unparsable, "not a PEM file").unwrap();
-        let first = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let first = identity("localhost");
         let cert = files.0.join("cert.pem");
         let key = files.0.join("key.pem");
         std::fs::write(&cert, first.cert.pem()).unwrap();
@@ -1419,7 +1423,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn termination_times_out_when_the_peer_stops_after_client_hello() {
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = identity("localhost");
         let tls_config = Arc::new(
             create_server_config(
                 load_certs(identity.cert.pem().as_bytes()).unwrap(),
@@ -1446,11 +1450,7 @@ mod tests {
             fragmented.extend((payload.len() as u16).to_be_bytes());
             fragmented.extend(payload);
         }
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address: SocketAddr = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
-        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let _client = client.unwrap();
-        let (server, peer) = accepted.unwrap();
+        let (_client, server, peer) = pair().await;
         let target = Arc::new(TlsTargetData {
             config_order: 0,
             handshake_timeout_secs: std::num::NonZeroU64::new(1),

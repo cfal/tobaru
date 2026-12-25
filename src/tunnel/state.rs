@@ -158,6 +158,7 @@ impl Drop for Revocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::pair;
 
     #[test]
     fn counters_survive_removal_readdition_and_lower_limits() {
@@ -177,11 +178,7 @@ mod tests {
     #[tokio::test]
     async fn retiring_gate_revokes_unpolled_socket_and_never_reactivates() {
         use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let mut client = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-            .await
-            .unwrap();
-        let (server, _) = listener.accept().await.unwrap();
+        let (mut client, server, _) = pair().await;
         let gate = Arc::new(Gate::default());
         gate.activate();
         let registration = gate.register(&mut gate.enter().unwrap(), &server).unwrap();

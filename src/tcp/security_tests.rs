@@ -1,18 +1,8 @@
 use super::*;
+use crate::test_util::{closed_port, identity, listener, pair};
 use tokio::io::AsyncWriteExt;
 
-async fn listener() -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
-    (listener, address)
-}
-
-async fn pair() -> (TcpStream, TcpStream, SocketAddr) {
-    let (listener, address) = listener().await;
-    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-    let (server, peer) = accepted.unwrap();
-    (client.unwrap(), server, peer)
-}
+const TEST_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_millis(100);
 
 fn raw_target(address: SocketAddr) -> Arc<TargetData> {
     Arc::new(TargetData {
@@ -85,7 +75,7 @@ fn preparation_does_not_substitute_backend_tls_identities() {
 
 #[tokio::test]
 async fn h2_backend_verifies_the_prepared_name_even_without_wire_sni() {
-    let identity = rcgen::generate_simple_self_signed(vec!["backend.example".into()]).unwrap();
+    let identity = identity("backend.example");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(identity.cert.der().clone()).unwrap();
     let roots = Arc::new(roots);
@@ -194,10 +184,24 @@ fn alpn_matching_uses_exact_opaque_identifiers_and_preserves_fallbacks() {
 
 #[tokio::test(start_paused = true)]
 async fn malformed_and_incomplete_tls_cannot_fall_back_to_plaintext_http() {
-    for bytes in [
-        b"\x16".as_slice(),
-        b"\x16\x03\x03\x00\x04\x02\x00\x00\x00",
-        b"\x17\x03\x03\x00\x01\x00",
+    assert_eq!(CLIENT_HELLO_TIMEOUT, Duration::from_secs(5));
+    for (bytes, client_hello_timeout, expected_elapsed) in [
+        (
+            b"\x16".as_slice(),
+            CLIENT_HELLO_TIMEOUT,
+            Some(Duration::from_secs(5)),
+        ),
+        (
+            b"\x16".as_slice(),
+            Duration::from_millis(250),
+            Some(Duration::from_millis(250)),
+        ),
+        (
+            b"\x16\x03\x03\x00\x04\x02\x00\x00\x00",
+            CLIENT_HELLO_TIMEOUT,
+            None,
+        ),
+        (b"\x17\x03\x03\x00\x01\x00", CLIENT_HELLO_TIMEOUT, None),
     ] {
         let mut routes = RoutingTable::default();
         routes
@@ -208,12 +212,14 @@ async fn malformed_and_incomplete_tls_cannot_fall_back_to_plaintext_http() {
             .unwrap();
         let (mut client, server, peer) = pair().await;
         client.write_all(bytes).await.unwrap();
+        let start = tokio::time::Instant::now();
         let error = process_tls_stream(
             server,
             &peer,
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
+            client_hello_timeout,
         )
         .await
         .unwrap_err();
@@ -225,7 +231,8 @@ async fn malformed_and_incomplete_tls_cannot_fall_back_to_plaintext_http() {
                 std::io::ErrorKind::InvalidData
             }
         );
-        if bytes.len() == 1 {
+        if let Some(expected_elapsed) = expected_elapsed {
+            assert_eq!(start.elapsed(), expected_elapsed);
             assert!(
                 error
                     .to_string()
@@ -238,7 +245,10 @@ async fn malformed_and_incomplete_tls_cannot_fall_back_to_plaintext_http() {
 
 #[tokio::test]
 async fn plaintext_and_server_first_connections_keep_their_raw_fallback() {
-    for server_first in [false, true] {
+    for (server_first, client_hello_timeout) in [
+        (false, CLIENT_HELLO_TIMEOUT),
+        (true, TEST_CLIENT_HELLO_TIMEOUT),
+    ] {
         let (backend, address) = listener().await;
         let mut routes = RoutingTable::default();
         routes
@@ -255,6 +265,7 @@ async fn plaintext_and_server_first_connections_keep_their_raw_fallback() {
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
+            client_hello_timeout,
         );
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
@@ -298,9 +309,9 @@ async fn check_idle_http_fallback(with_raw: bool) {
     let ip = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
     let ip_targets = routes.ip_targets(ip);
     assert!(ip_targets.direct_target().is_none());
-    let proxy = process_tls_stream(server, &peer, ip, ip_targets, &routes);
+    let proxy = process_tls_stream(server, &peer, ip, ip_targets, &routes, CLIENT_HELLO_TIMEOUT);
     let downstream = async {
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        tokio::time::sleep(CLIENT_HELLO_TIMEOUT + Duration::from_millis(1)).await;
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: example\r\nConnection: close\r\n\r\n")
             .await
@@ -372,6 +383,7 @@ async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and
                 Ipv6Addr::LOCALHOST,
                 routes.ip_targets(Ipv6Addr::LOCALHOST),
                 &routes,
+                CLIENT_HELLO_TIMEOUT,
             );
             let upstream = async {
                 let (mut stream, _) = backend.accept().await.unwrap();
@@ -390,12 +402,21 @@ async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and
 
 #[tokio::test]
 async fn raw_fallback_replays_malformed_and_timed_out_tls_without_losing_read_ahead() {
-    for bytes in [
-        b"\x16".as_slice(),
-        b"\x16\x03\x03\x00\x01\x01\x16\x03",
-        b"\x16\x03\x03\x00\x04\x02\x00\x00\x00following bytes",
-        b"\x17\x03\x03\x00\x01\x00following bytes",
-        b"\x16\x03\x03\xff\xfffollowing bytes",
+    for (bytes, client_hello_timeout) in [
+        (b"\x16".as_slice(), TEST_CLIENT_HELLO_TIMEOUT),
+        (
+            b"\x16\x03\x03\x00\x01\x01\x16\x03",
+            TEST_CLIENT_HELLO_TIMEOUT,
+        ),
+        (
+            b"\x16\x03\x03\x00\x04\x02\x00\x00\x00following bytes",
+            CLIENT_HELLO_TIMEOUT,
+        ),
+        (
+            b"\x17\x03\x03\x00\x01\x00following bytes",
+            CLIENT_HELLO_TIMEOUT,
+        ),
+        (b"\x16\x03\x03\xff\xfffollowing bytes", CLIENT_HELLO_TIMEOUT),
     ] {
         let (backend, address) = listener().await;
         let mut routes = RoutingTable::default();
@@ -410,6 +431,7 @@ async fn raw_fallback_replays_malformed_and_timed_out_tls_without_losing_read_ah
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
+            client_hello_timeout,
         );
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
@@ -473,6 +495,7 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
+            CLIENT_HELLO_TIMEOUT,
         );
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
@@ -508,7 +531,7 @@ fn client_config() -> Arc<rustls::ClientConfig> {
 }
 
 fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTargetData {
-    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let identity = identity("localhost");
     let fingerprints = if require_client_cert {
         vec!["00".repeat(32)]
     } else {
@@ -536,8 +559,7 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
     timeout(Duration::from_secs(5), async {
         for require_client_cert in [true, false] {
             let (raw_backend, raw_address) = listener().await;
-            let (closed_backend, closed_address) = listener().await;
-            drop(closed_backend);
+            let (_closed_backend, closed_address) = closed_port();
             let mut routes = RoutingTable::default();
             routes
                 .insert_non_tls(&[IpMask::all()], raw_target(raw_address))
@@ -553,6 +575,7 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
                 Ipv6Addr::LOCALHOST,
                 routes.ip_targets(Ipv6Addr::LOCALHOST),
                 &routes,
+                CLIENT_HELLO_TIMEOUT,
             );
             let downstream = async {
                 let connector = tokio_rustls::TlsConnector::from(client_config());
@@ -607,6 +630,7 @@ async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
         Ipv6Addr::LOCALHOST,
         routes.ip_targets(Ipv6Addr::LOCALHOST),
         &routes,
+        CLIENT_HELLO_TIMEOUT,
     )
     .await
     .unwrap_err();
@@ -619,8 +643,7 @@ async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
 #[tokio::test]
 async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
     let (raw_backend, raw_address) = listener().await;
-    let (closed_backend, closed_address) = listener().await;
-    drop(closed_backend);
+    let (_closed_backend, closed_address) = closed_port();
     let mut routes = RoutingTable::default();
     routes
         .insert_non_tls(&[IpMask::all()], raw_target(raw_address))
@@ -643,6 +666,7 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
+            CLIENT_HELLO_TIMEOUT,
         ),
     )
     .await
@@ -688,6 +712,7 @@ async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
+            CLIENT_HELLO_TIMEOUT,
         );
 
         let upstream = async {
