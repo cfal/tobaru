@@ -7,8 +7,8 @@ mod io;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use client::Clients;
-pub(crate) use exchange::Context;
+pub(super) use client::Clients;
+pub(super) use exchange::Context;
 
 use super::{
     local,

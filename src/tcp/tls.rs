@@ -55,7 +55,7 @@ impl TlsTarget {
             TlsMode::Passthrough
         } else {
             if tls_config.handshake_timeout().is_none() {
-                log::warn!(target: "tobaru::tcp",
+                log::warn!(
                     "TLS target on {} has no handshake_timeout_secs",
                     server_address
                 );
@@ -302,8 +302,71 @@ pub(super) async fn handle_terminate_with_parsed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{TcpKeepaliveOption, TcpTargetConfig};
+    use crate::net::counter::Counters;
     use crate::tcp::connection::security_tests;
-    use crate::test_util::{identity, pair};
+    use crate::tcp::{prepare_tcp_server, ListenerSettings};
+    use crate::test_util::{identity, pair, Files};
+
+    #[tokio::test]
+    async fn tls_file_errors_name_the_setting_and_path() {
+        let files = Files::new();
+        let unparsable = files.0.join("unparsable.pem");
+        std::fs::write(&unparsable, "not a PEM file").unwrap();
+        let first = identity("localhost");
+        let cert = files.0.join("cert.pem");
+        let key = files.0.join("key.pem");
+        std::fs::write(&cert, first.cert.pem()).unwrap();
+        std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut counters = Counters::default();
+        let admission = counters.get(address);
+        let prepare = |targets: Vec<TcpTargetConfig>| {
+            let admission = admission.clone();
+            async move {
+                prepare_tcp_server(
+                    ListenerSettings {
+                        address,
+                        use_iptables: false,
+                        tcp_nodelay: true,
+                        tcp_keepalive: TcpKeepaliveOption::default(),
+                        max_connections: None,
+                    },
+                    targets,
+                    admission,
+                    &crate::tunnel::Registry::default(),
+                )
+                .await
+            }
+        };
+        let target = |server_tls: serde_json::Value| {
+            serde_json::from_value::<TcpTargetConfig>(serde_json::json!({
+                "allowlist": "all", "server_tls": server_tls, "location": "127.0.0.1:9"
+            }))
+            .unwrap()
+        };
+        let missing = "/does/not/exist.pem";
+        for path in [missing, unparsable.to_str().unwrap()] {
+            for (setting, tls) in [
+                ("cert", serde_json::json!({"cert":path,"key":key})),
+                ("key", serde_json::json!({"cert":cert,"key":path})),
+                (
+                    "client_ca_certs[0]",
+                    serde_json::json!({"cert":cert,"key":key,"client_ca_certs":[path]}),
+                ),
+            ] {
+                let error = prepare(vec![target(tls)])
+                    .await
+                    .err()
+                    .expect("accepted")
+                    .to_string();
+                assert!(
+                    error.contains(&format!("server_tls.{setting}")) && error.contains(path),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn termination_times_out_when_the_peer_stops_after_client_hello() {

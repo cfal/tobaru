@@ -24,6 +24,8 @@ mod parity_tests;
 #[cfg(test)]
 mod parser_tests;
 #[cfg(test)]
+pub(crate) mod protocol_tests;
+#[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod timeout_tests;
@@ -41,10 +43,6 @@ use crate::net::stream::{AsyncStream, ResponseStream};
 use crate::net::with_timeout;
 use header_map::HeaderMap;
 use routing::find_matching_action;
-
-fn log_incomplete_request(addr: &std::net::SocketAddr, error: &std::io::Error) {
-    Access::default().finish(addr, false, Some(error));
-}
 
 struct CachedTarget<'a> {
     action: &'a Action,
@@ -223,7 +221,7 @@ pub(crate) async fn handle(
                     if initial.as_ref().is_none_or(Vec::is_empty) && idle_end(&error) {
                         log::debug!("{addr} idle HTTP connection ended");
                     } else {
-                        log_incomplete_request(addr, &error);
+                        Access::default().finish(addr, false, Some(&error));
                     }
                     return Err(reported(error));
                 }

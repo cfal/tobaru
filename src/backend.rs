@@ -205,11 +205,11 @@ pub(crate) struct BackendFailure {
 }
 
 impl BackendFailure {
-    pub(crate) fn at(target: &Backend, cause: io::Error) -> io::Error {
+    pub(crate) fn at(backend: &Backend, cause: io::Error) -> io::Error {
         io::Error::new(
             cause.kind(),
             Self {
-                location: target.to_string(),
+                location: backend.to_string(),
                 cause,
             },
         )
@@ -301,7 +301,7 @@ pub(crate) async fn connect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::test_util::identity;
+    use crate::test_util::{identity, Files};
     use crate::tls::{create_server_config, load_private_key};
     use std::net::{IpAddr, Ipv6Addr};
     use tokio::time::timeout;
@@ -310,6 +310,49 @@ pub(crate) mod tests {
         tcp_nodelay: true,
         tcp_keepalive: None,
     };
+
+    #[test]
+    fn client_tls_file_errors_name_the_setting_and_path() {
+        let files = Files::new();
+        let unparsable = files.0.join("unparsable.pem");
+        std::fs::write(&unparsable, "not a PEM file").unwrap();
+        let first = identity("localhost");
+        let cert = files.0.join("cert.pem");
+        let key = files.0.join("key.pem");
+        std::fs::write(&cert, first.cert.pem()).unwrap();
+        std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+        let missing = "/does/not/exist.pem";
+        for path in [missing, unparsable.to_str().unwrap()] {
+            for (setting, tls) in [
+                ("cert", serde_json::json!({"cert":path,"key":key})),
+                ("key", serde_json::json!({"cert":cert,"key":path})),
+            ] {
+                let location = serde_json::from_value::<TcpTargetLocation>(
+                    serde_json::json!({"address":"backend:443","client_tls":tls}),
+                )
+                .unwrap();
+                let error = Backend::prepare(
+                    location,
+                    None,
+                    TEST_OPTIONS,
+                    &crate::tunnel::Registry::default(),
+                )
+                .err()
+                .expect("accepted")
+                .to_string();
+                assert!(
+                    error.contains(&format!("client_tls.{setting}"))
+                        && error.contains(path)
+                        && !error.contains(if setting == "cert" {
+                            "client_tls.key"
+                        } else {
+                            "client_tls.cert"
+                        }),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     pub(crate) struct SocketCase {
         settings: serde_json::Value,

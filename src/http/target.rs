@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct HttpTarget {
     pub(crate) http_protocols: HttpProtocols,
-    pub(crate) http2: crate::config::Http2Config,
+    pub(super) http2: crate::config::Http2Config,
     pub(super) h2_admission: crate::http::h2::Admission,
     pub(super) path_configs: Trie<String, Vec<Route>>,
     pub(super) default_http_action: Action,

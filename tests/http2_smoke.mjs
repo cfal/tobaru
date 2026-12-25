@@ -667,7 +667,8 @@ try {
   for (const address of [idleClient, clearIdle]) assert.deepEqual(entries(address), [], address);
   const partial = entries(partialPrefix);
   assert.equal(partial.length, 1, partial.join('\n'));
-  assert.match(partial[0], / INFO .*Incomplete HTTP protocol prefix/);
+  assert.match(partial[0], / INFO /);
+  assert(partial[0].endsWith(`[http] ${partialPrefix} - - [no answer: Incomplete HTTP protocol prefix]`), partial[0]);
   // The same listener accepts TLS and plaintext; ClientHello read-ahead must replay intact.
   for (const scheme of ['http', 'https']) {
     const automatic = smoke.track(http2.connect(`${scheme}://127.0.0.1:${autoPort}`, { rejectUnauthorized: false, servername: 'localhost' }));

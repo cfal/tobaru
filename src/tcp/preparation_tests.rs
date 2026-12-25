@@ -1,4 +1,4 @@
-//! Checks backend validation during HTTP target preparation.
+//! Checks what preparing a listener refuses.
 use super::*;
 use serde_json::{json, Value};
 use std::io;
