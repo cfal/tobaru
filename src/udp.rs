@@ -394,6 +394,17 @@ impl Drop for Association {
     }
 }
 
+async fn send_with_retry<T, F, Fut>(mut send: F) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    match send().await {
+        Ok(value) => Ok(value),
+        Err(_) => send().await,
+    }
+}
+
 async fn run_forward_to_target_task(
     mut rx: Receiver<Box<[u8]>>,
     forward_socket: Arc<UdpSocket>,
@@ -403,10 +414,7 @@ async fn run_forward_to_target_task(
         // This previously did a try_send, but it seemed to skip a lot of messages
         // depending on udp buffer size (on linux, this defaults to 212992).
         // A pending ICMP error fails send before transmitting; a second attempt sends the datagram.
-        let result = match forward_socket.send(&data).await {
-            Ok(len) => Ok(len),
-            Err(_) => forward_socket.send(&data).await,
-        };
+        let result = send_with_retry(|| forward_socket.send(&data)).await;
         match result {
             Ok(_) => *last_active.lock() = Instant::now(),
             Err(e) => debug!("Failed to forward data: {}", e),
@@ -1571,5 +1579,28 @@ mod tests {
         })
         .await
         .expect("send retry test timed out");
+    }
+
+    #[tokio::test]
+    async fn failed_send_is_retried_exactly_once() {
+        for (outcomes, expected_calls, succeeds) in [
+            (&[true][..], 1, true),
+            (&[false, true][..], 2, true),
+            (&[false, false][..], 2, false),
+        ] {
+            let mut outcomes = outcomes.iter().copied();
+            let mut calls = 0;
+            let result = send_with_retry(|| {
+                calls += 1;
+                std::future::ready(if outcomes.next().unwrap() {
+                    Ok(1)
+                } else {
+                    Err(std::io::Error::other("send failed"))
+                })
+            })
+            .await;
+            assert_eq!(calls, expected_calls);
+            assert_eq!(result.is_ok(), succeeds);
+        }
     }
 }

@@ -951,3 +951,32 @@ async fn stalled_origin_tls_uses_the_remaining_tunnel_setup_budget() {
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
     assert_released(&peer);
 }
+
+#[tokio::test]
+async fn open_failed_codes_map_to_io_error_kinds() {
+    for (code, expected) in [
+        (Code::Unauthorized, io::ErrorKind::NotConnected),
+        (Code::Unavailable, io::ErrorKind::NotConnected),
+        (Code::Busy, io::ErrorKind::WouldBlock),
+        (Code::ConnectFailed, io::ErrorKind::ConnectionRefused),
+        (Code::Timeout, io::ErrorKind::TimedOut),
+        (Code::Protocol, io::ErrorKind::NotConnected),
+    ] {
+        let (mut stream, mut agent) = Tls::new().pair().await;
+        let writer = tokio::spawn(async move {
+            assert!(matches!(
+                protocol::read(&mut agent).await.unwrap(),
+                Message::Open { .. }
+            ));
+            protocol::write(&mut agent, &Message::OpenFailed { code })
+                .await
+                .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = exchange_open(&mut stream, "web", deadline, deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), expected, "{code:?}");
+        writer.await.unwrap();
+    }
+}

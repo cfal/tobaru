@@ -26,6 +26,15 @@ function tlsResponse(port, servername, ALPNProtocols = []) {
   return response(smoke.track(tls.connect({ host: '127.0.0.1', port, servername, ALPNProtocols, rejectUnauthorized: false })));
 }
 
+async function certificateResponse(port, identity = {}) {
+  const socket = smoke.track(tls.connect({
+    localAddress: smoke.logAddress(), host: '127.0.0.1', port, servername: 'secure.example',
+    rejectUnauthorized: false, ...identity,
+  }));
+  await once(socket, 'connect', { signal });
+  return { client: `${socket.localAddress}:${socket.localPort}`, result: response(socket) };
+}
+
 try {
   const certPath = path.join(root, 'cert.pem');
   const keyPath = path.join(root, 'key.pem');
@@ -33,6 +42,24 @@ try {
     '-out', certPath, '-days', '1', '-subj', '/CN=localhost'], { stdio: 'ignore' });
   const cert = await readFile(certPath);
   const key = await readFile(keyPath);
+  const clientCertificates = {};
+  const clientExtensionsPath = path.join(root, 'client-extensions.cnf');
+  await writeFile(clientExtensionsPath, 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n');
+  for (const name of ['trusted', 'untrusted']) {
+    const caPath = path.join(root, `${name}-ca.pem`);
+    const caKeyPath = path.join(root, `${name}-ca-key.pem`);
+    const clientCertPath = path.join(root, `${name}-client.pem`);
+    const clientKeyPath = path.join(root, `${name}-client-key.pem`);
+    const csrPath = path.join(root, `${name}-client.csr`);
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+      '-nodes', '-keyout', caKeyPath, '-out', caPath, '-days', '1', '-subj', `/CN=${name} CA`], { stdio: 'ignore' });
+    execFileSync('openssl', ['req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+      '-keyout', clientKeyPath, '-out', csrPath, '-subj', `/CN=${name} client`], { stdio: 'ignore' });
+    execFileSync('openssl', ['x509', '-req', '-in', csrPath, '-CA', caPath, '-CAkey', caKeyPath,
+      '-CAcreateserial', '-out', clientCertPath, '-days', '1', '-extfile', clientExtensionsPath], { stdio: 'ignore' });
+    clientCertificates[name] = { cert: await readFile(clientCertPath), key: await readFile(clientKeyPath) };
+  }
+  const trustedCaPath = path.join(root, 'trusted-ca.pem');
   let rawConnections = 0;
   const rawServer = tls.createServer({ cert, key }, socket => socket.end('raw'));
   rawServer.on('connection', () => rawConnections++);
@@ -85,6 +112,9 @@ try {
   const authPort = await listener([
     raw(), { ...terminate('secure.example', { client_fingerprints: ['00'.repeat(32)] }), allowlist: '127.0.0.0/8' },
   ]);
+  const caAuthPort = await listener([{
+    ...terminate('secure.example', { client_ca_certs: [trustedCaPath] }), allowlist: '127.0.0.0/8',
+  }]);
   const modeTiePort = await listener([terminate('secure.example'), pass('secure.example')]);
   const rawTiePort = await listener([raw(plainPort, '127.0.0.1/32'), raw(rawPort, '127.0.0.1/32')]);
   const halfClosePort = await listener([raw(plainPort), pass('specific.example')]);
@@ -166,6 +196,13 @@ try {
   await delay(50, undefined, { signal });
   assert.equal(rawConnections, before, 'failed client authentication reached raw fallback');
 
+  const acceptedCa = await certificateResponse(caAuthPort, clientCertificates.trusted);
+  assert.equal(await acceptedCa.result, 'plain');
+  const untrustedCa = await certificateResponse(caAuthPort, clientCertificates.untrusted);
+  await assert.rejects(untrustedCa.result);
+  const anonymousCa = await certificateResponse(caAuthPort);
+  await assert.rejects(anonymousCa.result);
+
   assert.equal(await response(smoke.track(net.connect(deadRaw, '127.0.0.1'))), '');
   await tlsResponse(deadPass, 'dead.example').then(body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
   const reset = smoke.track(net.connect({ host: '127.0.0.1', port: deadPass, localAddress: smoke.logAddress() }));
@@ -186,12 +223,19 @@ try {
   const failedTlsLines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(failedTlsClient));
   assert.equal(failedTlsLines.length, 1);
   assert.match(failedTlsLines[0], / INFO .*TLS handshake failed:/);
+  assert.equal(child.logs.split('\n').filter(line => line.includes(acceptedCa.client) && line.includes('TLS handshake failed')).length, 0);
+  for (const { client } of [untrustedCa, anonymousCa]) {
+    await smoke.waitForLog(child, `${client} TLS handshake failed:`);
+    const lines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(client));
+    assert.equal(lines.length, 1, client);
+    assert.match(lines[0], / INFO .*TLS handshake failed:/);
+  }
   assert.match(child.logs, / INFO .*no matching TLS target for SNI: no-alpn\.example, ALPN: -$/m);
   const unmatched = child.logs.split('\n').find(line => line.includes('unmatched.example'));
   assert.match(unmatched, / INFO .*no matching TLS target for SNI: unmatched\.example, ALPN: h2, test-protocol\\na+$/);
   assert.equal(unmatched.slice(unmatched.indexOf('SNI:')).length, 200);
   assert.doesNotMatch(child.logs, / ERROR /);
-  console.log('TCP routing smoke passed: raw TLS fallback, specific routes, competing catch-alls, IP/SNI/ALPN precedence, mixed-family catch-alls, absent SNI/ALPN, wildcard fallback, HTTP isolation, server-first raw overrides, optional TLS migration, byte replay, and terminal authentication failure.');
+  console.log('TCP routing smoke passed: raw TLS fallback, specific routes, competing catch-alls, IP/SNI/ALPN precedence, mixed-family catch-alls, absent SNI/ALPN, wildcard fallback, HTTP isolation, server-first raw overrides, optional TLS migration, byte replay, and terminal fingerprint/CA authentication failures.');
 } catch (error) {
   retry = startupRetry(error, !new URL(import.meta.url).search);
   if (!retry) {

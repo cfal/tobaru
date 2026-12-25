@@ -1374,3 +1374,40 @@ fn redirect_requires_path_boundary() {
         assert_eq!(response.headers()["location"], expected);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn h2_idle_timeout_restarts_after_a_running_request() {
+    let mut http = runtime(
+        action(json!({"type":"serve-message", "status_code":200, "content":"x".repeat(131072)})),
+        Http2Config::default(),
+        None,
+    );
+    http.http_timeouts.keepalive_idle_timeout_secs = std::num::NonZeroU64::new(5);
+    let (mut client, _driver, mut server) = configured_frontend(http).await;
+    let request = Request::builder()
+        .uri("http://example.test/")
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    let mut response = response.await.unwrap();
+    let first = response.body_mut().data().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1024);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(!server.0.is_finished());
+    response
+        .body_mut()
+        .flow_control()
+        .release_capacity(first.len())
+        .unwrap();
+    assert_eq!(
+        collect(response.into_body()).await.0.len() + first.len(),
+        131072
+    );
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(6), &mut server.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
