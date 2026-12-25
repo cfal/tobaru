@@ -73,12 +73,16 @@ These preferences are not configurable.
 Certificate verification, pins, and mTLS settings are unchanged. TLS
 passthrough still forwards the client's own handshake unchanged.
 
-## HTTP logs
+## Logs
 
 Review your log filters when upgrading. HTTP/1 and HTTP/2 request lines now
 include the client address before the method, and unanswered requests include
 the reason. Ordinary connection closes no longer produce
 `ERROR ... finished with error` lines.
+
+Some messages now come from another module, which every line shows and
+`RUST_LOG` can filter by. Messages about iptables moved from
+`tobaru::iptables_util` to `tobaru::firewall`.
 
 ## HTTP/2 interoperability
 

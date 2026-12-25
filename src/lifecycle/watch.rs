@@ -10,7 +10,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use tokio::sync::mpsc::{channel, Receiver};
 
-pub(super) fn relevant_event(event: &Event, paths: &HashSet<PathBuf>) -> bool {
+fn relevant_event(event: &Event, paths: &HashSet<PathBuf>) -> bool {
     matches!(
         event.kind,
         EventKind::Any | EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
@@ -88,6 +88,7 @@ pub(super) fn watch_configs(
 mod tests {
     use super::*;
     use crate::test_util::Files;
+    use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
     use tokio::time::Duration;
 
     async fn assert_file_changes_observed(
@@ -206,5 +207,33 @@ mod tests {
             std::fs::read_to_string(&link).unwrap(),
             "retargeted to recreated a"
         );
+    }
+
+    #[test]
+    fn watch_filter_handles_atomic_save_and_recreation() {
+        let path = PathBuf::from("/srv/config.yaml");
+        let paths = HashSet::from([path.clone()]);
+        for kind in [
+            EventKind::Any,
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            assert!(relevant_event(
+                &Event::new(kind).add_path(path.clone()),
+                &paths
+            ));
+            assert!(!relevant_event(
+                &Event::new(kind).add_path("/srv/unrelated".into()),
+                &paths
+            ));
+        }
+        assert!(!relevant_event(
+            &Event::new(EventKind::Access(notify::event::AccessKind::Any)).add_path(path),
+            &paths
+        ));
     }
 }

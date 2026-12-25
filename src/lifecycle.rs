@@ -260,12 +260,8 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::watch::relevant_event;
     use super::*;
     use crate::test_util::Files;
-    use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
-    use notify::{Event, EventKind};
-    use std::path::PathBuf;
 
     async fn prepare(
         configs: Vec<ServerConfig>,
@@ -302,34 +298,6 @@ mod tests {
                 .to_string(),
             "listener failure"
         );
-    }
-
-    #[test]
-    fn watch_filter_handles_atomic_save_and_recreation() {
-        let path = PathBuf::from("/srv/config.yaml");
-        let paths = HashSet::from([path.clone()]);
-        for kind in [
-            EventKind::Any,
-            EventKind::Create(CreateKind::File),
-            EventKind::Modify(ModifyKind::Any),
-            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
-            EventKind::Remove(RemoveKind::File),
-        ] {
-            assert!(relevant_event(
-                &Event::new(kind).add_path(path.clone()),
-                &paths
-            ));
-            assert!(!relevant_event(
-                &Event::new(kind).add_path("/srv/unrelated".into()),
-                &paths
-            ));
-        }
-        assert!(!relevant_event(
-            &Event::new(EventKind::Access(notify::event::AccessKind::Any)).add_path(path),
-            &paths
-        ));
     }
 
     #[tokio::test]
