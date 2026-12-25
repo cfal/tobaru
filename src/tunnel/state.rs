@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::Shutdown;
 use std::sync::{Arc, Weak};
@@ -8,6 +9,7 @@ use parking_lot::{Mutex, MutexGuard};
 use socket2::{SockRef, Socket};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::{timeout_at, Instant};
 
 pub fn unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "Reverse tunnel unavailable")
@@ -24,6 +26,15 @@ pub fn acquire(counter: &Arc<Counter>, limit: usize) -> io::Result<Permit> {
 }
 pub fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Reverse tunnel setup timed out")
+}
+/// Returns the result of the future, or the timeout error when it is not ready at `deadline`.
+pub async fn before<T>(
+    deadline: Instant,
+    future: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    timeout_at(deadline, future)
+        .await
+        .map_err(|_| timed_out())?
 }
 
 #[derive(Clone)]

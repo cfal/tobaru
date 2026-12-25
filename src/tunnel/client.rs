@@ -7,12 +7,12 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+use tokio::time::{timeout, Duration, Instant};
 
 use super::control::Pumps;
 use super::dns::Resolver;
 use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{acquire, timed_out, unavailable, Gate, Stop};
+use super::state::{acquire, before, unavailable, Gate, Stop};
 use super::tls;
 use crate::async_stream::AsyncStream;
 use crate::config::{tunnel::TunnelClientConfig, Location};
@@ -59,9 +59,10 @@ impl Client {
             let result = tokio::select! {
                 biased;
                 _ = self.gate.stop.wait() => break,
-                result = timeout(Duration::from_secs(10), self.connect_control()) => {
-                    result.map_err(|_| timed_out()).and_then(|result| result)
-                },
+                result = before(
+                    Instant::now() + Duration::from_secs(10),
+                    self.connect_control(),
+                ) => result,
             };
             let connected_for = match result {
                 Ok(control) => {
@@ -293,9 +294,7 @@ impl Client {
             Instant::now() + Duration::from_millis(u64::from(budget_ms.min(10_000)));
         let mut byte = [0];
         let result = tokio::select! {
-            result = timeout_at(open_deadline, connecting) => {
-                result.map_err(|_| timed_out()).and_then(|result| result)
-            },
+            result = before(open_deadline, connecting) => result,
             _ = stream.read(&mut byte) => return Err(unavailable()),
         };
         let (backend, active) = match result {
@@ -315,12 +314,11 @@ impl Client {
                 return Err(error);
             }
         };
-        timeout_at(
+        before(
             open_deadline,
             protocol::write(&mut stream, &Message::Ready {}),
         )
-        .await
-        .map_err(|_| timed_out())??;
+        .await?;
         Ok((stream, backend, active))
     }
 
@@ -339,12 +337,11 @@ impl Client {
         let _socket = socket;
         let mut attached = false;
         let setup = async {
-            let (stream, service, budget_ms) = timeout_at(
+            let (stream, service, budget_ms) = before(
                 attach_deadline,
                 self.attach_data(address, session, &channel, job),
             )
-            .await
-            .map_err(|_| timed_out())??;
+            .await?;
             attached = true;
             self.answer_open(stream, &service, budget_ms, &accepted_services)
                 .await
@@ -399,10 +396,11 @@ fn report_child(result: Result<(), tokio::task::JoinError>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::Tls;
+    use super::super::test_support::{ends_at, settle, Tls};
     use super::*;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+    use tokio::time::timeout_at;
 
     async fn harness() -> (Arc<Client>, TcpListener, Tls) {
         let tls = Tls::new();
@@ -431,6 +429,35 @@ mod tests {
             listener,
             tls,
         )
+    }
+
+    #[tokio::test]
+    async fn silent_control_dial_retries_after_ten_seconds() {
+        let (client, listener, _tls) = harness().await;
+        tokio::time::pause();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let task = tokio::spawn(client.clone().run());
+        let (mut first, _) = settle(listener.accept()).await.unwrap().unwrap();
+        let mut received = Vec::new();
+        let mut closed = Box::pin(first.read_to_end(&mut received));
+        let margin = Duration::from_millis(1);
+        assert!(timeout_at(deadline - margin, &mut closed).await.is_err());
+        tokio::time::advance(2 * margin).await;
+        settle(closed)
+            .await
+            .expect("control connection did not close at its ten-second deadline")
+            .unwrap();
+        // The clock has stood still since the client gave up, so its delay starts now.
+        let retry = Instant::now() + Duration::from_secs(1);
+        let mut second = Box::pin(listener.accept());
+        assert!(timeout_at(retry - margin, &mut second).await.is_err());
+        tokio::time::advance(2 * margin).await;
+        settle(second)
+            .await
+            .expect("control connection did not retry after one second")
+            .unwrap();
+        client.gate.retire();
+        settle(task).await.unwrap().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1017,6 +1044,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ready_write_uses_the_original_open_deadline_under_backpressure() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, _listener, tls) = harness().await;
+        let origin = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let address = format!("127.0.0.1:{}", origin.local_addr().unwrap().port());
+        Arc::get_mut(&mut client)
+            .unwrap()
+            .config
+            .services
+            .get_mut("web")
+            .unwrap()
+            .location = serde_json::from_value(serde_json::json!(address)).unwrap();
+        let (hub, mut stream) = tls.pair().await;
+        socket2::SockRef::from(stream.get_ref().0)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(hub.get_ref().0)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        stream.get_mut().1.set_buffer_limit(Some(32768));
+        assert!(
+            timeout(Duration::from_millis(50), stream.write_all(&[0; 262144]))
+                .await
+                .is_err()
+        );
+
+        tokio::time::pause();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let accepted = HashSet::from(["web".into()]);
+        let answer = client.answer_open(stream, "web", 5_000, &accepted);
+        tokio::pin!(answer);
+        assert!(futures::poll!(&mut answer).is_pending());
+        assert_eq!(client.local_dials.count(), 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle(async {
+            while client.local_dials.count() != 0 {
+                assert!(futures::poll!(&mut answer).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the local dial did not finish");
+        let result = ends_at(deadline, answer).await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(client.active.count(), 0);
+        assert_eq!(client.local_dials.count(), 0);
+        drop(hub);
+    }
+
+    #[tokio::test]
     async fn local_dial_observes_hub_closure_and_clamps_valid_long_budgets() {
         for close_hub in [true, false] {
             let (mut client, listener, tls) = harness().await;
@@ -1060,6 +1138,9 @@ mod tests {
                 assert_eq!(client.local_dials.count(), 1);
                 assert_eq!(client.active.count(), 1);
                 tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::advance(Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
+                assert_eq!(client.local_dials.count(), 0);
                 tokio::time::resume();
                 assert!(matches!(
                     timeout(Duration::from_secs(1), protocol::read(&mut stream))

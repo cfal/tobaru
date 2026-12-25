@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{Duration, Instant};
 
 use super::protocol::{Id, Message};
-use super::state::{acquire, busy, timed_out, unavailable, Gate, Stop};
+use super::state::{acquire, before, busy, timed_out, unavailable, Gate, Stop};
 use super::stream::DataStream;
 use crate::config::tunnel::TunnelPeerConfig;
 use crate::counter::{Counter, Permit};
@@ -123,10 +123,7 @@ impl Peer {
             (rx, session)
         };
         let _wake = WakeOnDrop(session);
-        tokio::time::timeout_at(deadline, rx)
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|_| unavailable())?
+        before(deadline, async { rx.await.map_err(|_| unavailable())? }).await
     }
 }
 
@@ -289,7 +286,7 @@ impl SessionState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{expect_create_data, harness};
+    use super::super::test_support::{ends_at, expect_create_data, harness};
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -691,6 +688,26 @@ mod tests {
             .open("web", Instant::now() + Duration::from_secs(1))
             .await
             .is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_reply_uses_the_callers_absolute_deadline() {
+        let (peer, _session, _messages) = harness(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = ends_at(deadline, peer.open("web", deadline)).await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_open_reply_is_unavailable_instead_of_timed_out() {
+        let (peer, session, _messages) = harness(1);
+        let mut opening = Box::pin(peer.open("web", Instant::now() + Duration::from_secs(60)));
+        assert!(futures::poll!(&mut opening).is_pending());
+        session.close();
+        assert!(matches!(futures::poll!(&mut opening),
+            std::task::Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected));
+        assert_eq!(peer.active.count(), 0);
+        assert_eq!(peer.pending.count(), 0);
     }
 
     #[test]

@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+use tokio::time::{Duration, Instant};
 
 use super::broker::{Endpoint, Open, Peer, Session};
 use super::control::Pumps;
 use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{acquire, timed_out, unavailable, Gate};
+use super::state::{acquire, before, timed_out, unavailable, Gate};
 use super::stream::{Channel, DataStream, ServerIo};
 use super::tls;
 use crate::counter::{Counter, Permit};
@@ -87,23 +87,18 @@ impl Server {
         tls::socket_options(&stream)?;
         let acceptor =
             tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
-        let start = timeout(Duration::from_secs(3), acceptor)
-            .await
-            .map_err(|_| timed_out())??;
-        let mut stream = timeout_at(
+        let start = before(Instant::now() + Duration::from_secs(3), acceptor).await?;
+        let mut stream = before(
             deadline,
             start.into_stream_with(self.tls.clone(), |connection| {
                 connection.set_buffer_limit(Some(32768));
             }),
         )
-        .await
-        .map_err(|_| timed_out())??;
+        .await?;
         drop(handshake);
         let fingerprint = tls::identity(stream.get_ref().1)?;
         let identity = self.identities.get(&fingerprint).ok_or_else(unavailable)?;
-        let first = timeout_at(deadline, protocol::read(&mut stream))
-            .await
-            .map_err(|_| timed_out())??;
+        let first = before(deadline, protocol::read(&mut stream)).await?;
         match first {
             Message::ControlHello { peer, services, .. } if peer == *identity => {
                 let peer = self.peers.get(&peer).ok_or_else(unavailable)?.clone();
@@ -156,8 +151,8 @@ impl Server {
         let id = Id::new();
         let mut names: Vec<_> = services.iter().cloned().collect();
         names.sort();
-        timeout(
-            Duration::from_secs(10),
+        before(
+            Instant::now() + Duration::from_secs(10),
             protocol::write(
                 &mut stream,
                 &Message::ControlReady {
@@ -166,8 +161,7 @@ impl Server {
                 },
             ),
         )
-        .await
-        .map_err(|_| timed_out())??;
+        .await?;
         let mut pumps = Pumps::new(stream, None);
         let session = Arc::new(Session::new(
             id,
@@ -248,7 +242,7 @@ async fn exchange_open(
     if remaining == 0 {
         return Err(timed_out());
     }
-    timeout_at(
+    before(
         attachment_deadline.min(open_deadline),
         protocol::write(
             stream,
@@ -258,8 +252,7 @@ async fn exchange_open(
             },
         ),
     )
-    .await
-    .map_err(|_| timed_out())??;
+    .await?;
     match protocol::read(stream).await? {
         Message::Ready {} => Ok(()),
         Message::OpenFailed { code } => Err(io::Error::new(
@@ -297,19 +290,13 @@ async fn serve_data(
         session.wake.notify_waiters();
         return Err(unavailable());
     }
-    let exchange = timeout_at(
-        open.deadline,
-        exchange_open(
-            &mut channel.io,
-            &open.service,
-            open.deadline,
-            attachment_deadline,
-        ),
-    );
     let result = tokio::select! {
         biased;
         _ = open.reply.closed() => return Ok(()),
-        result = exchange => result.map_err(|_| timed_out()).and_then(|result| result),
+        result = before(
+            open.deadline,
+            exchange_open(&mut channel.io, &open.service, open.deadline, attachment_deadline),
+        ) => result,
     };
     if let Err(error) = result {
         let _ = open.reply.send(Err(error));

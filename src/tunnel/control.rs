@@ -3,10 +3,10 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, Instant};
 
 use super::protocol::{self, Message};
-use super::state::{timed_out, unavailable};
+use super::state::{before, unavailable};
 
 pub struct Pumps {
     pub incoming: mpsc::Receiver<Message>,
@@ -26,9 +26,9 @@ impl Pumps {
         tasks.spawn(async move {
             loop {
                 let message = match receive_timeout {
-                    Some(duration) => timeout(duration, protocol::read(&mut reader))
-                        .await
-                        .map_err(|_| timed_out())??,
+                    Some(duration) => {
+                        before(Instant::now() + duration, protocol::read(&mut reader)).await?
+                    }
                     None => protocol::read(&mut reader).await?,
                 };
                 incoming_tx.try_send(message).map_err(|_| unavailable())?;
@@ -36,12 +36,11 @@ impl Pumps {
         });
         tasks.spawn(async move {
             while let Some(message) = outgoing_rx.recv().await {
-                timeout(
-                    Duration::from_secs(10),
+                before(
+                    Instant::now() + Duration::from_secs(10),
                     protocol::write(&mut writer, &message),
                 )
-                .await
-                .map_err(|_| timed_out())??;
+                .await?;
             }
             Ok(())
         });
@@ -59,5 +58,24 @@ impl Pumps {
     pub async fn stop(&mut self) {
         self.incoming.close();
         self.tasks.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::ends_at;
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_control_write_expires_after_ten_seconds() {
+        let (stream, _peer) = tokio::io::duplex(1);
+        let mut pumps = Pumps::new(stream, None);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        pumps.send(Message::Ping { nonce: 1 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ended = ends_at(deadline, pumps.tasks.join_next()).await;
+        let result = ended.unwrap().unwrap();
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        pumps.stop().await;
     }
 }

@@ -1,7 +1,8 @@
-use super::super::test_support::{expect_create_data, harness, Tls};
+use super::super::test_support::{ends_at, expect_create_data, harness, settle, Tls};
 use super::*;
 use std::task::Poll;
 use tokio::io::AsyncReadExt;
+use tokio::time::{timeout, timeout_at};
 
 async fn channel(
     peer: &Peer,
@@ -47,23 +48,22 @@ fn hub(peer: &Arc<Peer>, tls: &Tls) -> Arc<Server> {
 }
 
 async fn block_server_writes(
-    channel: &mut Channel,
+    io: &mut ServerIo,
     agent: &tokio_rustls::client::TlsStream<TcpStream>,
 ) {
     use tokio::io::AsyncWriteExt;
-    socket2::SockRef::from(channel.io.get_ref().0)
+    socket2::SockRef::from(io.get_ref().0)
         .set_send_buffer_size(4096)
         .unwrap();
     socket2::SockRef::from(agent.get_ref().0)
         .set_recv_buffer_size(4096)
         .unwrap();
-    channel.io.get_mut().1.set_buffer_limit(Some(32768));
-    assert!(timeout(
-        Duration::from_millis(50),
-        channel.io.write_all(&[0; 262144])
-    )
-    .await
-    .is_err());
+    io.get_mut().1.set_buffer_limit(Some(32768));
+    assert!(
+        timeout(Duration::from_millis(50), io.write_all(&[0; 262144]))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn first_open_write_keeps_the_connection_setup_deadline_under_backpressure
     let mut caller = Box::pin(peer.open("web", Instant::now() + Duration::from_secs(60)));
     assert!(futures::poll!(&mut caller).is_pending());
     let (open, mut channel, agent) = channel(&peer, &session, &mut messages).await;
-    block_server_writes(&mut channel, &agent).await;
+    block_server_writes(&mut channel.io, &agent).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     let worker = tokio::spawn(serve_data(
         peer.clone(),
@@ -311,12 +311,54 @@ async fn first_open_write_keeps_the_connection_setup_deadline_under_backpressure
 }
 
 #[tokio::test]
+async fn open_write_uses_the_earlier_open_deadline_under_backpressure() {
+    let (mut stream, agent) = Tls::new().pair().await;
+    block_server_writes(&mut stream, &agent).await;
+    tokio::time::pause();
+    let open_deadline = Instant::now() + Duration::from_secs(5);
+    let exchange = exchange_open(
+        &mut stream,
+        "web",
+        open_deadline,
+        open_deadline + Duration::from_secs(55),
+    );
+    let result = ends_at(open_deadline, exchange).await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_ready_uses_the_original_open_deadline() {
+    let (peer, session, mut messages) = harness(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut caller = Box::pin(peer.open("web", deadline));
+    assert!(futures::poll!(&mut caller).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (open, channel, mut agent) = settle(channel(&peer, &session, &mut messages))
+        .await
+        .unwrap();
+    let worker = tokio::spawn(serve_data(
+        peer.clone(),
+        session.clone(),
+        channel,
+        open,
+        deadline + Duration::from_secs(55),
+    ));
+    assert!(matches!(
+        settle(protocol::read(&mut agent)).await.unwrap().unwrap(),
+        Message::Open { .. }
+    ));
+    assert!(ends_at(deadline, worker).await.unwrap().is_ok());
+    assert!(matches!(caller.await, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert_released(&peer);
+}
+
+#[tokio::test]
 async fn cancellation_interrupts_a_backpressured_open_write() {
     let (peer, session, mut messages) = harness(1);
     let mut caller = Box::pin(peer.open("web", Instant::now() + Duration::from_secs(60)));
     assert!(futures::poll!(&mut caller).is_pending());
     let (open, mut channel, agent) = channel(&peer, &session, &mut messages).await;
-    block_server_writes(&mut channel, &agent).await;
+    block_server_writes(&mut channel.io, &agent).await;
     tokio::time::pause();
     let mut worker = Box::pin(serve_data(
         peer.clone(),
@@ -402,6 +444,20 @@ async fn retirement_interrupts_accept_backoff() {
     gate.retire();
     assert!(matches!(futures::poll!(&mut run), Poll::Ready(Ok(()))));
     assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn blocked_control_ready_expires_after_ten_seconds() {
+    let (peer, _session, _messages) = harness(1);
+    let (mut stream, agent) = Tls::new().pair().await;
+    block_server_writes(&mut stream, &agent).await;
+    let accepted = peer.endpoint.accept().unwrap();
+    tokio::time::pause();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let control = Server::control(peer.clone(), vec![1], vec!["web".into()], stream, accepted);
+    let result = ends_at(deadline, control).await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert_released(&peer);
 }
 
 #[tokio::test(start_paused = true)]
@@ -685,6 +741,51 @@ async fn authenticated_control_replacement_closes_old_demand_and_preserves_new_s
 }
 
 #[tokio::test]
+async fn stalled_tls_uses_the_remaining_connection_deadline() {
+    use tokio::io::AsyncWriteExt;
+
+    let tls = Tls::new();
+    let (peer, _, _) = harness(1);
+    let server = hub(&peer, &tls);
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let (mut tcp, accepted) = timeout(Duration::from_secs(5), async {
+        let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
+            .await
+            .unwrap();
+        (tcp, listener.accept().await.unwrap().0)
+    })
+    .await
+    .unwrap();
+    let permit = server.endpoint.accept().unwrap();
+    let handshake = server.handshakes.acquire(server.max_handshakes).unwrap();
+    let s = server.clone();
+    tokio::time::pause();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let worker = tokio::spawn(async move { s.connection(accepted, permit, handshake).await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut client = rustls::ClientConnection::new(
+        tls.connector.config().clone(),
+        "localhost".try_into().unwrap(),
+    )
+    .unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    settle(tcp.write_all(&hello)).await.unwrap().unwrap();
+    let mut response = [0; 5];
+    settle(tcp.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response[0], 22);
+    assert_eq!(server.handshakes.count(), 1);
+    let result = ends_at(deadline, worker).await.unwrap();
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert_eq!(server.handshakes.count(), 0);
+    assert_released(&peer);
+}
+
+#[tokio::test]
 async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
     for authenticated in [false, true] {
         let tls = Tls::new();
@@ -702,18 +803,18 @@ async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
         let permit = server.endpoint.accept().unwrap();
         let handshake = server.handshakes.acquire(server.max_handshakes).unwrap();
         let s = server.clone();
+        tokio::time::pause();
         let started = Instant::now();
         let mut worker =
             tokio::spawn(async move { s.connection(accepted, permit, handshake).await });
+        tokio::task::yield_now().await;
         let _agent: Box<dyn crate::async_stream::AsyncStream> = if authenticated {
-            let agent = timeout(
-                Duration::from_secs(5),
-                tls.connector.connect("localhost".try_into().unwrap(), tcp),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            timeout(Duration::from_secs(1), async {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let agent = settle(tls.connector.connect("localhost".try_into().unwrap(), tcp))
+                .await
+                .unwrap()
+                .unwrap();
+            settle(async {
                 while server.handshakes.count() != 0 {
                     tokio::task::yield_now().await;
                 }
@@ -724,14 +825,12 @@ async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
         } else {
             Box::new(tcp)
         };
-        tokio::time::pause();
-        let before_expiry = Duration::from_secs(if authenticated { 9 } else { 2 });
-        assert!(timeout_at(started + before_expiry, &mut worker)
-            .await
-            .is_err());
+        let deadline = started + Duration::from_secs(if authenticated { 10 } else { 3 });
+        let margin = Duration::from_millis(1);
+        assert!(timeout_at(deadline - margin, &mut worker).await.is_err());
         assert_eq!(peer.endpoint.accepted.count(), 1);
         assert_eq!(server.handshakes.count(), usize::from(!authenticated));
-        let result = timeout_at(started + before_expiry + Duration::from_secs(2), worker)
+        let result = timeout_at(deadline + margin, worker)
             .await
             .expect("silent ingress did not expire")
             .unwrap();
