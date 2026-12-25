@@ -1,8 +1,9 @@
 //! Provides the tobaru library for the program, tests and fuzz targets, with no stable interface.
 //!
 //! Dependencies run from `lifecycle` to listeners and tunnels, from `tcp` to `http`,
-//! and from both `tcp` and `http` to `backend`. These modules use `config`, which
-//! depends on `http::syntax` only to validate header names and values.
+//! and from both to `backend`, which uses `tunnel` to reach services behind a tunnel.
+//! All of them use `config`. The only cycle is that `config` uses `http::syntax` to
+//! validate header names and values.
 
 mod backend;
 pub mod cli;
