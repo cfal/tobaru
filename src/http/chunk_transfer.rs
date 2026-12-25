@@ -1,6 +1,3 @@
-#[cfg(test)]
-use std::collections::HashMap;
-
 use memchr::{memchr, memmem};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -64,22 +61,13 @@ pub struct ChunkTransfer {
     trailer_header_buf: [u8; TRAILER_HEADER_LEN],
     trailer_fields: usize,
     trailer_bytes: usize,
-    #[cfg(test)]
-    trailer_headers: HashMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ChunkTransferState {
-    ReadSize {
-        cached_len: usize,
-    },
-    ReadData {
-        chunk_len: usize,
-        remaining_len: usize,
-    },
-    ReadTrailer {
-        cached_len: usize,
-    },
+    ReadSize { cached_len: usize },
+    ReadData { remaining_len: usize },
+    ReadTrailer { cached_len: usize },
     Done,
 }
 
@@ -91,8 +79,6 @@ impl ChunkTransfer {
             trailer_header_buf: [0u8; TRAILER_HEADER_LEN],
             trailer_fields: 0,
             trailer_bytes: 0,
-            #[cfg(test)]
-            trailer_headers: HashMap::new(),
         }
     }
 
@@ -102,7 +88,7 @@ impl ChunkTransfer {
         maybe_forward_stream: &mut Option<&mut T>,
     ) -> std::io::Result<usize>
     where
-        T: AsyncWrite + Unpin + ?Sized,
+        T: AsyncWrite + Unpin,
     {
         use ChunkTransferState::*;
 
@@ -210,7 +196,6 @@ impl ChunkTransfer {
                             // Transition to the next state
                             if chunk_len > 0 {
                                 self.state = ChunkTransferState::ReadData {
-                                    chunk_len,
                                     // provided chunk length doesn't include \r\n, but we want to
                                     // include it when forwarding the data chunk itself.
                                     remaining_len: chunk_len.checked_add(2).ok_or_else(|| {
@@ -237,7 +222,7 @@ impl ChunkTransfer {
                                 cached_len: new_cached_len,
                             };
 
-                            // We consumed all the data provided in this `run` call (`unused`)
+                            // We consumed all the data provided in this `run_prefix` call (`unused`)
                             start_offset += copy_len; // Consume the bytes we copied
 
                             // If we got here, we've used all the data, the read size buf is still
@@ -246,10 +231,7 @@ impl ChunkTransfer {
                         }
                     }
                 }
-                ReadData {
-                    chunk_len,
-                    remaining_len,
-                } => {
+                ReadData { remaining_len } => {
                     let forward_len = std::cmp::min(unused.len(), remaining_len);
                     for remaining in [2, 1] {
                         if remaining_len >= remaining {
@@ -276,7 +258,6 @@ impl ChunkTransfer {
                     } else {
                         // Still more data needed for this chunk
                         self.state = ChunkTransferState::ReadData {
-                            chunk_len,
                             remaining_len: new_remaining_len,
                         }
                     }
@@ -337,9 +318,6 @@ impl ChunkTransfer {
                                         "Framing or routing field in HTTP trailers",
                                     ));
                                 }
-                                #[cfg(test)]
-                                self.trailer_headers
-                                    .insert(name.to_ascii_lowercase(), _value.to_owned());
 
                                 self.state = ChunkTransferState::ReadTrailer { cached_len: 0 };
                             } else {
@@ -381,695 +359,219 @@ impl ChunkTransfer {
         Ok(start_offset)
     }
 
-    #[cfg(test)]
-    pub async fn run<T: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        data: &[u8],
-        stream: &mut Option<&mut T>,
-    ) -> std::io::Result<()> {
-        if self.run_prefix(data, stream).await? != data.len() {
-            return Err(std::io::Error::other(
-                "extra data received after chunked transfer completion",
-            ));
-        }
-        Ok(())
-    }
-
     pub fn is_done(&self) -> bool {
         self.state == ChunkTransferState::Done
-    }
-
-    #[cfg(test)]
-    pub fn trailer_headers(&mut self) -> &mut HashMap<String, String> {
-        &mut self.trailer_headers
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::io::{AsyncWriteExt, BufWriter};
-    use tokio::time::timeout;
+    use std::io::ErrorKind;
 
-    #[tokio::test]
-    async fn prefix_transfer_retains_next_message_and_validates_terminators() {
+    use crate::test_util::checked;
+
+    struct Call {
+        // Offset in the wire where the piece that was fed ends.
+        end: usize,
+        result: std::io::Result<usize>,
+        // Says whether the decoder reported the body as complete after the call.
+        done: bool,
+    }
+
+    // Feeds the pieces between the cuts to a new decoder, one call for each piece that is not
+    // empty, and stops at the first refusal. Returns every call and, when it forwards, the
+    // forwarded bytes.
+    async fn run(wire: &[u8], cuts: &[usize], forward: bool) -> (Vec<Call>, Option<Vec<u8>>) {
         let mut transfer = ChunkTransfer::new();
-        let mut sink = None::<&mut Vec<u8>>;
-        let body = b"1\r\na\r\n0\r\n\r\n";
-        let input = [body.as_slice(), b"NEXT"].concat();
-        assert_eq!(
-            transfer.run_prefix(&input, &mut sink).await.unwrap(),
-            body.len()
-        );
-        assert!(transfer.is_done());
-        for input in [b"1\r\naXX".as_slice(), b"1\r\na\rX"] {
-            assert!(ChunkTransfer::new()
-                .run_prefix(input, &mut sink)
-                .await
-                .is_err());
-        }
-        let overflow = format!("{:X}\r\n", usize::MAX);
-        assert!(ChunkTransfer::new()
-            .run_prefix(overflow.as_bytes(), &mut sink)
-            .await
-            .is_err());
-        let mut fragmented = ChunkTransfer::new();
-        fragmented.run_prefix(b"1\r\na\r", &mut sink).await.unwrap();
-        assert!(fragmented.run_prefix(b"X", &mut sink).await.is_err());
-    }
-
-    // Helper struct to act as a mock AsyncWrite target
-    struct MockWriter {
-        buf: BufWriter<Vec<u8>>,
-    }
-
-    impl MockWriter {
-        fn new() -> Self {
-            Self {
-                buf: BufWriter::new(Vec::new()),
-            }
-        }
-
-        async fn get_written_data(mut self) -> Vec<u8> {
-            self.buf.flush().await.expect("Failed to flush mock writer");
-            self.buf.into_inner()
-        }
-    }
-
-    // Implement AsyncWrite for our MockWriter
-    // (Simplified for testing - only needs write_all and flush)
-    impl AsyncWrite for MockWriter {
-        fn poll_write(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::pin::Pin::new(&mut self.buf).poll_write(cx, buf)
-        }
-
-        fn poll_flush(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.buf).poll_flush(cx)
-        }
-
-        fn poll_shutdown(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.buf).poll_shutdown(cx)
-        }
-    }
-
-    // Helper function to run the transfer process with fragmentation
-    async fn run_transfer_fragmented(
-        input_fragments: &[&[u8]],
-        forward: bool,
-    ) -> (std::io::Result<()>, ChunkTransfer, Option<Vec<u8>>) {
-        let mut transfer = ChunkTransfer::new();
-        let mut writer = if forward {
-            Some(MockWriter::new())
-        } else {
-            None
-        };
-        let mut final_result = Ok(());
-
-        for (i, fragment) in input_fragments.iter().enumerate() {
-            // Check if we are already done *before* calling run again
-            if transfer.is_done() && !fragment.is_empty() {
-                // If already done and there's more data, it might be an error depending on protocol
-                // The `run` method itself handles data after Done *within* a single call.
-                // This simulates receiving more data *after* completion.
-                final_result = Err(std::io::Error::other(format!(
-                    "Extra data fragment {} received after completion",
-                    i
-                )));
-                break;
-            }
-
-            if fragment.is_empty() {
-                // Skip empty fragments if any
+        let mut written = Vec::new();
+        let mut sink = forward.then_some(&mut written);
+        let mut calls = Vec::new();
+        let mut start = 0;
+        for end in cuts.iter().copied().chain([wire.len()]) {
+            let piece = &wire[start..end];
+            start = end;
+            if piece.is_empty() {
                 continue;
             }
+            let result = transfer.run_prefix(piece, &mut sink).await;
+            let failed = result.is_err();
+            calls.push(Call {
+                end,
+                result,
+                done: transfer.is_done(),
+            });
+            if failed {
+                break;
+            }
+        }
+        (calls, forward.then_some(written))
+    }
 
-            let mut opt_writer_ref = writer.as_mut();
-            match transfer.run(fragment, &mut opt_writer_ref).await {
-                Ok(_) => {}
-                Err(e) => {
-                    final_result = Err(e);
-                    break; // Stop processing on first error
+    // Returns the wire as the text that a failing assertion shows.
+    fn shown(wire: &[u8]) -> String {
+        format!("{:?}", String::from_utf8_lossy(wire))
+    }
+
+    struct Accepted {
+        wire: Vec<u8>,
+        // Number of bytes at the start of the wire that belong to the body.
+        body: usize,
+        cuts: Vec<usize>,
+    }
+
+    fn accepted(body: &[u8], rest: &[u8], cuts: &[usize]) -> Accepted {
+        Accepted {
+            wire: [body, rest].concat(),
+            body: body.len(),
+            cuts: cuts.to_vec(),
+        }
+    }
+
+    #[rustfmt::skip]
+    fn accepted_bodies() -> Vec<Accepted> {
+        let one = b"A\r\n0123456789\r\n0\r\n\r\n";
+        let trailers = b"3\r\nABC\r\n0\r\nTrailer-Key: Trailer Value\r\nAnother: Yes\r\n\r\n";
+        let wide = [b"AB\r\n".as_slice(), &[b'X'; 0xAB], b"\r\n0\r\n\r\n"].concat();
+        vec![
+            accepted(one, b"", &[]),
+            accepted(one, b"", &[2]), // A cut falls inside the size line.
+            accepted(one, b"", &[7, 15]), // Cuts fall inside the chunk data and right after its CRLF.
+            accepted(one, b"", &[14]), // A cut falls between the CR and the LF after the chunk data.
+            accepted(one, b"", &[17]), // A cut falls between the CR and the LF of the last size line.
+            accepted(b"3\r\nABC\r\n5\r\n12345\r\n0\r\n\r\n", b"", &[]),
+            accepted(b"0\r\n\r\n", b"", &[]),
+            accepted(b"0\r\n\r\n", b"", &[4]), // A cut falls between the CR and the LF of the last line.
+            accepted(&wide, b"", &[1, 4, 14, 175]), // Cuts fall inside the hex digits, the chunk data and before its CRLF.
+            accepted(trailers, b"", &[]),
+            accepted(trailers, b"", &[15, 39, 54]), // Cuts fall inside a trailer name, after a trailer and between the CR and LF of the last line.
+            accepted(b"A\r\n0123456789\r\n5\r\nABCDE\r\n0\r\nTrailer: Value\r\n\r\n", b"", &[1, 7, 17, 36]), // Cuts fall inside the size line, the chunk data, the next size line and the trailer line.
+            accepted(b"A;extension=value\r\n0123456789\r\n0\r\n\r\n", b"", &[]),
+            accepted(b"A;extension=value\r\n0123456789\r\n0;last=chunk\r\n\r\n", b"", &[5, 19, 31, 33, 45]), // Cuts fall inside both size lines.
+            accepted(b"A ; extension=value \r\n0123456789\r\n0\r\n\r\n", b"", &[]),
+            accepted(b"1 ; foo=\"a;\\\"b\"; flag\r\nx\r\n0\r\nX-End: ok\r\n\r\n", b"", &[]),
+            accepted(b"1\r\na\r\n0\r\n\r\n", b"NEXT", &[]),
+            accepted(b"0\r\nTrailer: Val\r\n\r\n", b"ExtraData", &[]),
+            accepted(b"0\r\n\r\n", b"ExtraData", &[5]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn accepted_bodies_are_forwarded_and_only_the_body_is_consumed() {
+        checked(async {
+            for row in accepted_bodies() {
+                for forward in [true, false] {
+                    let context = format!("{} cut at {:?}", shown(&row.wire), row.cuts);
+                    let (calls, written) = run(&row.wire, &row.cuts, forward).await;
+                    // Every piece is fed. After each call exactly the body or the piece is consumed,
+                    // and the decoder reports completion as soon as the body is consumed.
+                    assert_eq!(calls.len(), row.cuts.len() + 1, "{context}");
+                    let mut consumed = 0;
+                    for call in &calls {
+                        consumed += call.result.as_ref().unwrap();
+                        assert_eq!(consumed, call.end.min(row.body), "{context}");
+                        assert_eq!(call.done, call.end >= row.body, "{context}");
+                    }
+                    if let Some(written) = written {
+                        assert_eq!(written, row.wire[..row.body], "{context}");
+                    }
                 }
             }
-        }
-
-        // Check for error if not done after all fragments processed (unless error already occurred)
-        if final_result.is_ok() && !transfer.is_done() {
-            // Special case: Input might be valid but incomplete (e.g. missing final 0\r\n\r\n)
-            // We consider this an error for testing purposes, assuming complete streams.
-            final_result = Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof, // More specific?
-                "Transfer did not reach Done state after all fragments",
-            ));
-        }
-
-        let written_data = if let Some(w) = writer {
-            Some(w.get_written_data().await)
-        } else {
-            None
-        };
-
-        (final_result, transfer, written_data)
-    }
-
-    #[tokio::test]
-    async fn test_single_chunk_no_fragmentation() {
-        let input = b"A\r\n0123456789\r\n0\r\n\r\n";
-        let expected_forward = input; // Expect everything to be forwarded
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_multiple_chunks_no_fragmentation() {
-        let input = b"3\r\nABC\r\n5\r\n12345\r\n0\r\n\r\n";
-        let expected_forward = input;
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_zero_length_chunk_termination() {
-        let input = b"0\r\n\r\n";
-        let expected_forward = input;
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_fragmented_size_line() {
-        let fragments = [b"A\r".as_slice(), b"\n0123456789\r\n0\r\n\r\n".as_slice()];
-        let expected_forward = b"A\r\n0123456789\r\n0\r\n\r\n";
-        let (result, transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-    }
-
-    #[tokio::test]
-    async fn test_fragmented_size_line_mid_hex() {
-        let expected_len = 0xAB; // 171 bytes
-        let chunk_data = vec![b'X'; expected_len];
-        let mut full_input = Vec::new();
-        full_input.extend_from_slice(b"AB\r\n");
-        full_input.extend_from_slice(&chunk_data);
-        full_input.extend_from_slice(b"\r\n0\r\n\r\n");
-
-        let fragments_dynamic = [
-            b"A".as_slice(),
-            b"B\r\n".as_slice(),
-            &chunk_data[0..10],
-            &chunk_data[10..],
-            b"\r\n0\r\n\r\n".as_slice(),
-        ];
-
-        let (result, transfer, written_data) =
-            run_transfer_fragmented(&fragments_dynamic, true).await;
-
-        assert!(result.is_ok(), "Result was {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), full_input);
-    }
-
-    #[tokio::test]
-    async fn test_fragmented_chunk_data() {
-        let fragments = [
-            b"A\r\n0123".as_slice(),
-            b"456789\r\n".as_slice(),
-            b"0\r\n\r\n".as_slice(),
-        ];
-        let expected_forward = b"A\r\n0123456789\r\n0\r\n\r\n";
-        let (result, transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-    }
-
-    #[tokio::test]
-    async fn test_fragmented_chunk_crlf() {
-        let fragments = [b"A\r\n0123456789\r".as_slice(), b"\n0\r\n\r\n".as_slice()];
-        let expected_forward = b"A\r\n0123456789\r\n0\r\n\r\n";
-        let (result, transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-    }
-
-    #[tokio::test]
-    async fn test_fragmented_zero_chunk_line() {
-        let fragments = [b"A\r\n0123456789\r\n0\r".as_slice(), b"\n\r\n".as_slice()];
-        let expected_forward = b"A\r\n0123456789\r\n0\r\n\r\n";
-        let (result, transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-    }
-
-    #[tokio::test]
-    async fn test_fragmented_final_crlf() {
-        let fragments = [b"0\r\n\r".as_slice(), b"\n".as_slice()];
-        let expected_forward = b"0\r\n\r\n";
-        let (result, transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-    }
-
-    #[tokio::test]
-    async fn test_with_trailers_no_fragmentation() {
-        let input = b"3\r\nABC\r\n0\r\nTrailer-Key: Trailer Value\r\nAnother: Yes\r\n\r\n";
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), input);
-        assert_eq!(transfer.trailer_headers().len(), 2);
-        assert_eq!(
-            transfer.trailer_headers().get("trailer-key"),
-            Some(&"Trailer Value".to_string())
-        );
-        assert_eq!(
-            transfer.trailer_headers().get("another"),
-            Some(&"Yes".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_with_trailers_fragmented() {
-        let fragments = [
-            b"3\r\nABC\r\n0\r\nTrai".as_slice(),
-            b"ler-Key: Trailer Value\r\n".as_slice(),
-            b"Another: Yes\r\n\r".as_slice(),
-            b"\n".as_slice(),
-        ];
-        let expected_forward =
-            b"3\r\nABC\r\n0\r\nTrailer-Key: Trailer Value\r\nAnother: Yes\r\n\r\n";
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert_eq!(transfer.trailer_headers().len(), 2);
-        assert_eq!(
-            transfer.trailer_headers().get("trailer-key"),
-            Some(&"Trailer Value".to_string())
-        );
-        assert_eq!(
-            transfer.trailer_headers().get("another"),
-            Some(&"Yes".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_no_forwarding() {
-        let input = b"A\r\n0123456789\r\n0\r\n\r\n";
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], false).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert!(written_data.is_none()); // No writer was provided
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn invalid_chunk_metadata_is_never_forwarded_even_when_fragmented() {
-        for line in [
-            "+1",
-            " 1",
-            "1 ",
-            "1\t",
-            "1\n",
-            "1;foo=\r0",
-            "1;foo=\u{7f}",
-            "1;",
-            "1;=value",
-            "1;foo=",
-            "1;foo=\"unterminated",
-            "1;foo=\"ok\"junk",
-        ] {
-            let wire = format!("{line}\r\nx\r\n0\r\n\r\n");
-            for split in 0..=wire.len() {
-                let (result, _, written) = run_transfer_fragmented(
-                    &[&wire.as_bytes()[..split], &wire.as_bytes()[split..]],
-                    true,
-                )
-                .await;
-                assert!(result.is_err(), "{line:?} at {split}");
-                assert!(written.unwrap().is_empty(), "{line:?} at {split}");
-            }
-        }
-        for line in [
-            " X-Key: value",
-            "X-Key : value",
-            "X-Key: a\nb",
-            "X-Key: a\rb",
-            "Content-Length: 0",
-            "Transfer-Encoding: chunked",
-            "Host: other",
-            "Connection: keep-alive",
-        ] {
-            let wire = format!("0\r\n{line}\r\n\r\n");
-            for split in 0..=wire.len() {
-                let (result, _, written) = run_transfer_fragmented(
-                    &[&wire.as_bytes()[..split], &wire.as_bytes()[split..]],
-                    true,
-                )
-                .await;
-                assert!(result.is_err(), "{line:?} at {split}");
-                assert_eq!(written.unwrap(), b"0\r\n", "{line:?} at {split}");
-            }
-        }
-        let wire = b"1 ; foo=\"a;\\\"b\"; flag\r\nx\r\n0\r\nX-End: ok\r\n\r\n";
-        let (result, transfer, written) = run_transfer_fragmented(&[wire], true).await;
-        result.unwrap();
-        assert!(transfer.is_done());
-        assert_eq!(written.unwrap(), wire);
-    }
-
-    #[tokio::test]
-    async fn test_error_invalid_hex_size() {
-        let input = b"G\r\nData\r\n";
-        let (result, transfer, _) = run_transfer_fragmented(&[input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "invalid hex size");
-        let overflow = b"ffffffffffffffffffff\r\n";
-        let (result, _, _) = run_transfer_fragmented(&[overflow], true).await;
-        let reason = result.unwrap_err().to_string();
-        assert!(reason.starts_with("invalid hex size: "));
-        assert!(!reason.contains("ffff"));
-        assert!(!transfer.is_done()); // Should not be done on error
-    }
-
-    #[tokio::test]
-    async fn test_error_empty_size_line_content() {
-        // Only CRLF on the size line
-        let input = b"\r\nData\r\n";
-        let (result, transfer, _) = run_transfer_fragmented(&[input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("empty chunk size line"));
-        assert!(!transfer.is_done());
-    }
-
-    #[tokio::test]
-    async fn test_error_size_line_only_extension() {
-        // Starts with ';', no hex part
-        let input = b";extension\r\nData\r\n";
-        let (result, transfer, _) = run_transfer_fragmented(&[input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("chunk size hex part is empty"));
-        assert!(!transfer.is_done());
-    }
-
-    #[tokio::test]
-    async fn test_error_size_line_too_long() {
-        // CHUNK_SIZE_LINE_MAX_LEN is 64. Input > 64 bytes before \r\n
-        let long_line = vec![b'1'; CHUNK_SIZE_LINE_MAX_LEN];
-        let mut input = long_line;
-        input.extend_from_slice(b"A\r\nData\r\n"); // Add one more byte to exceed limit
-
-        let (result, transfer, _) = run_transfer_fragmented(&[&input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Other); // Buffer full error
-        assert!(err.to_string().contains("exceeded max length"));
-        assert!(!transfer.is_done());
-    }
-
-    #[tokio::test]
-    async fn test_error_trailer_line_too_long() {
-        let mut input = b"0\r\n".to_vec();
-        // TRAILER_HEADER_LEN is 4096. Create a line longer than that.
-        let long_trailer = vec![b'a'; TRAILER_HEADER_LEN + 1];
-        input.extend_from_slice(&long_trailer);
-        input.extend_from_slice(b"\r\n\r\n");
-
-        let (result, transfer, _) = run_transfer_fragmented(&[&input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Other); // Buffer full error
-        assert!(err
-            .to_string()
-            .contains("could not read trailer header, line exceeded max length"));
-        assert!(!transfer.is_done());
-    }
-
-    #[tokio::test]
-    async fn test_error_invalid_trailer_format() {
-        let input = b"0\r\nInvalid Header Line\r\n\r\n";
-        let (result, transfer, _) = run_transfer_fragmented(&[input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("invalid trailer header format"));
-        assert!(!transfer.is_done());
-    }
-
-    #[tokio::test]
-    async fn test_error_data_after_final_trailer_crlf_same_run() {
-        // This error happens if more data is provided *within the same `run` call* after the final \r\n
-        let input = b"0\r\nTrailer: Val\r\n\r\nExtraData";
-        // run_transfer_fragmented calls run once for the whole slice
-        let (result, transfer, _) = run_transfer_fragmented(&[input], true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        assert!(err
-            .to_string()
-            .contains("extra data received after chunked transfer completion"));
-        // State becomes Done *before* the error check for extra data within the *same* run call.
-        assert_eq!(transfer.state, ChunkTransferState::Done);
-    }
-
-    #[tokio::test]
-    async fn test_error_data_after_final_trailer_crlf_separate_run() {
-        // This error happens if more data is provided *in a subsequent `run` call* after the final \r\n
-        let fragments = [b"0\r\n\r\n".as_slice(), b"ExtraData".as_slice()];
-        // run_transfer_fragmented calls run for each fragment
-        let (result, transfer, _) = run_transfer_fragmented(&fragments, true).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        // This error comes from the helper function detecting data after done state was reached.
-        assert!(err
-            .to_string()
-            .contains("Extra data fragment 1 received after completion"));
-        assert!(transfer.is_done()); // Should be done after the first fragment
-    }
-
-    #[tokio::test]
-    async fn test_state_transitions_detailed() {
-        let mut transfer = ChunkTransfer::new();
-        let mut writer = MockWriter::new();
-        let mut opt_writer_ref = Some(&mut writer as &mut (dyn AsyncWrite + Unpin));
-
-        // Initial state
-        assert_eq!(
-            transfer.state,
-            ChunkTransferState::ReadSize { cached_len: 0 }
-        );
-        assert!(transfer.read_size_buf.is_empty());
-
-        // 1. Send partial size "A"
-        transfer.run(b"A", &mut opt_writer_ref).await.unwrap();
-        assert_eq!(
-            transfer.state,
-            ChunkTransferState::ReadSize { cached_len: 1 } // State reflects vec len
-        );
-        assert_eq!(&transfer.read_size_buf, b"A");
-
-        // 2. Send rest of size ("\r\n") and partial data ("0123")
-        // Input: b"\r\n0123"
-        transfer
-            .run(b"\r\n0123", &mut opt_writer_ref)
-            .await
-            .unwrap();
-        // Should have parsed "A" (10), forwarded "A\r\n". Consumed "\r\n" from input.
-        // Then started reading data. Forwarded "0123". Consumed "0123" from input.
-        // State should now be ReadData, expecting 10 bytes total chunk data + 2 (\r\n) = 12 bytes.
-        // We forwarded 4 bytes data ("0123"), so 12 - 4 = 8 remaining (6 data + CRLF).
-        match transfer.state {
-            ChunkTransferState::ReadData {
-                chunk_len,
-                remaining_len,
-            } => {
-                assert_eq!(chunk_len, 10);
-                assert_eq!(remaining_len, 10 + 2 - 4); // chunk_len + \r\n - forwarded_data
-            }
-            _ => panic!("Incorrect state: {:?}", transfer.state),
-        }
-        assert!(transfer.read_size_buf.is_empty()); // Size buf cleared
-
-        // 3. Send rest of data ("456789\r\n") and partial next size ("5\r")
-        // Input: b"456789\r\n5\r"
-        transfer
-            .run(b"456789\r\n5\r", &mut opt_writer_ref)
-            .await
-            .unwrap();
-        // Should have forwarded "456789\r\n". Consumed "456789\r\n" from input. Chunk finished.
-        // Started reading next size. Read "5\r". Consumed "5\r" from input.
-        // Waiting for "\n" for the size line.
-        assert_eq!(
-            transfer.state,
-            ChunkTransferState::ReadSize { cached_len: 2 } // State reflects vec len
-        );
-        assert_eq!(&transfer.read_size_buf, b"5\r"); // Contains "5\r"
-
-        // 4. Send rest of size ("\n"), all data for second chunk ("ABCDE\r\n"), zero chunk ("0\r\n"), and partial trailer ("Trailer:")
-        // Input: b"\nABCDE\r\n0\r\nTrailer:"
-        transfer
-            .run(b"\nABCDE\r\n0\r\nTrailer:", &mut opt_writer_ref)
-            .await
-            .unwrap();
-        // Should parse size 5. Forward "5\r\n". Consume "\n".
-        // Read data + CRLF. Forward "ABCDE\r\n". Consume "ABCDE\r\n".
-        // Read size 0. Forward "0\r\n". Consume "0\r\n".
-        // Start reading trailers. Read "Trailer:". Consume "Trailer:".
-        // Waiting for "\r\n" for trailer line.
-        match transfer.state {
-            ChunkTransferState::ReadTrailer { cached_len } => {
-                // Trailer buffer holds the partial line
-                assert_eq!(cached_len, 8); // "Trailer:" length is 8
-                assert_eq!(&transfer.trailer_header_buf[0..cached_len], b"Trailer:");
-            }
-            _ => panic!("Incorrect state: {:?}", transfer.state),
-        }
-        assert!(transfer.read_size_buf.is_empty()); // Size buf still empty
-
-        // 5. Send rest of trailer (" Value\r\n") and final CRLFs ("\r\n")
-        // Input: b" Value\r\n\r\n"
-        transfer
-            .run(b" Value\r\n\r\n", &mut opt_writer_ref)
-            .await
-            .unwrap();
-        // Should read " Value\r\n". Parse trailer "Trailer: Value". Forward "Trailer: Value\r\n". Consume " Value\r\n".
-        // Should read "\r\n". This is the empty line ending trailers. Forward "\r\n". Consume "\r\n".
-        // State becomes Done.
-        assert!(transfer.is_done());
-        assert_eq!(
-            transfer.trailer_headers().get("trailer"), // Keys are lowercased
-            Some(&"Value".to_string())                 // Values stored as trimmed strings
-        );
-
-        // Check final forwarded data
-        let expected_forward = b"A\r\n0123456789\r\n5\r\nABCDE\r\n0\r\nTrailer: Value\r\n\r\n";
-        let written_data = writer.get_written_data().await;
-        assert_eq!(written_data, expected_forward);
-    }
-
-    #[tokio::test]
-    async fn test_chunk_extension_ignored() {
-        // Chunk extensions are allowed but generally ignored by intermediaries unless specified.
-        // This implementation should ignore them *for parsing size* but forward them.
-        let input = b"A;extension=value\r\n0123456789\r\n0\r\n\r\n";
-        let expected_forward = input; // Forward includes the extension part of the size line
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_chunk_extension_fragmented() {
-        let fragments = [
-            b"A;ext".as_slice(),
-            b"ension=value\r\n".as_slice(),
-            b"0123456789\r\n".as_slice(),
-            b"0;".as_slice(), // Zero chunk with extension
-            b"last=chunk\r\n".as_slice(),
-            b"\r\n".as_slice(), // End of trailers (empty)
-        ];
-        let expected_forward = b"A;extension=value\r\n0123456789\r\n0;last=chunk\r\n\r\n";
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&fragments, true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_chunk_extension_with_space_before_crlf() {
-        // While discouraged, parsers should handle optional whitespace.
-        let input = b"A ; extension=value \r\n0123456789\r\n0\r\n\r\n";
-        // We parse 'A', ignoring ';...' but forward the original line
-        let expected_forward = input;
-        let (result, mut transfer, written_data) = run_transfer_fragmented(&[input], true).await;
-
-        assert!(result.is_ok(), "Result was: {:?}", result);
-        assert!(transfer.is_done());
-        assert_eq!(written_data.unwrap(), expected_forward);
-        assert!(transfer.trailer_headers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_hang_on_final_chunk_in_single_buffer() {
-        let mut transfer = ChunkTransfer::new();
-        let mut writer = MockWriter::new();
-        let mut opt_writer_ref = Some(&mut writer as &mut (dyn AsyncWrite + Unpin));
-
-        let final_chunk_and_termination = b"0\r\n\r\n";
-
-        let processing_result = timeout(
-            Duration::from_millis(100), // A short timeout is enough to detect a hang.
-            transfer.run(final_chunk_and_termination, &mut opt_writer_ref),
-        )
+        })
         .await;
+    }
 
-        assert!(
-            processing_result.is_ok(),
-            "The 'run' method timed out, indicating a hang."
-        );
+    // Refused input, where it is cut, and what the refusing call reports.
+    #[rustfmt::skip]
+    fn refused() -> Vec<(Vec<u8>, &'static [usize], ErrorKind, &'static str)> {
+        let whole: &[usize] = &[];
+        vec![
+            (b"G\r\nData\r\n".to_vec(), whole, ErrorKind::InvalidData, "invalid hex size"),
+            (b"\r\nData\r\n".to_vec(), whole, ErrorKind::InvalidData, "empty chunk size line"),
+            (b";extension\r\nData\r\n".to_vec(), whole, ErrorKind::InvalidData, "chunk size hex part is empty"),
+            (b"1;\r\n".to_vec(), whole, ErrorKind::InvalidData, "Invalid chunk extension"),
+            (b"1\n\r\n".to_vec(), whole, ErrorKind::InvalidData, "Control character in chunk size line"),
+            ([vec![b'1'; CHUNK_SIZE_LINE_MAX_LEN].as_slice(), b"A\r\nData\r\n"].concat(), whole, ErrorKind::Other, "chunk size line exceeded max length (74) without CRLF"),
+            (format!("{:X}\r\n", usize::MAX).into_bytes(), whole, ErrorKind::Other, "Chunk size overflow"),
+            (b"1\r\naXX".to_vec(), whole, ErrorKind::Other, "Chunk data is not terminated by CRLF"),
+            (b"1\r\na\rX".to_vec(), whole, ErrorKind::Other, "Chunk data is not terminated by CRLF"),
+            (b"1\r\na\rX".to_vec(), &[5], ErrorKind::Other, "Chunk data is not terminated by CRLF"), // The cut comes before the wrong byte.
+            (b"0\r\nInvalid Header Line\r\n\r\n".to_vec(), whole, ErrorKind::InvalidData, "invalid trailer header format: HTTP field is missing a colon"),
+            (b"0\r\nHost: other\r\n\r\n".to_vec(), whole, ErrorKind::InvalidData, "Framing or routing field in HTTP trailers"),
+            ([b"0\r\n".as_slice(), &[b'a'; TRAILER_HEADER_LEN + 1][..], b"\r\n\r\n"].concat(), whole, ErrorKind::Other, "could not read trailer header, line exceeded max length"),
+        ]
+    }
 
-        let inner_result =
-            processing_result.expect("Test timed out, which should not happen with fixed code");
-        assert!(
-            inner_result.is_ok(),
-            "The 'run' method returned an I/O error: {:?}",
-            inner_result
-        );
+    #[tokio::test]
+    async fn refused_inputs_report_their_kind_and_text() {
+        checked(async {
+            for (wire, cuts, kind, text) in refused() {
+                let context = shown(&wire);
+                for forward in [true, false] {
+                    let (calls, _) = run(&wire, cuts, forward).await;
+                    // Every piece is fed, all calls but the last succeed and the last one refuses.
+                    let (refusal, accepted) = calls.split_last().unwrap();
+                    assert_eq!(calls.len(), cuts.len() + 1, "{context}");
+                    assert!(accepted.iter().all(|call| call.result.is_ok()), "{context}");
+                    let error = refusal.result.as_ref().unwrap_err();
+                    assert_eq!(error.kind(), kind, "{context}");
+                    assert_eq!(error.to_string(), text, "{context}");
+                    assert!(!refusal.done, "{context}");
+                }
+            }
+            // The reason comes from the integer parser and must not repeat the digits.
+            let (calls, _) = run(b"ffffffffffffffffffff\r\n", &[], true).await;
+            let reason = calls[0].result.as_ref().unwrap_err().to_string();
+            assert!(
+                reason.starts_with("invalid hex size: ") && !reason.contains("ffff"),
+                "{reason}"
+            );
+        })
+        .await;
+    }
 
-        assert!(
-            transfer.is_done(),
-            "The transfer did not reach the 'Done' state."
-        );
+    // A size or trailer line that is refused wherever the wire is cut, with nothing behind the
+    // body, and what was forwarded before that.
+    #[rustfmt::skip]
+    fn refused_lines() -> Vec<(Vec<u8>, &'static [u8])> {
+        let size_line = |line: &str| format!("{line}\r\nx\r\n0\r\n\r\n").into_bytes();
+        let trailer = |line: &str| format!("0\r\n{line}\r\n\r\n").into_bytes();
+        vec![
+            (size_line("+1"), b""),
+            (size_line(" 1"), b""),
+            (size_line("1 "), b""),
+            (size_line("1\t"), b""),
+            (size_line("1\n"), b""),
+            (size_line("1;foo=\r0"), b""),
+            (size_line("1;foo=\u{7f}"), b""),
+            (size_line("1;"), b""),
+            (size_line("1;=value"), b""),
+            (size_line("1;foo="), b""),
+            (size_line("1;foo=\"unterminated"), b""),
+            (size_line("1;foo=\"ok\"junk"), b""),
+            (trailer(" X-Key: value"), b"0\r\n"),
+            (trailer("X-Key : value"), b"0\r\n"),
+            (trailer("X-Key: a\nb"), b"0\r\n"),
+            (trailer("X-Key: a\rb"), b"0\r\n"),
+            (trailer("Content-Length: 0"), b"0\r\n"),
+            (trailer("Transfer-Encoding: chunked"), b"0\r\n"),
+            (trailer("Host: other"), b"0\r\n"),
+            (trailer("Connection: keep-alive"), b"0\r\n"),
+        ]
+    }
 
-        let written_data = writer.get_written_data().await;
-        assert_eq!(written_data, final_chunk_and_termination);
+    #[tokio::test]
+    async fn refused_lines_are_refused_at_every_split_without_being_forwarded() {
+        checked(async {
+            for (wire, forwarded) in refused_lines() {
+                for split in 0..=wire.len() {
+                    let context = format!("{} at {split}", shown(&wire));
+                    let (calls, written) = run(&wire, &[split], true).await;
+                    assert!(calls.iter().any(|call| call.result.is_err()), "{context}");
+                    assert_eq!(written.unwrap(), forwarded, "{context}");
+                }
+            }
+        })
+        .await;
     }
 }
