@@ -109,20 +109,6 @@ async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
         if let Some(protocols) = protocols {
             value["http_protocols"] = protocols;
         }
-        let config = serde_json::from_value(value).unwrap();
-        let result = prepare_tcp_server(
-            ListenerSettings {
-                address: SocketAddr::from(([0, 0, 0, 0], 0)),
-                use_iptables: false,
-                tcp_nodelay: true,
-                tcp_keepalive: TcpKeepaliveOption::default(),
-                max_connections: std::num::NonZeroUsize::new(256),
-            },
-            vec![config],
-            Arc::new(Counter::default()),
-            &crate::tunnel::Registry::default(),
-        )
-        .await;
-        assert_eq!(result.is_ok(), allowed);
+        assert_eq!(prepare(value).await.is_ok(), allowed);
     }
 }

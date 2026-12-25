@@ -38,6 +38,7 @@ pub(crate) struct ListenerSettings {
     pub(crate) max_connections: Option<std::num::NonZeroUsize>,
 }
 
+/// Adds the target to `routes` and returns its addresses for the firewall.
 async fn prepare_target(
     routes: &mut RoutingTable,
     server_address: SocketAddr,

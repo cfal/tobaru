@@ -222,9 +222,12 @@ exit 1
   child.logs = '';
   writeFileSync(configPath, JSON.stringify([{ ...config[0], target: {
     allowlist: '127.0.0.1/32', location: `127.0.0.1:${backendPort}`,
-    server_tls: { cert: join(directory, 'missing.pem'), key: join(directory, 'missing.key') },
+    server_tls: { cert: join(directory, 'missing.pem'), key: join(directory, 'missing.key'), handshake_timeout_secs: null },
   } }]));
   await waitForLog('Config reload rejected');
+  const tlsWarning = `TLS target on ${config[0].address} has no handshake_timeout_secs`;
+  assert(child.logs.split('\n').some(line =>
+    line.endsWith(` WARN tobaru::tcp] ${tlsWarning}`) || line.endsWith(` WARN tobaru::tcp::tls] ${tlsWarning}`)), child.logs);
   agent.destroy();
   assert.equal((await request(port, 'GET', '/')).body.toString(), 'working');
   let session;
