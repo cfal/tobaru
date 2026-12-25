@@ -115,7 +115,7 @@ fn session(
             default_http_action: default,
             http_timeouts: crate::config::HttpTimeouts::default(),
         };
-        super::handle_http_stream_with_tls(
+        super::handle_http_stream(
             true,
             None,
             &http,
@@ -1683,7 +1683,7 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
                         let http = crate::tcp::HttpTargetData { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
-                        super::handle_http_stream_with_tls(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
+                        super::handle_http_stream(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
                         Box::new(connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap())
@@ -1800,8 +1800,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
                     let mut http = shutdown_target(root, addr, stall_addr);
                     http.path_configs
                         .insert("/partial".into(), vec![route(forward(partial_addr))]);
-                    super::handle_http_stream_with_tls(true, None, &http, stream, &peer, None, tls)
-                        .await
+                    super::handle_http_stream(true, None, &http, stream, &peer, None, tls).await
                 }));
                 let client = client.unwrap();
                 let mut client: Box<dyn AsyncStream> = if tls {

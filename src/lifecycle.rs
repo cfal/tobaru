@@ -207,14 +207,6 @@ async fn prepare_servers(
     Ok(tasks)
 }
 
-#[cfg(test)]
-async fn prepare(
-    configs: Vec<ServerConfig>,
-    counters: &mut Counters<SocketAddr>,
-) -> io::Result<Vec<PreparedServer>> {
-    prepare_servers(configs, counters, &crate::tunnel::Registry::default()).await
-}
-
 async fn prepare_runtime(
     config: config::RuntimeConfig,
     counters: &mut Counters<SocketAddr>,
@@ -345,6 +337,13 @@ mod tests {
     use super::*;
     use crate::test_util::Files;
     use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+
+    async fn prepare(
+        configs: Vec<ServerConfig>,
+        counters: &mut Counters<SocketAddr>,
+    ) -> io::Result<Vec<PreparedServer>> {
+        prepare_servers(configs, counters, &crate::tunnel::Registry::default()).await
+    }
 
     async fn assert_file_changes_observed(
         changes: &mut Receiver<Event>,

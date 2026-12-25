@@ -8,8 +8,6 @@ use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use radix_trie::Trie;
 use rustls::pki_types::ServerName;
-#[cfg(test)]
-use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::{timeout, Duration};
 
@@ -1033,7 +1031,7 @@ async fn run_stream_action_with_protocol(
                 return crate::http::h2::handle(source_stream, *addr, target_data, initial_data)
                     .await;
             }
-            crate::http::handle_http_stream_with_tls(
+            crate::http::handle_http_stream(
                 target_data.tcp_nodelay,
                 target_data.tcp_keepalive,
                 http,

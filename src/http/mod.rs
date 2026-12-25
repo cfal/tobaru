@@ -194,7 +194,7 @@ impl<'a> Session<'a> {
     }
 }
 
-pub async fn handle_http_stream_with_tls(
+pub async fn handle_http_stream(
     tcp_nodelay: bool,
     tcp_keepalive: Option<TcpKeepaliveConfig>,
     http: &HttpTargetData,

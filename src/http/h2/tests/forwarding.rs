@@ -14,7 +14,7 @@ fn forwarding(addr: std::net::SocketAddr) -> HttpTargetData {
 pub(crate) fn h1_frontend(http: HttpTargetData) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, server) = UnixStream::pair().unwrap();
     let task = Task(tokio::spawn(async move {
-        crate::http::handle_http_stream_with_tls(
+        crate::http::handle_http_stream(
             true,
             None,
             &http,

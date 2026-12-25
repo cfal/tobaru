@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_util::{closed_port, identity, listener, pair, ReadStep, ScriptedIo};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TEST_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_millis(100);
 

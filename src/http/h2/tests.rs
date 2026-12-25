@@ -466,7 +466,7 @@ async fn h1_to_h2_streams_and_reuses_backend() {
     let (mut client, server) = UnixStream::pair().unwrap();
     let _session = Task(tokio::spawn(async move {
         let http = runtime(action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})), Http2Config::default(), None);
-        crate::http::handle_http_stream_with_tls(true, None, &http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None, false).await.unwrap();
+        crate::http::handle_http_stream(true, None, &http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None, false).await.unwrap();
     }));
     for close in [false, true] {
         client.write_all(format!("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {}\r\n\r\n", if close { "close" } else { "keep-alive" }).as_bytes()).await.unwrap();

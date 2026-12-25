@@ -14,11 +14,6 @@ impl Default for Resolver {
 }
 
 impl Resolver {
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self(Arc::new(Semaphore::new(capacity)))
-    }
-
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
@@ -57,9 +52,15 @@ impl Resolver {
 mod tests {
     use super::*;
 
+    impl Resolver {
+        pub(in crate::tunnel) fn with_capacity(capacity: usize) -> Self {
+            Self(Arc::new(Semaphore::new(capacity)))
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_waiters_do_not_release_running_dns_jobs() {
-        let resolver = Resolver(Arc::new(Semaphore::new(1)));
+        let resolver = Resolver::with_capacity(1);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let first = resolver.clone();
