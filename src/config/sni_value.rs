@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::hostname_util::normalize_hostname_pattern;
+use crate::hostname::normalize_hostname_pattern;
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum SniValue {

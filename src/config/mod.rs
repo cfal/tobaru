@@ -2,8 +2,8 @@ mod alpn_value;
 mod deprecation;
 mod ip_mask;
 mod keys;
+mod list;
 mod location;
-mod option_util;
 mod sni_value;
 pub mod tunnel;
 mod validation;
@@ -20,12 +20,12 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
 
-use crate::hostname_util::normalize_hostname_pattern;
+use crate::hostname::normalize_hostname_pattern;
 
 pub use alpn_value::AlpnValue;
 pub use ip_mask::IpMask;
+pub use list::{NoneOrOne, NoneOrSome, OneOrSome};
 pub use location::{Location, NetLocation};
-pub use option_util::{NoneOrOne, NoneOrSome, OneOrSome};
 pub use sni_value::SniValue;
 
 fn default_true() -> bool {
@@ -1323,9 +1323,9 @@ pub(crate) fn tls_error<'a>(
 
 pub(crate) fn read_client_identity(cert: &str, key: &str) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     let cert_bytes = std::fs::read(cert).map_err(tls_error("client_tls.cert", cert))?;
-    crate::rustls_util::load_certs(&cert_bytes).map_err(tls_error("client_tls.cert", cert))?;
+    crate::tls::load_certs(&cert_bytes).map_err(tls_error("client_tls.cert", cert))?;
     let key_bytes = std::fs::read(key).map_err(tls_error("client_tls.key", key))?;
-    crate::rustls_util::load_private_key(&key_bytes).map_err(tls_error("client_tls.key", key))?;
+    crate::tls::load_private_key(&key_bytes).map_err(tls_error("client_tls.key", key))?;
     Ok((cert_bytes, key_bytes))
 }
 
@@ -1333,7 +1333,7 @@ pub(crate) fn parse_fingerprints(
     setting: &str,
     pins: &[String],
 ) -> std::io::Result<std::collections::BTreeSet<Vec<u8>>> {
-    crate::rustls_util::process_fingerprints(pins)
+    crate::tls::process_fingerprints(pins)
         .map_err(|error| std::io::Error::new(error.kind(), format!("{setting}: {error}")))
 }
 

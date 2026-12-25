@@ -1,3 +1,5 @@
+//! Async stream trait and response stream wrapper.
+
 use async_trait::async_trait;
 use socket2::SockRef;
 use std::{

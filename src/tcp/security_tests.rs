@@ -342,7 +342,7 @@ async fn idle_plaintext_after_inspection_timeout_does_not_use_raw() {
 async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and_passthrough() {
     timeout(Duration::from_secs(5), async {
         for matching_tls in [false, true] {
-            let config = crate::rustls_util::create_client_config_with_cert(
+            let config = crate::tls::create_client_config_with_cert(
                 false,
                 None,
                 vec![b"h2".to_vec()],
@@ -472,8 +472,8 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
             wire.extend((chunk.len() as u16).to_be_bytes());
             wire.extend(chunk);
         }
-        assert!(hello.len() < crate::tls_reader::TLS_BUFFER_MAX_LEN);
-        assert!(wire.len() > crate::tls_reader::TLS_BUFFER_MAX_LEN);
+        assert!(hello.len() < crate::tls::reader::TLS_BUFFER_MAX_LEN);
+        assert!(wire.len() > crate::tls::reader::TLS_BUFFER_MAX_LEN);
         wire.extend(b"unread trailing bytes");
 
         let (backend, address) = listener().await;
@@ -513,14 +513,8 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
 }
 
 pub(super) fn client_config() -> Arc<rustls::ClientConfig> {
-    crate::rustls_util::create_client_config_with_cert(
-        false,
-        None,
-        vec![b"h2".to_vec()],
-        true,
-        vec![],
-    )
-    .unwrap()
+    crate::tls::create_client_config_with_cert(false, None, vec![b"h2".to_vec()], true, vec![])
+        .unwrap()
 }
 
 fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTargetData {
@@ -671,7 +665,7 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
 #[tokio::test]
 async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
     timeout(Duration::from_secs(5), async {
-        let config = crate::rustls_util::create_client_config_with_cert(
+        let config = crate::tls::create_client_config_with_cert(
             false,
             None,
             vec![b"h2".to_vec()],
@@ -877,7 +871,7 @@ async fn passthrough_and_raw_connections_end_the_same_way() {
     let mut hello = Vec::new();
     tls.write_tls(&mut hello).unwrap();
     // More than the proxy reads before it knows the route, so bytes are unread when it closes.
-    let extra = crate::tls_reader::TLS_BUFFER_MAX_LEN + 32_768;
+    let extra = crate::tls::reader::TLS_BUFFER_MAX_LEN + 32_768;
     let rows: [(_, _, &[u8]); 8] = [
         (Backend::Refused, 0, &[]),
         (Backend::Refused, extra, &[]),

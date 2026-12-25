@@ -1,3 +1,5 @@
+//! iptables firewall rule management.
+
 use log::{debug, error, warn};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

@@ -1,3 +1,5 @@
+//! Counted permits and shared connection counters.
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};

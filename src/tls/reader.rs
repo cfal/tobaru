@@ -1,3 +1,5 @@
+//! Buffered TLS record reader for ClientHello inspection.
+
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -125,7 +127,7 @@ mod tests {
 
         let mut reader = TlsReader::new();
         reader.ensure_bytes(&mut server, wire.len()).await.unwrap();
-        let error = crate::tls_parser::parse_client_hello(&mut reader, &mut server)
+        let error = crate::tls::client_hello::parse_client_hello(&mut reader, &mut server)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);

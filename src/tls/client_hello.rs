@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 
-use crate::tls_reader::{TlsReader, TLS_BUFFER_MAX_LEN};
+use crate::tls::reader::{TlsReader, TLS_BUFFER_MAX_LEN};
 use tokio::net::TcpStream;
 
 #[derive(Debug)]
@@ -124,7 +124,7 @@ fn parse_body(mut data: &[u8]) -> io::Result<ParsedClientHello> {
                 }
                 let name =
                     std::str::from_utf8(extension).map_err(|_| invalid("invalid SNI UTF-8"))?;
-                crate::hostname_util::validate_sni_hostname(name)?;
+                crate::hostname::validate_sni_hostname(name)?;
                 parsed.server_name = Some(name.to_owned());
             }
             16 => {
@@ -221,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_rustls_client_hello_can_be_fragmented_at_any_header_byte() {
-        let config = crate::rustls_util::create_client_config_with_cert(
+        let config = crate::tls::create_client_config_with_cert(
             false,
             None,
             vec![b"h2".to_vec()],

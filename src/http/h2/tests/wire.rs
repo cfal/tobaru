@@ -1164,8 +1164,8 @@ async fn invalid_upload_after_early_success_half_closes_h1_without_losing_respon
             .await;
             peer.headers(1, &request(&[]), false).await;
             let (io, _) = listener.accept().await.unwrap();
-            let mut io: Box<dyn crate::async_stream::AsyncStream> = if tls {
-                use crate::rustls_util::{create_server_config, load_certs, load_private_key};
+            let mut io: Box<dyn crate::net::stream::AsyncStream> = if tls {
+                use crate::tls::{create_server_config, load_certs, load_private_key};
                 let identity = identity("localhost");
                 let config = create_server_config(
                     load_certs(identity.cert.pem().as_bytes()).unwrap(),

@@ -1,3 +1,5 @@
+//! Serde wrappers for optional and one-or-more list values.
+
 use serde::Deserialize;
 
 #[derive(Default, Debug, Clone, Copy)]

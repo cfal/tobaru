@@ -10,7 +10,7 @@ use super::protocol::{Id, Message};
 use super::state::{acquire, before, busy, timed_out, unavailable, Gate, Stop};
 use super::stream::DataStream;
 use crate::config::tunnel::TunnelPeerConfig;
-use crate::counter::{Counter, Permit};
+use crate::net::counter::{Counter, Permit};
 
 pub struct Endpoint {
     pub accepted: Arc<Counter>,

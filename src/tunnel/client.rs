@@ -14,9 +14,9 @@ use super::dns::Resolver;
 use super::protocol::{self, invalid, Code, Id, Message};
 use super::state::{acquire, before, unavailable, Gate, Stop};
 use super::tls;
-use crate::async_stream::AsyncStream;
 use crate::config::{tunnel::TunnelClientConfig, Location};
-use crate::counter::{Counter, Permit};
+use crate::net::counter::{Counter, Permit};
+use crate::net::stream::AsyncStream;
 
 type ClientIo = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -369,8 +369,7 @@ impl Client {
             }
         };
         if let Err(error) =
-            crate::copy_bidirectional::copy_bidirectional(&mut stream, &mut *backend, false, false)
-                .await
+            crate::net::copy::copy_bidirectional(&mut stream, &mut *backend, false, false).await
         {
             log::debug!("Tunnel local copy ended: {error}");
         }

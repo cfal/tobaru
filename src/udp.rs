@@ -14,9 +14,9 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::{interval_at, Duration, Instant};
 
 use crate::config::{IpMask, IpMaskSelection, NetLocation, UdpTargetConfig};
-use crate::destinations::Destinations;
-use crate::iptables_util::{configure_iptables, Protocol};
-use crate::tokio_util::resolve_host;
+use crate::firewall::{configure_iptables, Protocol};
+use crate::net::destinations::Destinations;
+use crate::net::resolve_host;
 
 const MAX_UDP_PACKET_SIZE: usize = 65536;
 

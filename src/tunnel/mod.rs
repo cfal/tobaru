@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
 
 use crate::config::{tunnel::TunnelReference, RuntimeConfig, TargetConfigs};
-use crate::counter::Counters;
+use crate::net::counter::Counters;
 use broker::{Endpoint, Peer};
 use state::Gate;
 
@@ -118,7 +118,7 @@ impl Store {
                     self.counters.get(format!("{key}/pending")),
                     self.counters.get(format!("{key}/physical")),
                 ));
-                for pin in crate::rustls_util::process_fingerprints(&policy.client_fingerprints)? {
+                for pin in crate::tls::process_fingerprints(&policy.client_fingerprints)? {
                     identities.insert(pin, name.clone());
                 }
                 prepared

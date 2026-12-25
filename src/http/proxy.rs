@@ -7,9 +7,9 @@ use super::header_map::HeaderMap;
 use super::http_parser::ParsedHttpData;
 use super::line_reader::LineReader;
 use super::{string_util, CachedTarget, Outcome, Request, Session};
-use crate::async_stream::AsyncStream;
+use crate::net::stream::AsyncStream;
+use crate::net::transport_is_idle;
 use crate::tcp::{setup_target_stream, TargetHttpActionData};
-use crate::tokio_util::transport_is_idle;
 
 #[derive(PartialEq, Eq)]
 struct Upgrade {
@@ -259,7 +259,7 @@ async fn exchange(
         target_write.flush().await?;
         Ok::<_, io::Error>(reader)
     };
-    let response = crate::tokio_util::with_timeout(
+    let response = crate::net::with_timeout(
         response_timeout_secs,
         "HTTP response headers",
         read_response(&mut target_read, &mut client_write, response_reader),

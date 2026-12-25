@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use tokio::time::{sleep, Duration};
 
 #[async_trait::async_trait]
-impl crate::async_stream::AsyncStream for tokio::io::DuplexStream {
+impl crate::net::stream::AsyncStream for tokio::io::DuplexStream {
     async fn try_shutdown(&mut self) -> std::io::Result<()> {
         tokio::io::AsyncWriteExt::shutdown(self).await
     }

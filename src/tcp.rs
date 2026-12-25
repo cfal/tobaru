@@ -11,7 +11,6 @@ use rustls::pki_types::ServerName;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::{timeout, Duration};
 
-use crate::async_stream::AsyncStream;
 use crate::config::{
     parse_fingerprints, read_client_identity, tls_error, tls_pair_error, AlpnValue,
     HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
@@ -19,14 +18,13 @@ use crate::config::{
     IpMaskSelection, Location, NetLocation, NoneOrOne, RawTcpActionConfig, TcpAction,
     TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
 };
-use crate::copy_bidirectional::copy_bidirectional;
-use crate::counter::Counter;
-use crate::destinations::Destinations;
-use crate::iptables_util::{configure_iptables, Protocol};
-use crate::rustls_util::{
-    create_server_config, get_dummy_server_name, load_certs, load_private_key,
-};
-use crate::tokio_util::{accept_retry, resolve_host};
+use crate::firewall::{configure_iptables, Protocol};
+use crate::net::copy::copy_bidirectional;
+use crate::net::counter::Counter;
+use crate::net::destinations::Destinations;
+use crate::net::stream::AsyncStream;
+use crate::net::{accept_retry, resolve_host};
+use crate::tls::{create_server_config, get_dummy_server_name, load_certs, load_private_key};
 
 mod routing;
 use routing::{AlpnMatch, RoutingTable, SelectedTarget};
@@ -126,7 +124,7 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
             tunnel: None,
             tls_connector: if client_tls.is_enabled() {
                 Some((
-                    crate::rustls_util::create_client_config_with_cert(
+                    crate::tls::create_client_config_with_cert(
                         client_tls.should_verify(),
                         client_cert,
                         alpn_protocols,
@@ -640,7 +638,7 @@ pub async fn prepare_tcp_server(
 
             // Apply TCP keepalive on server-side (client-facing) connection
             if let Some(keepalive_config) = tcp_keepalive.resolve_for_server() {
-                if let Err(e) = crate::socket_util::set_tcp_keepalive(
+                if let Err(e) = crate::net::socket::set_tcp_keepalive(
                     &stream,
                     Duration::from_secs(keepalive_config.idle_secs),
                     Duration::from_secs(keepalive_config.interval_secs),
@@ -749,7 +747,7 @@ async fn handle_terminate_with_parsed(
         accept_future
     };
 
-    let tls_stream = crate::tokio_util::with_timeout(
+    let tls_stream = crate::net::with_timeout(
         target_data.handshake_timeout_secs,
         "TLS handshake",
         accept_future,
@@ -806,7 +804,7 @@ async fn run_buffered_fallback(
     stream: TcpStream,
     addr: &std::net::SocketAddr,
     target_data: Arc<TargetData>,
-    reader: crate::tls_reader::TlsReader,
+    reader: crate::tls::reader::TlsReader,
 ) -> std::io::Result<()> {
     let buf = reader.into_replay();
     let initial_data = if buf.is_empty() { None } else { Some(buf) };
@@ -832,12 +830,12 @@ async fn process_tls_stream_with_timeout(
     routes: &RoutingTable,
     client_hello_timeout: Duration,
 ) -> std::io::Result<()> {
-    let mut reader = crate::tls_reader::TlsReader::new();
+    let mut reader = crate::tls::reader::TlsReader::new();
 
     // Try to parse ClientHello with timeout
     let parse_timeout = timeout(
         client_hello_timeout,
-        crate::tls_parser::parse_client_hello(&mut reader, &mut stream),
+        crate::tls::client_hello::parse_client_hello(&mut reader, &mut stream),
     );
 
     let parsed = match parse_timeout.await {
@@ -1211,7 +1209,7 @@ pub async fn setup_http_target_stream(
                 }
             }
             if let Some(keepalive_config) = tcp_keepalive {
-                if let Err(e) = crate::socket_util::set_tcp_keepalive(
+                if let Err(e) = crate::net::socket::set_tcp_keepalive(
                     &tcp_stream,
                     Duration::from_secs(keepalive_config.idle_secs),
                     Duration::from_secs(keepalive_config.interval_secs),
@@ -1244,7 +1242,7 @@ pub async fn setup_http_target_stream(
 mod tests {
     use super::*;
 
-    use crate::counter::Counters;
+    use crate::net::counter::Counters;
     use crate::test_util::{identity, pair, Files};
 
     #[tokio::test]
@@ -1339,8 +1337,7 @@ mod tests {
             .unwrap(),
         );
         let client_config =
-            crate::rustls_util::create_client_config_with_cert(false, None, vec![], true, vec![])
-                .unwrap();
+            crate::tls::create_client_config_with_cert(false, None, vec![], true, vec![]).unwrap();
         let mut client_tls = rustls::ClientConnection::new(
             client_config,
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),

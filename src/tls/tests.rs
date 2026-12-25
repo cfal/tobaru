@@ -1,3 +1,5 @@
+//! Tests for rustls configuration and certificate helpers.
+
 use super::*;
 
 use crate::test_util::identity;

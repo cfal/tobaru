@@ -32,11 +32,11 @@ use radix_trie::Trie;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::async_stream::{AsyncStream, ResponseStream};
 use crate::config::{HttpTimeouts, TcpKeepaliveConfig};
-use crate::copy_bidirectional::copy_bidirectional;
+use crate::net::copy::copy_bidirectional;
+use crate::net::stream::{AsyncStream, ResponseStream};
+use crate::net::with_timeout;
 use crate::tcp::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
-use crate::tokio_util::with_timeout;
 use header_map::HeaderMap;
 use routing::find_matching_action;
 

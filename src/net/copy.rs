@@ -1,3 +1,5 @@
+//! Bidirectional stream copying with configurable buffers.
+
 // Forked from tokio's copy.rs and copy_bidirectional.rs.
 //
 // Changes:

@@ -76,7 +76,7 @@ async fn send_data(
 ) -> io::Result<()> {
     while !data.is_empty() {
         send.reserve_capacity(data.len().min(CHUNK_SIZE));
-        let capacity = crate::tokio_util::with_timeout(
+        let capacity = crate::net::with_timeout(
             timeout,
             "Upstream HTTP/2 body write capacity",
             poll_fn(|cx| {

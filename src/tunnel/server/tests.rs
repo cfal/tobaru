@@ -808,7 +808,7 @@ async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
         let mut worker =
             tokio::spawn(async move { s.connection(accepted, permit, handshake).await });
         tokio::task::yield_now().await;
-        let _agent: Box<dyn crate::async_stream::AsyncStream> = if authenticated {
+        let _agent: Box<dyn crate::net::stream::AsyncStream> = if authenticated {
             tokio::time::advance(Duration::from_secs(2)).await;
             let agent = settle(tls.connector.connect("localhost".try_into().unwrap(), tcp))
                 .await

@@ -10,10 +10,10 @@ use super::broker::{Endpoint, Peer, Session};
 use super::protocol::{Id, Message, ALPN};
 use super::state::Gate;
 use super::stream::ServerIo;
-use crate::rustls_util::{
+use crate::test_util::identity;
+use crate::tls::{
     create_client_config_with_cert, create_server_config, load_certs, load_private_key,
 };
-use crate::test_util::identity;
 
 /// Waits up to five seconds of real time for sockets, while the paused clock stands still.
 pub async fn settle<T>(future: impl Future<Output = T>) -> Option<T> {

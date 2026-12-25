@@ -76,7 +76,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ObserveWrite<T> {
 }
 
 #[async_trait::async_trait]
-impl<T: crate::async_stream::AsyncStream> crate::async_stream::AsyncStream for ObserveWrite<T> {
+impl<T: crate::net::stream::AsyncStream> crate::net::stream::AsyncStream for ObserveWrite<T> {
     async fn try_shutdown(&mut self) -> io::Result<()> {
         self.inner.try_shutdown().await
     }
@@ -1326,7 +1326,7 @@ async fn surplus_beyond_the_reader_buffer_is_not_reused() {
 #[tokio::test]
 async fn idle_data_and_closure_retire_tcp_unix_and_tls_backends_before_the_next_head() {
     checked(async {
-        use crate::rustls_util::{create_server_config, load_certs, load_private_key};
+        use crate::tls::{create_server_config, load_certs, load_private_key};
         use std::sync::Arc;
         let files = Files::new();
         let identity = identity("localhost");
@@ -1427,7 +1427,7 @@ async fn early_eof_delimited_rejection_receives_request_eof() {
 #[tokio::test]
 async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
     checked(async {
-        use crate::rustls_util::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
+        use crate::tls::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
         use std::sync::Arc;
 
         let identity = identity("localhost");
@@ -1626,8 +1626,8 @@ impl<T: AsyncRead + tokio::io::AsyncWrite + Unpin + Send> WireStream for T {}
 #[tokio::test]
 async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
     checked(async {
-        use crate::async_stream::AsyncStream;
-        use crate::rustls_util::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
+        use crate::net::stream::AsyncStream;
+        use crate::tls::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
         use std::sync::Arc;
         let files = Files::new();
         let identity = identity("localhost");
@@ -1745,8 +1745,8 @@ fn shutdown_target(
 
 #[tokio::test]
 async fn unanswered_requests_share_tcp_and_tls_shutdown() {
-    use crate::async_stream::AsyncStream;
-    use crate::rustls_util::{
+    use crate::net::stream::AsyncStream;
+    use crate::tls::{
         create_client_config_with_cert, create_server_config, load_certs, load_private_key,
     };
     use std::sync::Arc;

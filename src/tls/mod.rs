@@ -1,3 +1,8 @@
+//! Rustls client and server configuration and certificate helpers.
+
+pub(crate) mod client_hello;
+pub(crate) mod reader;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::OnceLock;

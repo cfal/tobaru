@@ -7,13 +7,13 @@ use tokio::net::TcpStream;
 use super::protocol::{invalid, ALPN};
 use crate::config::tunnel::{TunnelClientConfig, TunnelServerConfig};
 use crate::config::{read_client_identity, tls_error, tls_pair_error};
-use crate::rustls_util::{
+use crate::tls::{
     create_client_config_with_cert, create_server_config, load_certs, load_private_key,
 };
 
 pub fn socket_options(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    crate::socket_util::set_tcp_keepalive(stream, Duration::from_secs(20), Duration::from_secs(10))
+    crate::net::socket::set_tcp_keepalive(stream, Duration::from_secs(20), Duration::from_secs(10))
 }
 
 pub fn server(config: &TunnelServerConfig) -> io::Result<Arc<rustls::ServerConfig>> {

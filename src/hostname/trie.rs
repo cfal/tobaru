@@ -1,3 +1,5 @@
+//! Domain name lookup trie.
+
 use std::collections::HashMap;
 
 struct DomainTrieNode<V> {

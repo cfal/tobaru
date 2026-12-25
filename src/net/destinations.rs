@@ -1,3 +1,5 @@
+//! Round-robin choice over a non-empty list of destinations.
+
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

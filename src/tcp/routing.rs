@@ -6,8 +6,8 @@ use ip_network_table_deps_treebitmap::{address::Address, IpLookupTable};
 
 use super::{TargetActionData, TargetData, TlsTargetData};
 use crate::config::{IpMask, NoneOrSome, SniValue};
-use crate::domain_trie::DomainTrie;
-use crate::tls_parser::ParsedClientHello;
+use crate::hostname::trie::DomainTrie;
+use crate::tls::client_hello::ParsedClientHello;
 
 #[derive(Default)]
 pub(super) struct RoutingTable {

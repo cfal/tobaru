@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 
-type Io = TimedIo<Box<dyn crate::async_stream::AsyncStream>>;
+type Io = TimedIo<Box<dyn crate::net::stream::AsyncStream>>;
 type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 struct Open {

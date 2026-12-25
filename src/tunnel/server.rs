@@ -14,8 +14,8 @@ use super::protocol::{self, invalid, Code, Id, Message};
 use super::state::{acquire, before, timed_out, unavailable, Gate};
 use super::stream::{Channel, DataStream, ServerIo};
 use super::tls;
-use crate::counter::{Counter, Permit};
-use crate::tokio_util::{accept_retry, transport_is_idle};
+use crate::net::counter::{Counter, Permit};
+use crate::net::{accept_retry, transport_is_idle};
 
 // The log target and name of the tunnel listener, which `RUST_LOG` filters by.
 const LOG_SOURCE: (&str, &str) = ("tobaru::tunnel::server", "Tunnel");

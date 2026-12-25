@@ -2,7 +2,7 @@ use super::header_map::HeaderMap;
 use super::http_parser;
 use super::string_util::path_prefix_matches;
 use crate::config::HttpValueMatch;
-use crate::hostname_util::{matches_host_header, strip_host_port, validate_host_header};
+use crate::hostname::{matches_host_header, strip_host_port, validate_host_header};
 use crate::tcp::{TargetHttpActionData, TargetHttpPathData};
 use radix_trie::{Trie, TrieCommon};
 use std::collections::HashMap;

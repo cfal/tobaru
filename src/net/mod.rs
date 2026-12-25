@@ -1,3 +1,11 @@
+//! Shared socket, stream, copy and timing helpers for networking.
+
+pub(crate) mod copy;
+pub(crate) mod counter;
+pub(crate) mod destinations;
+pub(crate) mod socket;
+pub(crate) mod stream;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;

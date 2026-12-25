@@ -15,8 +15,8 @@ use super::{
     message::{self, invalid, io_error, progress, Respond, SendBody},
     routing, Access,
 };
-use crate::async_stream::AsyncStream;
 use crate::config::Http2Config;
+use crate::net::stream::AsyncStream;
 use crate::tcp::{HttpTargetData, TargetActionData, TargetData, TargetHttpActionData};
 use body::{H2Body, H2Response};
 use bytes::Bytes;
@@ -226,7 +226,7 @@ pub(crate) async fn handle(
     let limit = config.max_concurrent_streams.get();
     let idle_timeout = http.http_timeouts.keepalive_idle_timeout_secs;
     let idle_wait = || {
-        crate::tokio_util::with_timeout(
+        crate::net::with_timeout(
             idle_timeout,
             "HTTP/2 keepalive idle",
             std::future::pending::<std::io::Result<()>>(),

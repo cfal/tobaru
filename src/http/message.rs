@@ -112,7 +112,7 @@ impl BodyPolicy<'_> {
         if let Some(upload) = self.upload {
             upload.read(self.activity, from.next()).await
         } else {
-            let result = crate::tokio_util::with_timeout(
+            let result = crate::net::with_timeout(
                 self.upstream_seconds,
                 "Upstream response body read",
                 from.next(),

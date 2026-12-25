@@ -6,8 +6,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::state::Revocation;
-use crate::async_stream::AsyncStream;
-use crate::counter::Permit;
+use crate::net::counter::Permit;
+use crate::net::stream::AsyncStream;
 
 pub type ServerIo = tokio_rustls::server::TlsStream<TcpStream>;
 

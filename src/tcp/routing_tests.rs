@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{NoneOrSome, SniValue};
 use crate::test_util::identity;
-use crate::tls_parser::ParsedClientHello;
+use crate::tls::client_hello::ParsedClientHello;
 
 fn raw_target() -> Arc<TargetData> {
     security_tests::raw_target("127.0.0.1:9".parse().unwrap())

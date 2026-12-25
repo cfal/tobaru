@@ -193,7 +193,7 @@ jobs:
         run: |
           for attempt in {1..10}; do
             echo "Watcher test iteration $attempt"
-            cargo test --locked lifecycle::tests::config_watches_
+            cargo test --locked lifecycle::watch::tests::config_watches_
           done
 
       - name: Test native macOS reverse tunnels

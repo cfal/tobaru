@@ -52,7 +52,7 @@ reusing recreated target directories. CI also runs these tests on native macOS
 to exercise the FSEvents backend:
 
 ```sh
-CARGO_BUILD_JOBS=1 cargo test --locked lifecycle::tests::config_watches_
+CARGO_BUILD_JOBS=1 cargo test --locked lifecycle::watch::tests::config_watches_
 ```
 
 The CLI smoke test starts the actual binary with a temporary configuration and

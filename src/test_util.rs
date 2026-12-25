@@ -214,7 +214,7 @@ impl AsyncWrite for ScriptedIo {
 }
 
 #[async_trait::async_trait]
-impl crate::async_stream::AsyncStream for ScriptedIo {
+impl crate::net::stream::AsyncStream for ScriptedIo {
     async fn try_shutdown(&mut self) -> io::Result<()> {
         if !self.shutdown_ends {
             std::future::pending::<()>().await;
