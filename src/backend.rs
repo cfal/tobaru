@@ -403,11 +403,20 @@ pub(crate) mod tests {
             json!({"address":"backend.0xff:443","client_tls":true}),
             json!({"address":"backend.0xff:443","client_tls":{"sni_hostname":null}}),
             json!({"path":"/backend.sock","client_tls":{"sni_hostname":"backend.0xff"}}),
-            json!({"tunnel":{"server":"hub","peer":"peer","service":"svc"},
-                   "client_tls":{"sni_hostname":"backend.0xff"}}),
         ] {
             assert!(matches!(prepare(cfg), Err(e) if e.kind() == std::io::ErrorKind::InvalidInput));
         }
+        let error = prepare(json!({
+            "tunnel": {"server": "hub", "peer": "peer", "service": "svc"},
+            "client_tls": {"sni_hostname": "backend.0xff"}
+        }))
+        .err()
+        .expect("invalid tunnel TLS name accepted");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            r#"Invalid backend TLS server name "backend.0xff" for "tunnel hub/peer/svc"; configure a valid sni_hostname"#
+        );
         let error = prepare(json!({
             "path":"/caf\u{e9}.sock","client_tls":{"sni_hostname":"caf\u{e9}.example"}
         }))

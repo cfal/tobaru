@@ -245,7 +245,9 @@ exit 1
       waitForLog('Config reload complete'),
       smoke.waitForListeners(child, 1),
     ]);
-    assert(child.logs.includes(`HTTP target on ${replacement[0].address} has disabled http_timeouts: keepalive_idle_timeout_secs`), child.logs);
+    const warning = `HTTP target on ${replacement[0].address} has disabled http_timeouts: keepalive_idle_timeout_secs`;
+    assert(child.logs.split('\n').some(line =>
+      line.endsWith(` WARN tobaru::tcp] ${warning}`) || line.endsWith(` WARN tobaru::http::target] ${warning}`)), child.logs);
     if (retired) assert.equal(retired[0], http2.constants.NGHTTP2_NO_ERROR);
     session = smoke.track(http2.connect(`http://127.0.0.1:${port}`));
     const stream = session.request({ ':path': '/' });
