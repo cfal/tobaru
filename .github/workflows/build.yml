@@ -8,79 +8,96 @@ on:
     branches: [ master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 1
 
 jobs:
-  checks:
-    name: Check Rust ${{ matrix.toolchain }}
+  lint:
+    name: Format and Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Setup cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Test ${{ matrix.toolchain }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         toolchain: [stable, '1.88.0']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ matrix.toolchain }}
-          components: rustfmt, clippy
 
       - name: Setup cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: checks-${{ matrix.toolchain }}
-
-      - name: Check formatting
-        if: matrix.toolchain == 'stable'
-        run: cargo fmt --all -- --check
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run tests
         run: cargo test --locked
 
-      - name: Run Clippy
-        if: matrix.toolchain == 'stable'
-        run: cargo clippy --locked --all-targets -- -D warnings
+  smoke:
+    name: Smoke scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Setup cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install Node
-        if: matrix.toolchain == 'stable'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
       - name: Build native binary
-        if: matrix.toolchain == 'stable'
         run: cargo build --locked
 
       - name: Run HTTP CLI smoke
-        if: matrix.toolchain == 'stable'
         run: node tests/http_smoke.mjs target/debug/tobaru
 
       - name: Run static server CLI smoke
-        if: matrix.toolchain == 'stable'
         run: node tests/static_cli.mjs target/debug/tobaru
 
       - name: Run TCP routing smoke
-        if: matrix.toolchain == 'stable'
         run: node tests/tcp_routing_smoke.mjs target/debug/tobaru
 
       - name: Run UDP smoke
-        if: matrix.toolchain == 'stable'
         run: node tests/udp_smoke.mjs target/debug/tobaru
 
       - name: Run reverse tunnel smoke
-        if: matrix.toolchain == 'stable'
         run: node tests/reverse_tunnel_smoke.mjs target/debug/tobaru
 
       - name: Check shortcut exposure diagnostics
-        if: matrix.toolchain == 'stable'
         run: node tests/config_cli.mjs target/debug/tobaru
 
       - name: Run HTTP/2 interoperability and framing smoke
-        if: matrix.toolchain == 'stable'
         run: node tests/http2_smoke.mjs target/debug/tobaru
 
   build:
@@ -130,11 +147,12 @@ jobs:
           #   binary_name: tobaru.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install system dependencies
@@ -143,33 +161,32 @@ jobs:
           sudo apt-get update
           case "${{ matrix.target }}" in
             "aarch64-unknown-linux-gnu")
-              sudo apt-get install -y gcc-aarch64-linux-gnu
+              sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
               ;;
             "aarch64-unknown-linux-musl")
-              sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
+              sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools qemu-user
               ;;
             "x86_64-unknown-linux-musl")
               sudo apt-get install -y musl-tools
               ;;
           esac
 
-      - name: Install cross-compilation tool
-        if: matrix.use_cross == true
-        run: |
-          cargo install cross
-
       - name: Setup cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
+      - name: Install cross-compilation tool
+        if: matrix.use_cross == true
+        run: cargo install cross --locked --version 0.2.5
+
       - name: Build binary (using cross)
         if: matrix.use_cross == true
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --release --locked --target ${{ matrix.target }}
 
       - name: Build binary (native)
         if: matrix.use_cross == false
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} --locked
 
       - name: Test native macOS configuration watching
         if: matrix.target == 'aarch64-apple-darwin'
@@ -191,12 +208,6 @@ jobs:
 
             # Show file type and architecture
             file "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" || true
-
-            # Test the binary can be executed (for native builds only)
-            if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
-              echo "Testing binary execution..."
-              "./target/${{ matrix.target }}/release/${{ matrix.binary_name }}" --help || echo "Binary test failed, but file exists"
-            fi
           else
             echo "Binary not found!"
             echo "Contents of release directory:"
@@ -210,12 +221,26 @@ jobs:
           mkdir -p artifacts
           cp "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "artifacts/${{ matrix.binary_name }}"
 
-          # Strip the binary to reduce size
-          if command -v strip &> /dev/null; then
-            strip "artifacts/${{ matrix.binary_name }}" || echo "Strip failed, continuing..."
-          fi
+      - name: Test binary
+        if: "!contains(matrix.os, 'windows')"
+        timeout-minutes: 5
+        run: |
+          # ARM Linux binaries run under QEMU, Intel macOS binaries under Rosetta.
+          run_binary() {
+            case "${{ matrix.target }}" in
+              aarch64-unknown-linux-gnu) qemu-aarch64 -L /usr/aarch64-linux-gnu "$@" ;;
+              aarch64-unknown-linux-musl) qemu-aarch64 "$@" ;;
+              *) "$@" ;;
+            esac
+          }
+          binary="./artifacts/${{ matrix.binary_name }}"
+          test -s "$binary"
+          run_binary "$binary" --help
+          run_binary "$binary" --dry-run examples/first-config.yml
 
-          # Create tarball
+      - name: Archive binary (Unix)
+        if: "!contains(matrix.os, 'windows')"
+        run: |
           cd artifacts
           tar -czf ${{ github.event.repository.name }}-${{ matrix.target }}.tar.gz "${{ matrix.binary_name }}"
 
@@ -259,7 +284,7 @@ jobs:
           fi
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event.repository.name }}-${{ matrix.target }}
           path: |
@@ -269,12 +294,14 @@ jobs:
 
   release:
     name: Create Release
-    needs: [checks, build]
+    needs: [lint, test, smoke, build]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -290,8 +317,10 @@ jobs:
           ls -la release-artifacts/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: release-artifacts/*
           draft: true
           generate_release_notes: true
+          # Keeps manual edits when a tag's workflow is rerun; the generated notes are then added a second time.
+          append_body: true
