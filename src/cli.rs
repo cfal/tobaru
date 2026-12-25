@@ -1,7 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
-use crate::QuickAction;
+#[derive(Debug, PartialEq)]
+pub enum QuickAction {
+    ClearIptablesMatching,
+    ClearIptablesAll,
+    DryRun,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Mode {
@@ -142,6 +147,85 @@ fn parse_inner(
         Mode::Config { paths, urls, quick }
     };
     Ok(Options { threads, mode })
+}
+
+pub fn help_str(command: &str) -> String {
+    const HELP_STR: &str = "USAGE:
+
+    {} [OPTIONS] <CONFIG PATH or CONFIG URL> [CONFIG PATH or CONFIG URL] [..]
+    {} [OPTIONS] static [STATIC OPTIONS] [DIRECTORY]
+
+    Run '{} static --help' for config-free static file serving.
+
+OPTIONS:
+
+    -t, --threads NUM
+        Number of worker threads, defaults to an estimated amount of parallelism.
+
+    --clear-iptables-all
+        Clear all tobaru-created rules from iptables and exit immediately.
+
+    --clear-iptables-matching
+        Clear tobaru-created rules for the addresses specified in the specified
+        config files and exit immediately.
+
+    --dry-run
+        Load and validate configuration, including TLS files, without binding listeners.
+
+    -h, --help
+        Show this help screen.
+
+IPTABLES PERMISSIONS:
+
+    To run iptable commands, this binary needs to have CAP_NET_RAW and CAP_NET_ADMIN
+    permissions, or else be invoked by root.
+
+EXAMPLES:
+
+    {} -t 1 config1.yaml config2.yaml
+
+        Run servers from configs in config1.yaml and config2.yaml on a single thread.
+
+    {} tcp://127.0.0.1:1000?target=127.0.0.1:2000
+
+        Run a tcp server on 127.0.0.1 port 1000, forwarding to 127.0.0.1 port 2000.
+
+    sudo {} --clear-iptables-matching config1.yaml
+
+        Clear iptable configs only for the config addresses in config1.yaml.
+";
+
+    HELP_STR.replace("{}", command)
+}
+
+pub fn static_help_str(command: &str) -> String {
+    format!(
+        "USAGE:
+
+    {command} [OPTIONS] static [STATIC OPTIONS] [DIRECTORY]
+
+    Serve DIRECTORY (default: current directory) without a configuration file.
+
+STATIC OPTIONS:
+
+    -a, --address IP       Bind IP address (default: 127.0.0.1; IPv4 or IPv6).
+    -p, --port PORT        Listen port (default: 8080; 0 chooses an available port).
+    -c, --cache SECONDS    Cache-Control max-age (default: 3600; 0 is immediately stale).
+    -t, --threads NUM      Worker threads (default: auto-detected).
+    --dry-run              Validate the directory and server without binding.
+    -h, --help             Show this help screen.
+    --                     Treat remaining arguments as the directory name.
+
+    Files, including dotfiles, are served with no authentication or TLS.
+    Directories use index.html; there are no directory listings.
+    A config file named 'static' must be passed as './static'.
+
+EXAMPLES:
+
+    {command} static
+    {command} static -a 0.0.0.0 -p 9000 -c 0 ./dist
+"
+    )
 }
 
 #[cfg(test)]

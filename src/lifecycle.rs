@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, Duration};
 
 use crate::config::{ServerConfig, TargetConfigs};
-use crate::{config, counter::Counters, iptables_util, tcp, udp, QuickAction};
+use crate::{cli::QuickAction, config, counter::Counters, iptables_util, tcp, udp};
 
 type ServerTask = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
