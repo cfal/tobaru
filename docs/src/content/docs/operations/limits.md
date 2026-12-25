@@ -180,6 +180,8 @@ next frontend operation's initial progress budget.
 
 Legacy H1-to-H1 streaming and raw tunnels retain unlimited frontend streaming lifetimes.
 No new mandatory upstream setup, raw inactivity, or whole-connection deadline is imposed.
+Once raw or TLS passthrough forwarding has finished, both sides get five seconds in total
+to shut down.
 
 ## HTTP Metadata and Logging
 

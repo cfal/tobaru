@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::{closed_port, identity, listener, pair};
+use crate::test_util::{closed_port, identity, listener, pair, ReadStep, ScriptedIo};
 use tokio::io::AsyncWriteExt;
 
 const TEST_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_millis(100);
@@ -738,4 +738,280 @@ async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
     })
     .await
     .unwrap();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Eof,
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Backend {
+    Refused,
+    /// Closes as soon as the first byte of the ClientHello arrives, without reading it.
+    ClosesAtOnce,
+    /// Answers once it has read everything.
+    Answers,
+    /// Closes without a byte once the client has closed.
+    ClosesAfterClient,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    /// The only target is raw, so the listener reads nothing before it connects.
+    Direct,
+    /// A TLS target for another name makes the listener inspect the ClientHello.
+    Inspected,
+    /// The ClientHello selects the passthrough target. Its raw fallback leads to another
+    /// destination, so a ClientHello that takes the fallback is seen.
+    Passthrough,
+}
+
+const ANSWER: &[u8] = b"answer";
+
+async fn exchange(route: Route, backend: Backend, hello: &[u8], extra: usize) -> (Vec<u8>, End) {
+    let refused = closed_port();
+    let fallback = closed_port();
+    let (listener, address) = listener().await;
+    let address = match backend {
+        Backend::Refused => refused.1,
+        _ => address,
+    };
+    let (mut client, server, peer) = pair().await;
+    let ip = Ipv6Addr::LOCALHOST;
+    let proxy = async {
+        match route {
+            Route::Direct => {
+                run_stream_action(Box::new(server), &peer, raw_target(address), None).await
+            }
+            Route::Inspected | Route::Passthrough => {
+                let mut routes = RoutingTable::default();
+                let raw = match route {
+                    Route::Passthrough => fallback.1,
+                    _ => address,
+                };
+                routes
+                    .insert_non_tls(&[IpMask::all()], raw_target(raw))
+                    .unwrap();
+                let name = if matches!(route, Route::Passthrough) {
+                    "localhost"
+                } else {
+                    "other.example"
+                };
+                let names = serde_json::from_value(serde_json::json!(name)).unwrap();
+                routes.insert_tls(&names, Arc::new(tls_target(address)));
+                process_tls_stream(server, &peer, ip, routes.ip_targets(ip), &routes).await
+            }
+        }
+    };
+    let upstream = async {
+        if !matches!(backend, Backend::Refused) {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            match backend {
+                // The rest of the ClientHello stays unread, so the kernel resets the proxy.
+                Backend::ClosesAtOnce => {
+                    stream.read_u8().await.unwrap();
+                }
+                _ => {
+                    stream.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received.len(), hello.len() + extra, "{route:?}");
+                    if matches!(backend, Backend::Answers) {
+                        stream.write_all(ANSWER).await.unwrap();
+                    }
+                }
+            }
+        }
+    };
+    let downstream = async {
+        let mut wire = hello.to_vec();
+        wire.resize(hello.len() + extra, 0x5a);
+        let mut received = Vec::new();
+        let write = client.write_all(&wire).await;
+        // The kernel reports a reset once, so the write may be the only sign of it. A broken
+        // pipe leaves it to the read to tell how the connection ended.
+        let end = match write.as_ref().map_err(io::Error::kind) {
+            Err(io::ErrorKind::ConnectionReset) => End::Reset,
+            Err(io::ErrorKind::BrokenPipe) | Ok(()) => {
+                let _ = client.shutdown().await;
+                match client.read_to_end(&mut received).await {
+                    Ok(_) => End::Eof,
+                    Err(_) => End::Reset,
+                }
+            }
+            Err(_) => panic!("{write:?}"),
+        };
+        (received, end)
+    };
+    let (result, (), seen) = timeout(Duration::from_secs(10), async {
+        tokio::join!(proxy, upstream, downstream)
+    })
+    .await
+    .unwrap();
+    // A backend failure names the backend of the route, so a detour to the fallback shows.
+    let failure = result.as_ref().err().and_then(BackendFailure::get);
+    let detail = format!("{route:?}, {backend:?}: {result:?}");
+    assert!(
+        failure.is_none_or(|failure| failure.location == address.to_string()),
+        "{detail}"
+    );
+    // Only a refused backend is reported as a backend failure, which the accept loop warns about.
+    let refused = matches!(backend, Backend::Refused);
+    let failed = refused || matches!(backend, Backend::ClosesAtOnce);
+    assert_eq!(
+        (failure.is_some(), result.is_err()),
+        (refused, failed),
+        "{detail}"
+    );
+    seen
+}
+
+#[tokio::test]
+async fn passthrough_and_raw_connections_end_the_same_way() {
+    let mut tls = rustls::ClientConnection::new(
+        client_config(),
+        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello).unwrap();
+    // More than the proxy reads before it knows the route, so bytes are unread when it closes.
+    let extra = crate::tls_reader::TLS_BUFFER_MAX_LEN + 32_768;
+    let rows: [(_, _, &[u8]); 8] = [
+        (Backend::Refused, 0, &[]),
+        (Backend::Refused, extra, &[]),
+        (Backend::ClosesAtOnce, 0, &[]),
+        (Backend::ClosesAtOnce, extra, &[]),
+        (Backend::Answers, 0, ANSWER),
+        (Backend::Answers, extra, ANSWER),
+        (Backend::ClosesAfterClient, 0, &[]),
+        (Backend::ClosesAfterClient, extra, &[]),
+    ];
+    for (backend, sent, expected) in rows {
+        for route in [Route::Direct, Route::Inspected, Route::Passthrough] {
+            let (received, end) = exchange(route, backend, &hello, sent).await;
+            assert_eq!(
+                (received.as_slice(), end),
+                (expected, End::Eof),
+                "{route:?}, {backend:?}, {sent} extra bytes"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_replay_ends_the_client_with_eof() {
+    let (mut client, source, _) = pair().await;
+    let (backend, target, _) = pair().await;
+    socket2::SockRef::from(&backend)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(backend);
+    // Stays unread, so closing the source without a shutdown would reset the client.
+    client.write_all(b"unread").await.unwrap();
+    let read = timeout(Duration::from_secs(10), async {
+        source.readable().await.unwrap();
+        target.ready(tokio::io::Interest::ERROR).await.unwrap();
+        relay(Box::new(source), Box::new(target), Some(b"hello".to_vec()))
+            .await
+            .unwrap_err();
+        client.read(&mut [0]).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(read.unwrap(), 0);
+}
+
+fn read_failure() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, "scripted read failure")
+}
+
+fn write_failure() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "scripted write failure")
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_shuts_both_sides_down_and_returns_the_first_error() {
+    assert_eq!(SHUTDOWN_TIMEOUT, Duration::from_secs(5));
+    let describe =
+        |result: io::Result<()>| result.map_err(|error| (error.kind(), error.to_string()));
+
+    // Returns the result, the elapsed time and the shutdowns of each side that returned.
+    async fn run(
+        source: ReadStep,
+        target_fails: bool,
+        hangs: (bool, bool),
+    ) -> (io::Result<()>, Duration, usize, usize) {
+        let mut source = ScriptedIo::new([source]);
+        let mut target = ScriptedIo::new([ReadStep::Data(b"response".to_vec())])
+            .fail_writes_after(if target_fails { 0 } else { usize::MAX });
+        let shutdowns = (source.shutdowns.clone(), target.shutdowns.clone());
+        if hangs.0 {
+            source = source.hanging_shutdown();
+        }
+        if hangs.1 {
+            target = target.hanging_shutdown();
+        }
+        let start = tokio::time::Instant::now();
+        let forwarding = relay(
+            Box::new(source),
+            Box::new(target),
+            Some(b"ClientHello".to_vec()),
+        );
+        let result = timeout(SHUTDOWN_TIMEOUT + Duration::from_secs(1), forwarding)
+            .await
+            .expect("relay did not give up on the shutdowns");
+        let closed = |shutdowns: &Arc<AtomicUsize>| shutdowns.load(Ordering::Relaxed);
+        (
+            result,
+            start.elapsed(),
+            closed(&shutdowns.0),
+            closed(&shutdowns.1),
+        )
+    }
+
+    for (source, target_fails, expected) in [
+        (ReadStep::Data(b"request".to_vec()), false, Ok(())),
+        (
+            ReadStep::Error(io::ErrorKind::ConnectionReset),
+            false,
+            Err(read_failure()),
+        ),
+        // The source fails too, so an ignored error of the replay shows as the wrong error.
+        (
+            ReadStep::Error(io::ErrorKind::ConnectionReset),
+            true,
+            Err(write_failure()),
+        ),
+    ] {
+        let (result, elapsed, source_closed, target_closed) =
+            run(source, target_fails, (false, false)).await;
+        assert_eq!(
+            (describe(result), elapsed, source_closed, target_closed),
+            (describe(expected), Duration::ZERO, 1, 1),
+            "target fails: {target_fails}"
+        );
+    }
+
+    // One limit covers both sides, also after a good copy, and a side that does not hang is
+    // closed all the same.
+    let failure = || ReadStep::Error(io::ErrorKind::ConnectionReset);
+    for (hangs, source, expected) in [
+        ((true, false), failure(), Err(read_failure())),
+        ((false, true), failure(), Err(read_failure())),
+        ((true, true), ReadStep::Data(b"request".to_vec()), Ok(())),
+    ] {
+        let (result, elapsed, source_closed, target_closed) = run(source, false, hangs).await;
+        assert_eq!(
+            (describe(result), elapsed, source_closed, target_closed),
+            (
+                describe(expected),
+                SHUTDOWN_TIMEOUT,
+                usize::from(!hangs.0),
+                usize::from(!hangs.1)
+            ),
+            "hangs: {hangs:?}"
+        );
+    }
 }

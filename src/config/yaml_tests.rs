@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::Files;
 use serde_json::{json, Value};
 
 #[test]
@@ -471,4 +472,60 @@ fn key_errors_are_bounded() {
         .to_string();
     assert_eq!(message.matches("unknown key").count(), 20);
     assert!(message.ends_with("; and 3 more"), "{message}");
+}
+
+#[tokio::test]
+async fn optional_tls_loads_as_a_tls_target_and_a_plain_one() {
+    async fn load(files: &Files, text: &str) -> Vec<ServerConfig> {
+        let path = files.0.join("config.yml");
+        std::fs::write(&path, text).unwrap();
+        load_runtime_config(vec![path.to_str().unwrap().into()], vec![])
+            .await
+            .unwrap()
+            .servers
+    }
+    let files = Files::new();
+    let migrated = load(
+        &files,
+        "
+- address: 127.0.0.1:8443
+  transport: tcp
+  tcp_nodelay: false
+  target:
+    allowlist: [127.0.0.1/32]
+    tcp_nodelay: false
+    tcp_keepalive: {idle_secs: 30, interval_secs: 10}
+    server_tls: {cert: server.pem, key: key.pem, sni_hostnames: [localhost], alpn_protocols: [h2], handshake_timeout_secs: 5, optional: true}
+    location: backend:443
+",
+    )
+    .await;
+    let explicit = load(
+        &files,
+        "
+- address: 127.0.0.1:8443
+  transport: tcp
+  tcp_nodelay: false
+  targets:
+    - allowlist: [127.0.0.1/32]
+      tcp_nodelay: false
+      tcp_keepalive: {idle_secs: 30, interval_secs: 10}
+      server_tls: {cert: server.pem, key: key.pem, sni_hostnames: [localhost], alpn_protocols: [h2], handshake_timeout_secs: 5}
+      location: backend:443
+    - allowlist: [127.0.0.1/32]
+      tcp_nodelay: false
+      tcp_keepalive: {idle_secs: 30, interval_secs: 10}
+      location: backend:443
+",
+    )
+    .await;
+    let TargetConfigs::Tcp { targets, .. } = &migrated[0].target_configs else {
+        panic!("TCP expected")
+    };
+    let mut targets = targets.iter();
+    let tls = targets.next().unwrap().server_tls.as_ref().unwrap();
+    assert!(!tls.optional);
+    assert!(targets.next().unwrap().server_tls.is_none());
+    assert!(targets.next().is_none());
+    assert_eq!(format!("{migrated:?}"), format!("{explicit:?}"));
 }

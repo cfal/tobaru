@@ -626,12 +626,29 @@ mod tests {
             serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":["127.0.0.1", "127.0.0.1"], "location":"127.0.0.1:2"}}),
             serde_json::json!({"address":"127.0.0.1:1", "transport":"udp", "target":{"allowlist":["127.0.0.1", "127.0.0.1"], "location":"127.0.0.1:2"}}),
             serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":"127.0.0.1", "server_tls":{"cert":"/does/not/exist", "key":"/does/not/exist"}, "location":"127.0.0.1:2"}}),
-            serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":"127.0.0.1", "server_tls":{"mode":"passthrough"}, "protocol":"http", "default_http_action":"close"}}),
         ] {
             let config = serde_json::from_value(value).unwrap();
             assert!(prepare(vec![config], &mut tcp::Admissions::default())
                 .await
                 .is_err());
+        }
+        for (value, message) in [
+            (
+                serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":"127.0.0.1", "server_tls":{"mode":"passthrough"}, "protocol":"http", "default_http_action":"close"}}),
+                "HTTP actions require TLS terminate mode, not passthrough",
+            ),
+            (
+                serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":"127.0.0.1", "server_tls":{"mode":"passthrough"}, "location":{"address":"127.0.0.1:2", "client_tls":true}}}),
+                "client_tls cannot be enabled in TLS passthrough mode (would cause TLS-in-TLS). Use terminate mode or disable client_tls.",
+            ),
+        ] {
+            let config = serde_json::from_value(value).unwrap();
+            let error = prepare(vec![config], &mut tcp::Admissions::default())
+                .await
+                .err()
+                .expect("accepted")
+                .to_string();
+            assert_eq!(error, message);
         }
     }
 

@@ -41,6 +41,7 @@ mod routing_tests;
 mod security_tests;
 
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct TargetLocationData {
     pub location: Location,
@@ -496,7 +497,7 @@ pub async fn prepare_tcp_server(
             action_data,
         });
 
-        let is_non_tls_target = match server_tls {
+        match server_tls {
             Some(ref tls_config) => {
                 // Validate the config
                 if let Err(e) = tls_config.validate() {
@@ -590,18 +591,12 @@ pub async fn prepare_tcp_server(
                     alpn_protocols,
                     ip_lookup_table: config_lookup_table,
                     tls_mode,
-                    target_data: target_data.clone(),
+                    target_data,
                 });
 
                 routes.insert_tls(&tls_config.sni_hostnames, tls_target_data);
-
-                tls_config.optional
             }
-            None => true,
-        };
-
-        if is_non_tls_target {
-            routes.insert_non_tls(&allowlist, target_data)?;
+            None => routes.insert_non_tls(&allowlist, target_data)?,
         }
 
         iptable_masks.extend(allowlist);
@@ -802,75 +797,28 @@ async fn write_replay(
     Ok(data.len())
 }
 
-/// Handle passthrough stream - forward ClientHello + remaining data without decryption
-async fn handle_passthrough_stream(
-    stream: TcpStream,
-    addr: &std::net::SocketAddr,
-    client_hello_frame: Vec<u8>,
-    target_data: Arc<TlsTargetData>,
+/// Replays `initial_data` to `target`, copies in both directions and shuts both streams down
+/// within one limit, so that a peer which stops reading cannot hold the connection. Returns the
+/// first error.
+async fn relay(
+    mut source: Box<dyn AsyncStream>,
+    mut target: Box<dyn AsyncStream>,
+    initial_data: Option<Vec<u8>>,
 ) -> std::io::Result<()> {
-    debug!("Passthrough TLS for {}", addr);
-
-    // Get target location
-    let target_location = match &target_data.target_data.action_data {
-        TargetActionData::Raw {
-            location_data,
-            next_address_index,
-        } => {
-            if location_data.len() > 1 {
-                let idx = next_address_index.fetch_add(1, Ordering::Relaxed);
-                &location_data[idx % location_data.len()]
-            } else {
-                &location_data[0]
-            }
+    let has_initial_data = initial_data.is_some();
+    let result = async {
+        if let Some(data) = initial_data {
+            let len = write_replay(&mut target, data).await?;
+            debug!("Forwarded initial data ({len} bytes)");
         }
-        TargetActionData::Http(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "HTTP action not supported with TLS passthrough mode",
-            ));
-        }
-    };
-
-    // Passthrough mode cannot use client_tls (would cause TLS-in-TLS)
-    // This should be caught during config validation
-    debug_assert!(
-        target_location.tls_connector.is_none(),
-        "client_tls should not be configured in passthrough mode - this should have been caught during validation"
-    );
-
-    // Connect to target
-    let mut target_stream = setup_target_stream(
-        addr,
-        target_location,
-        target_data.target_data.tcp_nodelay,
-        target_data.target_data.tcp_keepalive,
-    )
-    .await?;
-
-    // Forward the buffered ClientHello first
-    let client_hello_len = write_replay(&mut target_stream, client_hello_frame).await?;
-
-    debug!(
-        "Forwarded ClientHello ({} bytes) from {} to {}",
-        client_hello_len, addr, target_location.location,
-    );
-
-    // Flush target_stream (contains ClientHello) before starting bidirectional copy
-    let copy_result = copy_bidirectional(
-        &mut (Box::new(stream) as Box<dyn crate::async_stream::AsyncStream>),
-        &mut target_stream,
-        false,
-        true,
-    )
+        copy_bidirectional(&mut source, &mut target, false, has_initial_data).await
+    }
     .await;
-
-    debug!(
-        "Passthrough finished: {} to {}",
-        addr, target_location.location
-    );
-
-    copy_result.map(|_| ())
+    let _ = timeout(SHUTDOWN_TIMEOUT, async {
+        tokio::join!(source.try_shutdown(), target.try_shutdown())
+    })
+    .await;
+    result
 }
 
 /// Replay all wire bytes read ahead during protocol detection, including TLS.
@@ -961,10 +909,10 @@ async fn process_tls_stream_with_timeout(
 
     // Selection is final: execution errors must not retry through another route.
     if let Some(SelectedTarget::Tls(target, alpn)) = selected {
-        let buf = reader.into_replay();
         let tls_config = match &target.tls_mode {
             TlsMode::Passthrough => {
-                return handle_passthrough_stream(stream, addr, buf, target).await;
+                return run_buffered_fallback(stream, addr, target.target_data.clone(), reader)
+                    .await;
             }
             TlsMode::Terminate {
                 alpn_tls_config,
@@ -974,6 +922,7 @@ async fn process_tls_stream_with_timeout(
                 AlpnMatch::Any | AlpnMatch::Absent => no_alpn_tls_config.clone(),
             },
         };
+        let buf = reader.into_replay();
         let (tls_stream, target_data) =
             handle_terminate_with_parsed(stream, addr, buf, target, tls_config)
                 .await
@@ -1043,7 +992,7 @@ async fn run_stream_action_with_protocol(
             } else {
                 &location_data[0]
             };
-            let mut target_stream = match setup_target_stream(
+            let target_stream = match setup_target_stream(
                 addr,
                 target_location,
                 target_data.tcp_nodelay,
@@ -1058,36 +1007,9 @@ async fn run_stream_action_with_protocol(
                 }
             };
 
-            // Write initial data if present (passthrough-style approach)
-            let has_initial_data = initial_data.is_some();
-            if let Some(data) = initial_data {
-                let len = write_replay(&mut target_stream, data).await?;
-                debug!(
-                    "Forwarded initial data ({} bytes) from {} to {}",
-                    len, addr, target_location.location,
-                );
-            }
-
             debug!("Copying: {} to {}", addr, target_location.location,);
 
-            let copy_result = copy_bidirectional(
-                &mut source_stream,
-                &mut target_stream,
-                false,
-                has_initial_data,
-            )
-            .await;
-
-            debug!("Shutdown: {} to {}", addr, target_location.location,);
-
-            let (_, _) =
-                tokio::join!(biased; source_stream.try_shutdown(), target_stream.try_shutdown());
-
-            debug!("Done: {} to {}", addr, target_location.location,);
-
-            copy_result?;
-
-            Ok(())
+            relay(source_stream, target_stream, initial_data).await
         }
         TargetActionData::Http(http) => {
             let protocol = if tls {
