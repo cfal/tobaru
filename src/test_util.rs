@@ -1,18 +1,90 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
+use rcgen::{CertifiedKey, KeyPair};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::task::JoinHandle;
 
-pub(super) enum ReadStep {
+pub(crate) fn identity(name: &str) -> CertifiedKey<KeyPair> {
+    rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap()
+}
+
+pub(crate) struct Files(pub(crate) PathBuf);
+
+impl Files {
+    pub(crate) fn new() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let parent = PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp");
+        std::fs::create_dir_all(&parent).unwrap();
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let root = parent.join(format!("tobaru-test-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => return Self(std::fs::canonicalize(root).unwrap()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("Cannot create test directory: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) struct Task<T>(pub(crate) JoinHandle<T>);
+
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) async fn checked(test: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(10), test)
+        .await
+        .expect("test timed out");
+}
+
+pub(crate) async fn listener() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    (listener, address)
+}
+
+/// Reserves a port that refuses connections. Another test could take the port once the socket is dropped.
+pub(crate) fn closed_port() -> (TcpSocket, SocketAddr) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
+}
+
+pub(crate) async fn pair() -> (TcpStream, TcpStream, SocketAddr) {
+    let (listener, address) = listener().await;
+    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let (server, peer) = accepted.unwrap();
+    (client.unwrap(), server, peer)
+}
+
+pub(crate) enum ReadStep {
     Data(Vec<u8>),
     Pending,
     Error(io::ErrorKind),
     Eof,
 }
 
-pub(super) struct ScriptedIo {
+pub(crate) struct ScriptedIo {
     reads: VecDeque<ReadStep>,
     offset: usize,
     pub written: Vec<u8>,
@@ -22,7 +94,7 @@ pub(super) struct ScriptedIo {
 }
 
 impl ScriptedIo {
-    pub fn new(reads: impl IntoIterator<Item = ReadStep>) -> Self {
+    pub(crate) fn new(reads: impl IntoIterator<Item = ReadStep>) -> Self {
         Self {
             reads: reads.into_iter().collect(),
             offset: 0,
@@ -33,7 +105,7 @@ impl ScriptedIo {
         }
     }
 
-    pub fn split(bytes: &[u8], at: usize) -> Self {
+    pub(crate) fn split(bytes: &[u8], at: usize) -> Self {
         Self::new([
             ReadStep::Data(bytes[..at].to_vec()),
             ReadStep::Pending,
@@ -41,13 +113,13 @@ impl ScriptedIo {
         ])
     }
 
-    pub fn short_writes(mut self, limit: usize) -> Self {
+    pub(crate) fn short_writes(mut self, limit: usize) -> Self {
         assert!(limit > 0);
         self.write_limit = limit;
         self
     }
 
-    pub fn fail_writes_after(mut self, length: usize) -> Self {
+    pub(crate) fn fail_writes_after(mut self, length: usize) -> Self {
         self.fail_after = Some(length);
         self
     }
@@ -133,73 +205,5 @@ impl AsyncWrite for ScriptedIo {
 impl crate::async_stream::AsyncStream for ScriptedIo {
     async fn try_shutdown(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-pub(super) struct ObserveWrite<T> {
-    inner: T,
-    written: usize,
-    blocked: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl<T> ObserveWrite<T> {
-    pub fn new(inner: T, blocked: tokio::sync::oneshot::Sender<()>) -> Self {
-        Self {
-            inner,
-            written: 0,
-            blocked: Some(blocked),
-        }
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for ObserveWrite<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buffer)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for ObserveWrite<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.inner).poll_write(cx, bytes);
-        match result {
-            Poll::Ready(Ok(length)) => self.written += length,
-            Poll::Pending if self.written >= 4096 => {
-                if let Some(blocked) = self.blocked.take() {
-                    let _ = blocked.send(());
-                }
-            }
-            _ => {}
-        }
-        result
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-#[async_trait::async_trait]
-impl<T: crate::async_stream::AsyncStream> crate::async_stream::AsyncStream for ObserveWrite<T> {
-    async fn try_shutdown(&mut self) -> io::Result<()> {
-        self.inner.try_shutdown().await
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::async_stream::AsyncStream for tokio::io::DuplexStream {
-    async fn try_shutdown(&mut self) -> io::Result<()> {
-        tokio::io::AsyncWriteExt::shutdown(self).await
     }
 }

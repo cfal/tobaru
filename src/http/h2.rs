@@ -5,7 +5,7 @@ mod exchange;
 mod frontend;
 mod io;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use client::Clients;
 pub(crate) use exchange::Context;

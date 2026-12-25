@@ -236,10 +236,9 @@ pub(super) async fn forward(
         result
     } else {
         let _connection = context
-            .physical_backends
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| io::Error::other("max_backend_connections reached"))?;
+            .clients
+            .acquire_h1(&context.physical_backends)
+            .ok_or_else(|| io::Error::other("max_backend_connections reached"))?;
         let index = next_address_index.fetch_add(1, Ordering::Relaxed) % location_data.len();
         let transport = progress(
             config.connect_timeout_secs.get(),

@@ -1,57 +1,23 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
+import { binary, canRetryStartup, Smoke } from './smoke/lib.mjs';
 
-const binary = path.resolve(process.argv[2] ?? 'target/debug/tobaru');
-const signal = AbortSignal.timeout(120_000);
-const sockets = new Set();
-const servers = [];
-const children = [];
-const agents = [];
-const sessions = [];
-let root;
+const smoke = new Smoke('tobaru-reverse-tunnel-', 120_000);
+const { signal } = smoke;
+const root = smoke.directory;
 let allowRelay = true;
 const carriers = [];
-const portReservations = [];
 let retryStartup = false;
-
-function track(socket) {
-  sockets.add(socket);
-  socket.on('error', () => {});
-  socket.on('close', () => sockets.delete(socket));
-  return socket;
-}
-
-async function listen(server, address) {
-  servers.push(server);
-  server.on('connection', track);
-  server.listen(address ?? { host: '0.0.0.0', port: 0 });
-  await once(server, 'listening', { signal });
-  return typeof server.address() === 'string' ? server.address() : server.address().port;
-}
-
-async function reservePort() {
-  const server = net.createServer(socket => socket.destroy());
-  portReservations.push(server);
-  server.listen(0, '0.0.0.0');
-  await once(server, 'listening', { signal });
-  return server.address().port;
-}
-
-async function releasePorts() {
-  await Promise.all(portReservations.splice(0).map(server =>
-    new Promise(resolve => server.close(resolve))));
-}
 
 async function certificate(name) {
   const certPath = path.join(root, `${name}.pem`);
@@ -68,13 +34,7 @@ function launch(config, { limitedFds = false } = {}) {
   const args = limitedFds
     ? ['-c', 'ulimit -n 64 || exit; exec "$@"', 'tunnel-fd-test', binary, '-t', '1', config]
     : ['-t', '1', config];
-  const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RUST_LOG: 'info' } });
-  child.logs = '';
-  child.ready = false;
-  child.stderr.on('data', bytes => { child.logs = (child.logs + bytes).slice(-64_000); });
-  child.closed = once(child, 'close');
-  children.push(child);
-  return child;
+  return smoke.launch(args, { command, env: { ...process.env, RUST_LOG: 'info' } });
 }
 
 async function eventually(operation, milliseconds = 15_000) {
@@ -131,7 +91,7 @@ function readBytes(socket, count) {
 }
 
 async function raw(port) {
-  const socket = track(net.connect({ host: '127.0.0.1', port }));
+  const socket = smoke.track(net.connect({ host: '127.0.0.1', port }));
   const greeting = readBytes(socket, 6);
   await once(socket, 'connect', { signal });
   assert.equal((await greeting).toString(), 'ready\n');
@@ -166,7 +126,7 @@ function frame(message) {
 }
 
 async function rejectedTls(port, identity, message, { alpn = 'tobaru-reverse/2', requireAlpn = false } = {}) {
-  const socket = track(tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false,
+  const socket = smoke.track(tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false,
     cert: identity?.cert, key: identity?.key, ALPNProtocols: [alpn] }));
   let bytes = 0;
   let negotiated;
@@ -184,9 +144,9 @@ async function rejectedTls(port, identity, message, { alpn = 'tobaru-reverse/2',
 }
 
 async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webPort) {
-  const hubPort = await reservePort();
-  const publicPort = await reservePort();
-  const ordinaryPort = await reservePort();
+  const hubPort = await smoke.reservePort();
+  const publicPort = await smoke.reservePort();
+  const ordinaryPort = await smoke.reservePort();
   const publicPath = path.join(root, 'fd-public.json');
   const clientPath = path.join(root, 'fd-client.json');
   await writeFile(publicPath, JSON.stringify([
@@ -203,11 +163,11 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
       cert: agentIdentity.certPath, key: agentIdentity.keyPath },
     services: { raw: { location: `127.0.0.1:${originPort}` } },
   }]));
-  await releasePorts();
+  await smoke.releasePorts();
   const hub = launch(publicPath, { limitedFds: true });
   const client = launch(clientPath);
   const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
-  agents.push(httpAgent);
+  smoke.track(httpAgent);
   const fillers = [];
   let active;
   try {
@@ -228,12 +188,12 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
       }
       // Incomplete ordinary requests hold FDs without the tunnel handshake timeout.
       for (let i = 0; i < 96; i++) {
-        const socket = track(net.connect(ordinaryPort, '127.0.0.1'));
+        const socket = smoke.track(net.connect(ordinaryPort, '127.0.0.1'));
         socket.once('connect', () => socket.write('GET /held HTTP/1.1\r\nHost: localhost\r\n'));
         fillers.push(socket);
       }
       await logged(/TCP accept failed.*\(os error 24\)/);
-      fillers.push(track(net.connect(hubPort, '127.0.0.1')));
+      fillers.push(smoke.track(net.connect(hubPort, '127.0.0.1')));
       await logged(/Tunnel accept failed.*\(os error 24\)/);
       // Keep descriptors held across the one-second accept retry.
       await delay(1500, undefined, { signal });
@@ -269,14 +229,11 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
 }
 
 try {
-  const tmp = path.join(homedir(), 'tmp');
-  await mkdir(tmp, { recursive: true });
-  root = await mkdtemp(path.join(tmp, 'tobaru-reverse-tunnel-'));
   const hubIdentity = await certificate('hub');
   const agentIdentity = await certificate('agent');
   const stranger = await certificate('stranger');
   let rawAccepts = 0;
-  const rawPort = await listen(net.createServer({ allowHalfOpen: true }, socket => {
+  const rawPort = await smoke.listen(net.createServer({ allowHalfOpen: true }, socket => {
     rawAccepts++;
     socket.write('ready\n');
     socket.on('data', data => socket.write(data));
@@ -297,34 +254,34 @@ try {
     socket.on('data', data => socket.write(data));
   });
   web.on('connection', () => httpAccepts++);
-  const webPort = await listen(web);
+  const webPort = await smoke.listen(web);
   const h2 = http2.createServer();
-  h2.on('session', session => { sessions.push(session); session.on('error', () => {}); });
+  h2.on('session', session => { smoke.track(session); });
   h2.on('stream', (stream, headers) => { stream.respond({ ':status': 200 }); stream.end(`h2:${headers[':path']}`); });
-  const h2Port = await listen(h2);
-  const secureWebPort = await listen(https.createServer(hubIdentity, (req, res) => res.end(`tls:${req.url}`)));
+  const h2Port = await smoke.listen(h2);
+  const secureWebPort = await smoke.listen(https.createServer(hubIdentity, (req, res) => res.end(`tls:${req.url}`)));
   const secureH2 = http2.createSecureServer(hubIdentity);
-  secureH2.on('session', session => { sessions.push(session); session.on('error', () => {}); });
+  secureH2.on('session', session => { smoke.track(session); });
   secureH2.on('stream', (stream, headers) => { stream.respond({ ':status': 200 }); stream.end(`h2tls:${headers[':path']}`); });
-  const secureH2Port = await listen(secureH2);
+  const secureH2Port = await smoke.listen(secureH2);
   const unixPath = path.join(root, 'origin.sock');
-  await listen(net.createServer(socket => socket.pipe(socket)), unixPath);
+  await smoke.listen(net.createServer(socket => socket.pipe(socket)), unixPath);
 
-  const hubPort = await reservePort();
-  const relayPort = await listen(net.createServer({ allowHalfOpen: true }, incoming => {
+  const hubPort = await smoke.reservePort();
+  const relayPort = await smoke.listen(net.createServer({ allowHalfOpen: true }, incoming => {
     if (!allowRelay) { incoming.destroy(); return; }
-    const outgoing = track(net.connect({ port: hubPort, host: '127.0.0.1', allowHalfOpen: true }));
+    const outgoing = smoke.track(net.connect({ port: hubPort, host: '127.0.0.1', allowHalfOpen: true }));
     const carrier = { incoming, outgoing };
     carriers.push(carrier);
     incoming.pipe(outgoing).pipe(incoming);
     incoming.on('close', () => outgoing.destroy());
     outgoing.on('close', () => incoming.destroy());
   }));
-  const publicRaw = await reservePort();
-  const publicHttp = await reservePort();
-  const publicUnix = await reservePort();
-  const publicPass = await reservePort();
-  const publicRawTls = await reservePort();
+  const publicRaw = await smoke.reservePort();
+  const publicHttp = await smoke.reservePort();
+  const publicUnix = await smoke.reservePort();
+  const publicPass = await smoke.reservePort();
+  const publicRawTls = await smoke.reservePort();
   const services = ['web', 'raw', 'unix', 'h2', 'secure', 'secure_h2', 'spare'];
   const destination = service => ({ tunnel: { server: 'edge', peer: 'home', service } });
   const paths = {};
@@ -401,7 +358,7 @@ try {
     patch(bad);
     await invalidConfig(bad);
   }
-  await releasePorts();
+  await smoke.releasePorts();
   const publicChild = launch(publicPath);
   const clientChild = launch(clientPath);
   const liveCarriers = () => carriers.filter(carrier => !carrier.incoming.destroyed && !carrier.outgoing.destroyed);
@@ -435,7 +392,7 @@ try {
   await rejectedTls(hubPort, agentIdentity, { type: 'data_hello', version: 2, peer: 'home', session_id: '0'.repeat(32), channel_id: '1'.repeat(32) }, { requireAlpn: true });
 
   const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
-  agents.push(httpAgent);
+  smoke.track(httpAgent);
   const response = await request(publicHttp, '/home/a?x=1', httpAgent);
   assert.equal(JSON.parse(response.body).path, '/a?x=1');
   assert.deepEqual(response.headers['set-cookie'], ['test=yes; Path=/']);
@@ -450,7 +407,7 @@ try {
   assert.equal((await request(publicHttp, '/secure-h2/c')).body, 'h2tls:/c');
   await rejectedRequest(publicHttp, '/bad-pin/');
   assert.equal((await request(publicHttp, '/secure/still-usable')).body, 'tls:/still-usable');
-  const upgrade = track(net.connect(publicHttp, '127.0.0.1'));
+  const upgrade = smoke.track(net.connect(publicHttp, '127.0.0.1'));
   await once(upgrade, 'connect', { signal });
   const upgraded = readBytes(upgrade, Buffer.byteLength(upgradeHeaders + 'read-ahead'));
   upgrade.write('GET /home/upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nread-ahead');
@@ -459,26 +416,25 @@ try {
   assert(upgradeReply.endsWith('read-ahead'));
   await echo(upgrade, 'upgraded');
   const frontendH2 = http2.connect(`http://127.0.0.1:${publicHttp}`);
-  sessions.push(frontendH2);
-  frontendH2.on('error', () => {});
+  smoke.track(frontendH2);
   assert.equal(JSON.parse(await h2Request(frontendH2, '/home/h2-front')).path, '/h2-front');
   assert.equal(await h2Request(frontendH2, '/h2/d'), 'h2:/d');
   assert.equal(await h2Request(frontendH2, '/secure-h2/e'), 'h2tls:/e');
 
-  const passthrough = track(tls.connect({ host: '127.0.0.1', port: publicPass, servername: 'localhost', rejectUnauthorized: false }));
+  const passthrough = smoke.track(tls.connect({ host: '127.0.0.1', port: publicPass, servername: 'localhost', rejectUnauthorized: false }));
   await once(passthrough, 'secureConnect', { signal });
   const passReply = readBytes(passthrough, 13);
   passthrough.write('GET /passthrough HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
   assert.match((await passReply).toString(), /^HTTP\/1\.1 200 /);
   passthrough.destroy();
-  const terminated = track(tls.connect({ host: '127.0.0.1', port: publicRawTls,
+  const terminated = smoke.track(tls.connect({ host: '127.0.0.1', port: publicRawTls,
     servername: 'localhost', rejectUnauthorized: false }));
   const terminatedGreeting = readBytes(terminated, 6);
   await once(terminated, 'secureConnect', { signal });
   assert.equal((await terminatedGreeting).toString(), 'ready\n');
   await echo(terminated, 'tls-terminated-raw');
   terminated.destroy();
-  const unix = track(net.connect(publicUnix, '127.0.0.1'));
+  const unix = smoke.track(net.connect(publicUnix, '127.0.0.1'));
   await once(unix, 'connect', { signal });
   await echo(unix, 'unix');
   unix.destroy();
@@ -519,7 +475,7 @@ try {
     await eventually(() => assert.match(publicChild.logs.slice(logOffset), /Config reload rejected/));
     await echo(active, 'invalid-reload-preserved');
   }
-  const stale = track(tls.connect({ host: '127.0.0.1', port: hubPort, rejectUnauthorized: false,
+  const stale = smoke.track(tls.connect({ host: '127.0.0.1', port: hubPort, rejectUnauthorized: false,
     cert: agentIdentity.cert, key: agentIdentity.key, ALPNProtocols: ['tobaru-reverse/2'] }));
   await once(stale, 'secureConnect', { signal });
   const reloadSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
@@ -554,19 +510,12 @@ try {
   await assertAcceptRecovery(hubIdentity, agentIdentity, rawPort, webPort);
   console.log('reverse tunnel smoke passed: mTLS, demand-only channels, TCP/Unix, half-close, H1/H2, origin TLS, control loss, reload, reconnect, FD exhaustion recovery');
 } catch (error) {
-  for (const child of children) console.error(child.logs);
-  retryStartup = process.argv[3] !== '--startup-retry' && children.some(child =>
-    !child.ready && child.exitCode !== null && /Address already in use/i.test(child.logs));
+  await Promise.all([...smoke.children].filter(child => child.exitCode !== null).map(child => child.closed));
+  for (const child of smoke.children) console.error(child.logs);
+  retryStartup = process.argv[3] !== '--startup-retry' && canRetryStartup(smoke.children);
   if (!retryStartup) throw error;
 } finally {
-  for (const agent of agents) agent.destroy();
-  for (const session of sessions) session.destroy();
-  for (const socket of sockets) socket.destroy();
-  for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  await Promise.all(children.map(child => child.closed));
-  for (const server of servers) await new Promise(resolve => server.close(resolve));
-  await releasePorts();
-  if (root) await rm(root, { recursive: true, force: true });
+  await smoke.cleanup();
 }
 
 if (retryStartup) {

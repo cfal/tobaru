@@ -378,8 +378,8 @@ impl<W: AsyncWrite + Unpin + Send> SendBody for H1Response<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_io::ScriptedIo;
     use super::*;
+    use crate::test_util::ScriptedIo;
     #[tokio::test]
     async fn every_chunk_split_preserves_bytes_trailers_and_read_ahead() {
         let wire = b"3;extension=x\r\na\xffb\r\n0\r\nx-end: one\r\nx-end: two\r\n\r\nNEXT";

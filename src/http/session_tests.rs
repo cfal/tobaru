@@ -1,19 +1,18 @@
 use std::collections::HashMap;
-use std::future::Future;
+use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use radix_trie::Trie;
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixStream};
-use tokio::task::JoinHandle;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::UnixStream;
 
 use crate::config::{HttpPathAction, HttpValueMatch};
 use crate::tcp::{TargetHttpActionData, TargetHttpPathData};
-
-struct Task<T>(JoinHandle<T>);
+use crate::test_util::{checked, closed_port, identity, listener as backend, Files, Task};
 
 impl Task<std::io::Result<()>> {
     async fn finish(mut self) {
@@ -21,16 +20,65 @@ impl Task<std::io::Result<()>> {
     }
 }
 
-impl<T> Drop for Task<T> {
-    fn drop(&mut self) {
-        self.0.abort();
+struct ObserveWrite<T> {
+    inner: T,
+    written: usize,
+    blocked: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl<T> ObserveWrite<T> {
+    fn new(inner: T, blocked: tokio::sync::oneshot::Sender<()>) -> Self {
+        Self {
+            inner,
+            written: 0,
+            blocked: Some(blocked),
+        }
     }
 }
 
-async fn checked(test: impl Future<Output = ()>) {
-    tokio::time::timeout(Duration::from_secs(10), test)
-        .await
-        .expect("HTTP session test timed out");
+impl<T: AsyncRead + Unpin> AsyncRead for ObserveWrite<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ObserveWrite<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, bytes);
+        match result {
+            Poll::Ready(Ok(length)) => self.written += length,
+            Poll::Pending if self.written >= 4096 => {
+                if let Some(blocked) = self.blocked.take() {
+                    let _ = blocked.send(());
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: crate::async_stream::AsyncStream> crate::async_stream::AsyncStream for ObserveWrite<T> {
+    async fn try_shutdown(&mut self) -> io::Result<()> {
+        self.inner.try_shutdown().await
+    }
 }
 
 fn action(value: Value) -> TargetHttpActionData {
@@ -86,12 +134,6 @@ fn session(
     (client, Task(task))
 }
 
-async fn backend() -> (TcpListener, std::net::SocketAddr) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
-    (listener, address)
-}
-
 async fn head(stream: &mut (impl AsyncRead + Unpin)) -> String {
     let mut data = Vec::new();
     while !data.ends_with(b"\r\n\r\n") {
@@ -127,29 +169,6 @@ async fn assert_retired(stream: &mut (impl AsyncRead + Unpin)) {
             ),
             "{error}"
         );
-    }
-}
-
-pub(crate) struct Files(pub(crate) PathBuf);
-
-impl Files {
-    pub(crate) fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join("tmp")
-            .join(format!(
-                "tobaru-http-test-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Files {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1313,7 +1332,7 @@ async fn idle_data_and_closure_retire_tcp_unix_and_tls_backends_before_the_next_
         use crate::rustls_util::{create_server_config, load_certs, load_private_key};
         use std::sync::Arc;
         let files = Files::new();
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = identity("localhost");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
             load_certs(identity.cert.pem().as_bytes()).unwrap(),
             &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
@@ -1414,7 +1433,7 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
         use crate::rustls_util::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
         use std::sync::Arc;
 
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = identity("localhost");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
             load_certs(identity.cert.pem().as_bytes()).unwrap(),
             &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
@@ -1427,7 +1446,7 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
             acceptor.accept(server_io),
         );
         let (blocked, blockage) = tokio::sync::oneshot::channel();
-        let target = super::test_io::ObserveWrite::new(client_tls.unwrap(), blocked);
+        let target = ObserveWrite::new(client_tls.unwrap(), blocked);
         let (release, released) = tokio::sync::oneshot::channel();
         let mut upstream = Task(tokio::spawn(async move {
             let mut stream = server_tls.unwrap();
@@ -1577,7 +1596,7 @@ async fn upgraded_streams_progress_bidirectionally_under_backpressure() {
             let (mut stream, _) = listener.accept().await.unwrap();
             socket2::SockRef::from(&stream).set_send_buffer_size(4096).unwrap();
             head(&mut stream).await;
-            let stream = super::test_io::ObserveWrite::new(stream, blocked);
+            let stream = ObserveWrite::new(stream, blocked);
             let (mut reader, mut writer) = tokio::io::split(stream);
             tokio::join!(async {
                 let mut response = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
@@ -1614,7 +1633,7 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
         use crate::rustls_util::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
         use std::sync::Arc;
         let files = Files::new();
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = identity("localhost");
         let cert = identity.cert.pem().into_bytes();
         let key = identity.signing_key.serialize_pem().into_bytes();
         let pin: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der())
@@ -1735,7 +1754,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
     };
     use std::sync::Arc;
     let matrix = async {
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = identity("localhost");
         let cert = identity.cert.pem().into_bytes();
         let key = identity.signing_key.serialize_pem().into_bytes();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
@@ -1751,8 +1770,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
         let connector = tokio_rustls::TlsConnector::from(
             create_client_config_with_cert(false, None, vec![], true, vec![]).unwrap(),
         );
-        let (dead, addr) = backend().await;
-        drop(dead);
+        let (_dead, addr) = closed_port();
         let (_stalled, stall_addr) = backend().await;
         let files = Files::new();
         std::fs::write(files.0.join("test"), b"ok").unwrap();

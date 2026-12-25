@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::pair;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
@@ -26,11 +27,7 @@ pub(super) fn target(protocols: HttpProtocols) -> Arc<TargetData> {
 #[tokio::test]
 async fn optional_tls_hands_off_after_four_plaintext_bytes() {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address: SocketAddr = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
-        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let mut client = client.unwrap();
-        let (server, peer) = accepted.unwrap();
+        let (mut client, server, peer) = pair().await;
         let owner = tokio::spawn(async move {
             let mut routes = RoutingTable::default();
             routes

@@ -257,15 +257,6 @@ fn forward_packet(
     association.try_send(packet)
 }
 
-#[cfg(test)]
-struct TaskDropGuard<T>(tokio::task::JoinHandle<T>);
-#[cfg(test)]
-impl<T> Drop for TaskDropGuard<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn record_task_end(
     associations: &mut HashMap<SocketAddr, Association>,
     ended: &mut EndedQueue,
@@ -403,6 +394,17 @@ impl Drop for Association {
     }
 }
 
+async fn send_with_retry<T, F, Fut>(mut send: F) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    match send().await {
+        Ok(value) => Ok(value),
+        Err(_) => send().await,
+    }
+}
+
 async fn run_forward_to_target_task(
     mut rx: Receiver<Box<[u8]>>,
     forward_socket: Arc<UdpSocket>,
@@ -412,10 +414,7 @@ async fn run_forward_to_target_task(
         // This previously did a try_send, but it seemed to skip a lot of messages
         // depending on udp buffer size (on linux, this defaults to 212992).
         // A pending ICMP error fails send before transmitting; a second attempt sends the datagram.
-        let result = match forward_socket.send(&data).await {
-            Ok(len) => Ok(len),
-            Err(_) => forward_socket.send(&data).await,
-        };
+        let result = send_with_retry(|| forward_socket.send(&data)).await;
         match result {
             Ok(_) => *last_active.lock() = Instant::now(),
             Err(e) => debug!("Failed to forward data: {}", e),
@@ -472,6 +471,7 @@ async fn run_forward_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::Task;
     use std::net::{Ipv4Addr, Shutdown};
     use tokio::io::Interest;
 
@@ -953,7 +953,7 @@ mod tests {
 
         tokio::time::pause();
         let start = Instant::now();
-        let mut task = TaskDropGuard(tokio::spawn(run_forward_from_target_task(
+        let mut task = Task(tokio::spawn(run_forward_from_target_task(
             forward_socket,
             server_socket,
             client_address,
@@ -1163,7 +1163,7 @@ mod tests {
                     client.local_addr().unwrap().port(),
                 );
                 let (tx, rx) = channel(1);
-                let task = TaskDropGuard(tokio::spawn(run_forward_tasks(
+                let task = Task(tokio::spawn(run_forward_tasks(
                     client_address,
                     server,
                     upstream.to_string().parse().unwrap(),
@@ -1243,11 +1243,7 @@ mod tests {
     async fn spawn_test_server(
         addresses: Vec<NetLocation>,
         max_associations: Option<NonZeroUsize>,
-    ) -> (
-        SocketAddr,
-        oneshot::Sender<()>,
-        TaskDropGuard<std::io::Result<()>>,
-    ) {
+    ) -> (SocketAddr, oneshot::Sender<()>, Task<std::io::Result<()>>) {
         let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server_address = server_socket.local_addr().unwrap();
         let target_data = Arc::new(UdpTargetData {
@@ -1260,7 +1256,7 @@ mod tests {
         let IpMask(addr, masklen) = IpMask::all();
         assert!(lookup_table.insert(addr, masklen, target_data).is_none());
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task = TaskDropGuard(tokio::spawn(run_udp_server(
+        let task = Task(tokio::spawn(run_udp_server(
             server_socket,
             server_address,
             false,
@@ -1472,7 +1468,7 @@ mod tests {
 
             let baseline = Instant::now();
             let last_active = Arc::new(Mutex::new(baseline));
-            let task = TaskDropGuard(tokio::spawn(run_forward_from_target_task(
+            let task = Task(tokio::spawn(run_forward_from_target_task(
                 forward_socket.clone(),
                 server_socket,
                 client_address,
@@ -1513,7 +1509,7 @@ mod tests {
             let baseline = Instant::now();
             let last_active = Arc::new(Mutex::new(baseline));
             let (tx, rx) = channel(8);
-            let task = TaskDropGuard(tokio::spawn(run_forward_to_target_task(
+            let task = Task(tokio::spawn(run_forward_to_target_task(
                 rx,
                 Arc::new(forward_socket),
                 last_active.clone(),
@@ -1557,7 +1553,7 @@ mod tests {
             let baseline = Instant::now();
             let last_active = Arc::new(Mutex::new(baseline));
             let (tx, rx) = channel(4);
-            let task = TaskDropGuard(tokio::spawn(run_forward_to_target_task(
+            let task = Task(tokio::spawn(run_forward_to_target_task(
                 rx,
                 forward_socket,
                 last_active.clone(),
@@ -1583,5 +1579,28 @@ mod tests {
         })
         .await
         .expect("send retry test timed out");
+    }
+
+    #[tokio::test]
+    async fn failed_send_is_retried_exactly_once() {
+        for (outcomes, expected_calls, succeeds) in [
+            (&[true][..], 1, true),
+            (&[false, true][..], 2, true),
+            (&[false, false][..], 2, false),
+        ] {
+            let mut outcomes = outcomes.iter().copied();
+            let mut calls = 0;
+            let result = send_with_retry(|| {
+                calls += 1;
+                std::future::ready(if outcomes.next().unwrap() {
+                    Ok(1)
+                } else {
+                    Err(std::io::Error::other("send failed"))
+                })
+            })
+            .await;
+            assert_eq!(calls, expected_calls);
+            assert_eq!(result.is_ok(), succeeds);
+        }
     }
 }

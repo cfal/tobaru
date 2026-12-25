@@ -1,34 +1,21 @@
 use super::*;
+use crate::test_util::{identity, Files};
 
-struct IdentityFiles(std::path::PathBuf);
-
-impl IdentityFiles {
-    fn new() -> Self {
-        let parent = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp");
-        std::fs::create_dir_all(&parent).unwrap();
-        let directory = parent.join(format!("tobaru-tunnel-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir(&directory).unwrap();
-        let files = Self(directory);
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
-        std::fs::write(
-            files.0.join("key.pem"),
-            identity.signing_key.serialize_pem(),
-        )
-        .unwrap();
-        files
-    }
-}
-
-impl Drop for IdentityFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn identity_files() -> Files {
+    let files = Files::new();
+    let identity = identity("localhost");
+    std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
+    std::fs::write(
+        files.0.join("key.pem"),
+        identity.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    files
 }
 
 #[test]
 fn preparation_reuses_accounting_after_removal_and_lower_limits() {
-    let files = IdentityFiles::new();
+    let files = identity_files();
     let mut config = RuntimeConfig {
         tunnel_servers: vec![serde_json::from_value(serde_json::json!({
             "tunnel_server": "edge", "address": "0.0.0.0:7000",

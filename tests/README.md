@@ -16,6 +16,19 @@ are cleaned up on success or failure. Default address and port are covered by
 the Rust parser tests. Node 22 or newer is required; no npm dependencies are needed.
 The optional binary argument defaults to `target/debug/tobaru`.
 
+All seven Node scripts share `tests/smoke/lib.mjs`, which uses only Node's
+built-in modules. The library creates fixtures beneath `$HOME/tmp`, tracks and
+cleans up processes/listeners/sockets, captures complete logs, waits for output,
+and applies each script's deadline to its waits. Synchronous calls keep their
+own timeouts. It resolves the default binary relative to the repository, so the
+scripts can run from any working directory.
+Reservation listeners drop incoming connections and stay open until the binary
+is launched. Closed backend ports stay occupied by a connected client socket
+opened without `localAddress`. A startup bind collision permits one fresh-port
+retry only before startup completes, only after exit code 1 with the listener's
+bind error and no panic. Firewall tests keep their stub-only `PATH` in
+`config_cli.mjs`; the library does not add command lookup rules.
+
 The Rust suite includes deterministic protocol tests and local TCP, Unix, and
 TLS session tests:
 
@@ -32,7 +45,7 @@ CARGO_BUILD_JOBS=1 cargo +1.88.0 test --locked
 CARGO_BUILD_JOBS=1 cargo +1.88.0 build --locked
 ```
 
-Pass `target/debug/tobaru` to the CLI suites below to exercise that build.
+The CLI suites below use that debug build by default.
 
 Configuration watcher tests cover atomic replacement, symlink retargeting, and
 reusing recreated target directories. CI also runs these tests on native macOS
@@ -47,17 +60,17 @@ uses Node's standard HTTP implementation as its peer. Node 22 or newer is
 required; no npm packages are needed.
 
 ```sh
-CARGO_BUILD_JOBS=1 cargo build --release --locked
-node tests/http_smoke.mjs target/release/tobaru
-node tests/http2_smoke.mjs target/release/tobaru
-node tests/tcp_routing_smoke.mjs target/release/tobaru
-node tests/udp_smoke.mjs target/release/tobaru
-node tests/reverse_tunnel_smoke.mjs target/release/tobaru
+CARGO_BUILD_JOBS=1 cargo build --locked
+node tests/http_smoke.mjs
+node tests/http2_smoke.mjs
+node tests/tcp_routing_smoke.mjs
+node tests/udp_smoke.mjs
+node tests/reverse_tunnel_smoke.mjs
 ```
 
-Omitting the argument selects `target/release/tobaru` relative to the repository,
-except the reverse-tunnel smoke, which defaults to `target/debug/tobaru`.
-With a custom `CARGO_TARGET_DIR`, pass that directory's binary explicitly.
+Omitting the argument selects `target/debug/tobaru` relative to the repository
+for every script. With a custom `CARGO_TARGET_DIR`, pass that directory's binary
+explicitly.
 Temporary listeners use ephemeral ports and localhost-only allowlists. Fixtures
 are created beneath `$HOME/tmp` and removed on completion or failure. The test
 has a 30-second deadline and cleans up its child process and sockets. It also
@@ -126,7 +139,7 @@ ephemeral listeners with stubbed `iptables` and `ip6tables` commands; they check
 mapped IPv4 coverage without requiring privileges or changing real firewall rules:
 
 ```sh
-node tests/config_cli.mjs target/release/tobaru
+node tests/config_cli.mjs
 ```
 
 The reverse-tunnel smoke starts separate public and NAT-side processes, physical

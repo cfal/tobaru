@@ -6,24 +6,17 @@ import net from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Smoke, startupRetry } from './smoke/lib.mjs';
 
-const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const binary = resolve(process.argv[2] ?? join(root, 'target/release/tobaru'));
-mkdirSync(join(homedir(), 'tmp'), { recursive: true });
-const directory = mkdtempSync(join(homedir(), 'tmp/tobaru-h2-smoke-'));
-const signal = AbortSignal.timeout(30_000);
-const sockets = new Set();
-const sessions = new Set();
-const servers = [];
+const smoke = new Smoke('tobaru-h2-smoke-');
+const directory = smoke.directory;
+const { signal } = smoke;
 let child;
-let childClosed;
-let logs = '';
+let retry = false;
 let backendConnections = 0;
 let uploads = 0;
 let pushDisabled = false;
@@ -33,44 +26,9 @@ function guard(callback) {
     try { callback(...args); }
     catch (error) {
       peerFailure ??= error;
-      for (const session of sessions) session.destroy(error);
+      for (const session of smoke.sockets) session.destroy(error);
     }
   };
-}
-signal.addEventListener('abort', () => {
-  for (const session of sessions) session.destroy(new Error('Smoke test deadline'));
-}, { once: true });
-
-// Separates log entries even when a reset lets the kernel reuse a source port.
-let nextClient = 2;
-const logAddress = () => `127.0.0.${nextClient++}`;
-
-async function listen(server, path) {
-  servers.push(server);
-  server.on('connection', socket => {
-    sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
-  });
-  if (path) server.listen(path);
-  else server.listen(0, '0.0.0.0');
-  await once(server, 'listening', { signal });
-  return server.address().port;
-}
-
-const reservations = [];
-let retry = false;
-
-async function reservePort() {
-  const server = net.createServer(socket => socket.destroy());
-  reservations.push(server);
-  return listen(server);
-}
-
-function track(session) {
-  sessions.add(session);
-  session.on('error', () => {});
-  session.on('close', () => sessions.delete(session));
-  return session;
 }
 
 function get(session, path = '/', method = 'GET', extraHeaders = {}) {
@@ -227,7 +185,7 @@ try {
   });
   backend.on('session', session => {
     backendConnections++;
-    track(session);
+    smoke.track(session);
     session.on('remoteSettings', settings => { pushDisabled = settings.enablePush === false; });
   });
   backend.on('stream', guard((stream, headers) => {
@@ -277,7 +235,7 @@ try {
       stream.end('h2 backend');
     }
   }));
-  const backendPort = await listen(backend);
+  const backendPort = await smoke.listen(backend);
   const parsedH1 = [];
   const h1Backend = http.createServer(guard((request, response) => {
     const entry = { path: request.url, socket: request.socket };
@@ -307,24 +265,24 @@ try {
     response.addTrailers({ 'x-finished': 'yes' });
     response.end();
   }));
-  const h1Port = await listen(h1Backend);
+  const h1Port = await smoke.listen(h1Backend);
   const wrongAlpn = https.createServer({ key, cert, ALPNProtocols: ['http/1.1'] });
   let wrongAlpnBytes = 0;
   wrongAlpn.on('secureConnection', socket => socket.on('data', data => { wrongAlpnBytes += data.length; }));
-  const wrongPort = await listen(wrongAlpn);
+  const wrongPort = await smoke.listen(wrongAlpn);
   const unixPath = join(directory, 'backend.sock');
   const unixBackend = http2.createServer();
-  unixBackend.on('session', track);
+  unixBackend.on('session', session => smoke.track(session));
   unixBackend.on('stream', stream => { stream.respond({ ':status': 200 }); stream.end('unix h2'); });
-  await listen(unixBackend, unixPath);
-  const tlsPort = await reservePort();
-  const clearPort = await reservePort();
+  await smoke.listen(unixBackend, unixPath);
+  const tlsPort = await smoke.reservePort();
+  const clearPort = await smoke.reservePort();
   let markPending;
   const pending = new Promise(resolve => { markPending = resolve; });
-  const stalledPort = await listen(net.createServer(socket => {
+  const stalledPort = await smoke.listen(net.createServer(socket => {
     socket.once('data', () => markPending());
   }));
-  const closingPort = await listen(net.createServer(socket => {
+  const closingPort = await smoke.listen(net.createServer(socket => {
     socket.on('error', () => {});
     socket.write(Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]));
     // Waits for HEADERS before rejecting the request with last stream ID zero.
@@ -347,21 +305,18 @@ try {
       }
     });
   }));
-  const brokenPort = await listen(net.createServer(socket => {
+  const brokenPort = await smoke.listen(net.createServer(socket => {
     socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx'));
   }));
   // Keeps a source port occupied without a listener to accept backend connections.
-  const held = net.connect({ host: '127.0.0.1', port: stalledPort });
-  held.on('error', () => {});
-  sockets.add(held);
-  await once(held, 'connect', { signal });
-  const deadAddress = `127.0.0.1:${held.localPort}`;
-  const authPort = await reservePort();
-  const defaultPort = await reservePort();
-  const autoPort = await reservePort();
-  const h1OnlyPort = await reservePort();
-  const h2OnlyPort = await reservePort();
-  const selectionPort = await reservePort();
+  const deadPort = await smoke.closedPort(stalledPort);
+  const deadAddress = `127.0.0.1:${deadPort}`;
+  const authPort = await smoke.reservePort();
+  const defaultPort = await smoke.reservePort();
+  const autoPort = await smoke.reservePort();
+  const h1OnlyPort = await smoke.reservePort();
+  const h2OnlyPort = await smoke.reservePort();
+  const selectionPort = await smoke.reservePort();
   const publicRoot = join(directory, 'public');
   mkdirSync(join(publicRoot, 'escape'), { recursive: true });
   writeFileSync(join(publicRoot, 'index.html'), 'public');
@@ -432,24 +387,9 @@ try {
     })) },
   ];
   writeFileSync(configPath, JSON.stringify(config));
-  await Promise.all(reservations.map(server => new Promise(resolve => server.close(resolve))));
-  child = spawn(binary, ['-t', '1', configPath]);
-  childClosed = new Promise(resolve => child.once('close', resolve));
-  child.on('error', error => { throw error; });
-  const capture = bytes => { logs = (logs + bytes).slice(-65536); };
-  child.stdout.on('data', capture);
-  child.stderr.on('data', capture);
-  while ((logs.match(/Listening \(TCP\)/g) ?? []).length < config.length) {
-    if (child.exitCode !== null) {
-      await childClosed;
-      retry = child.exitCode === 1 && !new URL(import.meta.url).search && !logs.includes('panicked')
-        && /Listener 0\.0\.0\.0:\d+ failed: Address already in use/.test(logs);
-      if (retry) console.warn('Listener address already in use, retrying once with fresh ports');
-      assert.fail(logs);
-    }
-    await delay(25, undefined, { signal });
-  }
-  const client = track(http2.connect(`https://127.0.0.1:${tlsPort}`, {
+  await smoke.releasePorts();
+  child = await smoke.start(configPath, config.length);
+  const client = smoke.track(http2.connect(`https://127.0.0.1:${tlsPort}`, {
     rejectUnauthorized: false, servername: 'localhost', minVersion: 'TLSv1.3', ecdhCurve: 'X25519:P-384',
   }));
   await once(client, 'connect', { signal });
@@ -496,12 +436,12 @@ try {
   for (const chunked of [false, true]) {
     await h1ToH2Upload(tlsPort, Buffer.concat([Buffer.alloc(131072, 'u'), injection]), chunked);
   }
-  const clear = track(http2.connect(`http://127.0.0.1:${clearPort}`));
+  const clear = smoke.track(http2.connect(`http://127.0.0.1:${clearPort}`));
   assert.equal((await get(clear)).body, 'clear h2');
   for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'PRINT']) {
     assert.equal(await clearH1Get(clearPort, method), 'clear h2');
   }
-  const idle = tlsConnect({ localAddress: logAddress(), host: '127.0.0.1', port: tlsPort, servername: 'localhost', ALPNProtocols: ['h2'], rejectUnauthorized: false, signal });
+  const idle = smoke.track(tlsConnect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: tlsPort, servername: 'localhost', ALPNProtocols: ['h2'], rejectUnauthorized: false, signal }));
   await once(idle, 'secureConnect', { signal });
   const idleClient = `${idle.localAddress}:${idle.localPort}`;
   idle.resume();
@@ -516,7 +456,7 @@ try {
     ['dead-h2', 'WARN', `no answer: cannot reach ${deadAddress}:`],
     ['partial', 'INFO', 'response failed after start:'],
   ];
-  const patch = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+  const patch = smoke.track(net.connect({ host: '127.0.0.1', port: clearPort, signal }));
   patch.end('GET /log-patch/ HTTP/1.1\r\nHost: example.test\r\n\r\n');
   for await (const chunk of patch) assert.fail(chunk.toString());
   const expected = [{ path: '/log-patch/', level: 'INFO', outcome: 'no answer: Response header patch changes body framing]' }];
@@ -527,7 +467,7 @@ try {
       const malformed = name === 'malformed';
       const repeat = name === 'repeat';
       if (protocol === 'h1') {
-        const socket = net.connect({ host: '127.0.0.1', port: clearPort, signal });
+        const socket = smoke.track(net.connect({ host: '127.0.0.1', port: clearPort, signal }));
         let extra = malformed ? 'Host: secret-header-value\r\n' : '';
         if (repeat) extra = 'X-Key: secret-header-value\r\nX-Key: secret-header-value\r\n';
         socket.write(`GET ${url} HTTP/1.1\r\nHost: example.test\r\n${extra}Connection: close\r\n\r\n`);
@@ -548,7 +488,7 @@ try {
   }
   const preface = Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0])]);
   async function rawH2(frame, timeout = false) {
-    const socket = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port: clearPort, signal });
+    const socket = smoke.track(net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: clearPort, signal }));
     await once(socket, 'connect', { signal });
     const address = `${socket.localAddress}:${socket.localPort}`;
     socket.resume();
@@ -558,7 +498,7 @@ try {
     return address;
   }
   // A PING round trip lets the server accept the POST before the truncated DATA frame.
-  const post = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port: clearPort, signal });
+  const post = smoke.track(net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: clearPort, signal }));
   await once(post, 'connect', { signal });
   const postClient = `${post.localAddress}:${post.localPort}`;
   const ping = Buffer.from([0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -580,7 +520,7 @@ try {
   const pathBytes = Buffer.from('/early-close');
   const block = Buffer.concat([Buffer.from([0x82, 0x86, 1, 1, 97, 4, pathBytes.length]), pathBytes]);
   await rawH2(Buffer.concat([Buffer.from([0, 0, block.length, 1, 5, 0, 0, 0, 1]), block]));
-  const leaving = track(http2.connect(`http://127.0.0.1:${clearPort}`, { localAddress: logAddress() }));
+  const leaving = smoke.track(http2.connect(`http://127.0.0.1:${clearPort}`, { localAddress: smoke.logAddress() }));
   await once(leaving, 'remoteSettings', { signal });
   const leavingClient = `${leaving.socket.localAddress}:${leaving.socket.localPort}`;
   leaving.goaway(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM, 0, Buffer.from('frontend-marker'));
@@ -588,7 +528,7 @@ try {
   const closedByPeer = 'HTTP/2 connection closed by peer: ENHANCE_YOUR_CALM';
   const leavingLine = `${leavingClient} connection ended: ${closedByPeer}`;
   expected.push({ path: '/log-goaway/', level: 'INFO', outcome: `no answer: ${closedByPeer}` });
-  const abandoned = track(http2.connect(`http://127.0.0.1:${clearPort}`));
+  const abandoned = smoke.track(http2.connect(`http://127.0.0.1:${clearPort}`));
   const stream = abandoned.request({ ':path': '/log-stalled/' });
   stream.on('error', () => {});
   stream.end();
@@ -598,9 +538,9 @@ try {
   abandoned.destroy();
   expected.push({ path: '/log-stalled/', level: 'INFO', outcome: 'no answer:' });
   await get(clear, '/log-end');
-  for (let n = 0; n < 100 && (!logs.includes('GET /log-end ') || !logs.includes('GET /log-stalled/ ') || !logs.includes(leavingLine)); n++) await delay(10, undefined, { signal });
+  for (let n = 0; n < 100 && (!child.logs.includes('GET /log-end ') || !child.logs.includes('GET /log-stalled/ ') || !child.logs.includes(leavingLine)); n++) await delay(10, undefined, { signal });
   for (const address of incomplete) {
-    const lines = logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
+    const lines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
     const requests = lines.filter(line => line.includes('[http]'));
     assert.equal(requests.length, address === postClient ? 1 : 0, lines.join('\n'));
     if (address === postClient) assert.match(requests[0], / INFO .* POST \/ \[/);
@@ -608,26 +548,26 @@ try {
     assert.equal(connections.length, 1, lines.join('\n'));
     assert.match(connections[0], / INFO .*(Incomplete HTTP\/2 frame or header block|bytes remaining on stream)/);
   }
-  assert(logs.split('\n').filter(line => line.includes(' GET /early-close ')).length <= 1);
-  assert.doesNotMatch(logs, /frontend-marker|backend-marker/);
-  assert(logs.includes(leavingLine));
+  assert(child.logs.split('\n').filter(line => line.includes(' GET /early-close ')).length <= 1);
+  assert.doesNotMatch(child.logs, /frontend-marker|backend-marker/);
+  assert(child.logs.includes(leavingLine));
   for (const { path, level, outcome } of expected) {
-    const lines = logs.split('\n').filter(line => line.includes(` GET ${path} `));
+    const lines = child.logs.split('\n').filter(line => line.includes(` GET ${path} `));
     assert.equal(lines.length, 1, path);
     assert.match(lines[0], /\[http\] 127\.0\.0\.1:\d+ GET /);
     assert(lines[0].includes(` ${level} `) && lines[0].includes(` [${outcome}`), lines[0]);
   }
-  assert.match(logs, / WARN .* GET \/untrusted\/ \[no answer: cannot reach .*invalid peer certificate: UnknownIssuer/);
-  assert.doesNotMatch(logs, /secret-query-value|secret-header-value| ERROR /);
-  assert.equal(logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(idleClient)).length, 0, idleClient);
+  assert.match(child.logs, / WARN .* GET \/untrusted\/ \[no answer: cannot reach .*invalid peer certificate: UnknownIssuer/);
+  assert.doesNotMatch(child.logs, /secret-query-value|secret-header-value| ERROR /);
+  assert.equal(child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(idleClient)).length, 0, idleClient);
   // The same listener accepts TLS and plaintext; ClientHello read-ahead must replay intact.
   for (const scheme of ['http', 'https']) {
-    const automatic = track(http2.connect(`${scheme}://127.0.0.1:${autoPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
+    const automatic = smoke.track(http2.connect(`${scheme}://127.0.0.1:${autoPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
     assert.equal((await get(automatic)).body, 'automatic');
     if (scheme === 'https') assert.equal(automatic.alpnProtocol, 'h2');
-    const strict = track(http2.connect(`${scheme}://127.0.0.1:${h2OnlyPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
+    const strict = smoke.track(http2.connect(`${scheme}://127.0.0.1:${h2OnlyPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
     assert.equal((await get(strict)).body, 'h2 only');
-    const denied = track(http2.connect(`${scheme}://127.0.0.1:${h1OnlyPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
+    const denied = smoke.track(http2.connect(`${scheme}://127.0.0.1:${h1OnlyPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
     await assert.rejects(get(denied));
   }
   assert.equal(await clearH1Get(defaultPort, 'PRI'), 'default');
@@ -646,7 +586,7 @@ try {
   await assert.rejects(clearH1Get(h2OnlyPort));
   await assert.rejects(h1Get(h2OnlyPort));
   await assert.rejects(h1Get(h2OnlyPort, { ALPNProtocols: [] }));
-  const selected = track(http2.connect(`https://127.0.0.1:${selectionPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
+  const selected = smoke.track(http2.connect(`https://127.0.0.1:${selectionPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
   assert.equal((await get(selected)).body, 'selected h2');
   assert.equal((await h1Get(selectionPort)).body, 'selected h1');
   assert.equal((await h1Get(selectionPort, { ALPNProtocols: [] })).body, 'selected h1');
@@ -658,25 +598,21 @@ try {
       assert.equal(result.alpn, false);
     }
   }
-  const authenticated = track(http2.connect(`https://127.0.0.1:${authPort}`, { rejectUnauthorized: false, servername: 'localhost', cert, key }));
+  const authenticated = smoke.track(http2.connect(`https://127.0.0.1:${authPort}`, { rejectUnauthorized: false, servername: 'localhost', cert, key }));
   assert.equal((await get(authenticated)).body, 'authenticated');
-  const anonymous = track(http2.connect(`https://127.0.0.1:${authPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
+  const anonymous = smoke.track(http2.connect(`https://127.0.0.1:${authPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
   await assert.rejects(get(anonymous));
-  assert.doesNotMatch(logs, /panicked/);
+  assert.doesNotMatch(child.logs, /panicked/);
   if (peerFailure) throw peerFailure;
   console.log('HTTP/2 smoke passed: plaintext detection, protocol allowlists, derived TLS ALPN, optional TLS replay, H1 fallback, H2/H1/H2 translation, independent bidirectional upload parsing, isolation, duplex, 1xx, trailers, reuse, Unix, pins, verification, mTLS.');
 } catch (error) {
+  retry = startupRetry(error, !new URL(import.meta.url).search);
   if (!retry) {
-    console.error(logs);
+    if (child) console.error(child.logs);
     throw error;
   }
 } finally {
-  for (const session of sessions) session.destroy();
-  for (const socket of sockets) socket.destroy();
-  if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-  if (childClosed) await childClosed;
-  await Promise.all(servers.filter(server => server.listening).map(server => new Promise(resolve => server.close(resolve))));
-  rmSync(directory, { recursive: true, force: true });
+  await smoke.cleanup();
 }
 
 if (retry) await import(import.meta.url + '?retry');

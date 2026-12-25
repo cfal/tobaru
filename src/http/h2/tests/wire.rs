@@ -1,5 +1,6 @@
 //! Malformed inputs must reach the decoder, not a validating client API.
 use super::*;
+use crate::test_util::{closed_port, identity};
 use futures::FutureExt;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1165,7 +1166,7 @@ async fn invalid_upload_after_early_success_half_closes_h1_without_losing_respon
             let (io, _) = listener.accept().await.unwrap();
             let mut io: Box<dyn crate::async_stream::AsyncStream> = if tls {
                 use crate::rustls_util::{create_server_config, load_certs, load_private_key};
-                let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                let identity = identity("localhost");
                 let config = create_server_config(
                     load_certs(identity.cert.pem().as_bytes()).unwrap(),
                     &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
@@ -1508,8 +1509,7 @@ async fn drained(peer: &mut Peer<UnixStream>, mut server: Task<std::io::Result<(
 #[tokio::test]
 async fn unanswered_requests_share_reset_and_goaway() {
     checked(async {
-        let (listener, addr) = backend().await;
-        drop(listener);
+        let (_dead, addr) = closed_port();
         let (_stalled, stall_addr) = backend().await;
         for (case, value) in [
             ("miss", json!("close")),

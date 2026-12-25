@@ -1,19 +1,16 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import http2 from 'node:http2';
-import net from 'node:net';
 import { once } from 'node:events';
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, writeFileSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { binary, Smoke } from './smoke/lib.mjs';
 
-const binary = resolve(process.argv[2] ?? 'target/debug/tobaru');
-const scratch = join(homedir(), 'tmp');
-mkdirSync(scratch, { recursive: true });
-const root = mkdtempSync(join(scratch, 'tobaru-static-cli-'));
+const smoke = new Smoke('tobaru-static-cli-');
+const root = smoke.directory;
 const directory = join(root, 'www');
-const signal = AbortSignal.timeout(30_000);
+const { signal } = smoke;
 const env = { ...process.env, RUST_LOG: 'info' };
 
 function checkExit(args, status = 0, pattern) {
@@ -29,35 +26,27 @@ function checkExit(args, status = 0, pattern) {
 }
 
 async function withServer(args, test) {
-  const child = spawn(binary, ['-t', '1', 'static', '-a', '0.0.0.0', '-p', '0', ...args], {
-    cwd: directory, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000, killSignal: 'SIGKILL',
+  const child = smoke.launch(['-t', '1', 'static', '-a', '0.0.0.0', '-p', '0', ...args], {
+    cwd: directory, env, timeout: 10_000, killSignal: 'SIGKILL',
   });
-  const closed = new Promise(resolve => child.once('close', resolve));
-  let output = '';
-  let errors = '';
-  child.stderr.on('data', bytes => { errors += bytes; });
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   try {
-    const port = await new Promise((resolve, reject) => {
-      child.stdout.on('data', bytes => {
-        output += bytes;
-        const match = output.match(/Listening \(TCP\): 0\.0\.0\.0:(\d+)/);
-        if (match) resolve(Number(match[1]));
-      });
-      child.once('error', reject);
-      child.once('exit', (code, signal) => reject(new Error(`Server exited ${code}/${signal}: ${errors}`)));
-    });
+    const match = await smoke.waitForLog(child, /Listening \(TCP\): 0\.0\.0\.0:(\d+)/, 'output');
+    const port = Number(match[1]);
     assert.notEqual(port, 0);
     await test(port, agent);
-    assert.equal(child.exitCode, null, errors);
-    assert.equal(child.signalCode, null, errors);
-    assert.match(errors, /Serving directory:/);
-    assert.match(errors, /allows all source addresses.*dotfiles/);
-    assert.doesNotMatch(errors, /panicked/);
+    assert.equal(child.exitCode, null, child.errors);
+    assert.equal(child.signalCode, null, child.errors);
+    assert.match(child.errors, /Serving directory:/);
+    assert.match(child.errors, /allows all source addresses.*dotfiles/);
+    assert.doesNotMatch(child.errors, /panicked/);
+  } catch (error) {
+    console.error(child.logs);
+    throw error;
   } finally {
     agent.destroy();
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    await closed;
+    await child.closed;
   }
 }
 
@@ -87,6 +76,7 @@ async function checkHttp2(port, cache) {
     ]) {
       const stream = client.request({ ':method': method, ':path': path }, { signal });
       const chunks = [];
+      stream.on('error', () => {});
       stream.end();
       stream.on('data', chunk => chunks.push(chunk));
       const [[headers]] = await Promise.all([
@@ -105,7 +95,6 @@ async function checkHttp2(port, cache) {
   }
 }
 
-const reservation = net.createServer();
 try {
   mkdirSync(join(directory, 'sub'), { recursive: true });
   mkdirSync(join(directory, 'empty'));
@@ -184,13 +173,10 @@ try {
     assert.equal((await request(port, agent, 'GET', '/')).body, 'edited');
   });
 
-  reservation.listen(0, '0.0.0.0');
-  await once(reservation, 'listening', { signal });
-  const occupied = String(reservation.address().port);
+  const occupied = String(await smoke.reservePort());
   checkExit(['static', '-a', '0.0.0.0', '-p', occupied, '--dry-run'], 0, /Dry run complete/);
   checkExit(['static', '-a', '0.0.0.0', '-p', occupied], 1, /Listener .* failed:/);
   console.log('Static CLI checks passed: parsing, roots, H1/H2, cache, containment, edits, dry-run, bind failures.');
 } finally {
-  if (reservation.listening) await new Promise(resolve => reservation.close(resolve));
-  rmSync(root, { recursive: true, force: true });
+  await smoke.cleanup();
 }

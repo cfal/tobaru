@@ -66,8 +66,11 @@ after TLS negotiation. `max_backend_connections` initializes two separate
 target-global limits: active new-path exchanges and live new-path backend
 transports, including dialing, idle and draining connections. Both connection
 limits are capped at 65536. Each frontend additionally retains at most 16 H2
-backend drivers across all actions. Admission refuses excess work rather than
-creating an unbounded queue. H1-to-H1 connections retain their existing policy.
+backend drivers across all actions. At either backend connection limit, the
+frontend closes one of its own idle H2 backend connections to make room.
+If it has none, the request fails immediately. This also applies when an H2
+client needs an H1 backend connection at the target limit. H1-to-H1 connections
+retain their existing policy.
 
 Header limits are 1024 through 1048576 decoded bytes, with a fixed 128-field cap.
 Receive windows are 64 KiB per stream and 1 MiB per connection; forwarding chunks

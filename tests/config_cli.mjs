@@ -1,34 +1,31 @@
-import { once } from 'node:events';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { binary, repository, Smoke } from './smoke/lib.mjs';
 
-const binary = resolve(process.argv[2] ?? 'target/debug/tobaru');
-execFileSync(binary, ['-t', '1', '--dry-run', 'examples/first-config.yml'], { timeout: 5000 });
-for (const scheme of ['tcp', 'udp']) {
-  for (const [host, exposed] of [
-    ['127.0.0.1', false], ['127.2.3.4', false], ['[::1]', false],
-    ['[::ffff:127.0.0.1]', false], ['localhost', false],
-    ['0.0.0.0', true], ['[::]', true], ['192.0.2.1', true],
-    ['[2001:db8::1]', true], ['[::ffff:192.0.2.1]', true],
-  ]) {
-    const result = spawnSync(binary, ['--dry-run', `${scheme}://${host}:9000?target=192.0.2.123:8123`], {
-      encoding: 'utf8', timeout: 5000, env: { ...process.env, RUST_LOG: 'warn' },
-    });
-    assert.equal(result.status, 0, `${scheme}://${host}: ${result.stderr}`);
-    const warnings = result.stderr.split('\n').filter(line => line.includes('allows all source addresses'));
-    assert.equal(warnings.length, exposed ? 1 : 0, `${scheme}://${host}: ${result.stderr}`);
-    assert(!warnings.join('\n').includes('192.0.2.123'), 'warning leaked destination');
-    if (exposed) assert(warnings[0].includes('built-in firewall rules disabled'));
-  }
-}
-
-const tmp = join(homedir(), 'tmp');
-mkdirSync(tmp, { recursive: true });
-const root = mkdtempSync(join(tmp, 'tobaru-cidr-config-'));
+const smoke = new Smoke('tobaru-cidr-config-', 120_000);
+const root = smoke.directory;
 try {
+  execFileSync(binary, ['-t', '1', '--dry-run', join(repository, 'examples/first-config.yml')], { timeout: 5000 });
+  for (const scheme of ['tcp', 'udp']) {
+    for (const [host, exposed] of [
+      ['127.0.0.1', false], ['127.2.3.4', false], ['[::1]', false],
+      ['[::ffff:127.0.0.1]', false], ['localhost', false],
+      ['0.0.0.0', true], ['[::]', true], ['192.0.2.1', true],
+      ['[2001:db8::1]', true], ['[::ffff:192.0.2.1]', true],
+    ]) {
+      const result = spawnSync(binary, ['--dry-run', `${scheme}://${host}:9000?target=192.0.2.123:8123`], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, RUST_LOG: 'warn' },
+      });
+      assert.equal(result.status, 0, `${scheme}://${host}: ${result.stderr}`);
+      const warnings = result.stderr.split('\n').filter(line => line.includes('allows all source addresses'));
+      assert.equal(warnings.length, exposed ? 1 : 0, `${scheme}://${host}: ${result.stderr}`);
+      assert(!warnings.join('\n').includes('192.0.2.123'), 'warning leaked destination');
+      if (exposed) assert(warnings[0].includes('built-in firewall rules disabled'));
+    }
+  }
+
   const configPath = join(root, 'config.json');
   const cert = join(root, 'cert.pem');
   const key = join(root, 'key.pem');
@@ -143,38 +140,29 @@ try {
       const result = spawnSync(binary, ['-t', '1', '--dry-run', configPath, empty], { encoding: 'utf8', timeout: 5000 });
       assert.equal(result.status, 0, result.stderr);
     }
-    const child = spawn(binary, ['-t', '1', configPath, empty], {
+    const child = smoke.launch(['-t', '1', configPath, empty], {
       timeout: 15000, killSignal: 'SIGKILL', env: { ...process.env, RUST_LOG: 'info' },
     });
-    const closed = once(child, 'close');
-    let logs = '';
-    const waitFor = async pattern => {
-      while (!pattern.test(logs)) {
-        assert(child.exitCode === null && child.signalCode === null, logs);
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    };
-    child.stdout.on('data', data => { logs += data; });
-    child.stderr.on('data', data => { logs += data; });
+    const waitFor = pattern => smoke.waitForLog(child, pattern);
     try {
       const listening = /Listening \(TCP\): (127\.0\.0\.1:\d+)\r?\n/;
       await waitFor(listening);
-      const [, address] = logs.match(listening);
+      const [, address] = child.logs.match(listening);
       const read = async () => (await fetch(`http://${address}/`, {
         headers: { Connection: 'close' }, signal: AbortSignal.timeout(3000),
       })).text();
       assert.equal(await read(), 'original');
       save('replacement', { http_pathz: {} });
       await waitFor(/Config reload rejected/);
-      assert.match(logs, /http_pathz/);
-      logs = '';
+      assert.match(child.logs, /http_pathz/);
+      child.logs = '';
       rmSync(empty);
       await waitFor(/Config reload rejected/);
-      assert(logs.includes(empty), logs);
+      assert(child.logs.includes(empty), child.logs);
       assert.equal(await read(), 'original');
     } finally {
       child.kill('SIGKILL');
-      await closed;
+      await child.closed;
     }
   }
 
@@ -209,24 +197,12 @@ printf '\\n' >> "$FIREWALL_LOG"
   async function checkFirewall(config, expectedSource) {
     writeFileSync(configPath, JSON.stringify([config]));
     writeFileSync(firewallLog, '');
-    const child = spawn(binary, ['-t', '1', configPath], {
+    const child = smoke.launch(['-t', '1', configPath], {
       timeout: 5000, killSignal: 'SIGKILL',
       env: { ...process.env, PATH: firewallBin, FIREWALL_LOG: firewallLog, RUST_LOG: 'warn' },
-      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const closed = new Promise(resolve => child.once('close', resolve));
-    let output = '';
-    let errors = '';
-    child.stderr.on('data', data => { errors += data; });
     try {
-      await new Promise((resolve, reject) => {
-        child.stdout.on('data', data => {
-          output += data;
-          if (output.includes(`Listening (${config.transport.toUpperCase()})`)) resolve();
-        });
-        child.once('error', reject);
-        child.once('exit', (code, signal) => reject(new Error(`Startup failed: ${code}/${signal}\n${errors}`)));
-      });
+      await smoke.waitForLog(child, `Listening (${config.transport.toUpperCase()})`, 'output');
       const commands = readFileSync(firewallLog, 'utf8').trim().split('\n').map(line => line.split(' '));
       const context = `${JSON.stringify(config)}\n${JSON.stringify(commands)}`;
       const accepts = commands.filter(args => args[0] === 'iptables' && args.includes('ACCEPT'));
@@ -240,7 +216,7 @@ printf '\\n' >> "$FIREWALL_LOG"
         .every(args => args[args.indexOf('--protocol') + 1] === config.transport), context);
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      await closed;
+      await child.closed;
     }
   }
 
@@ -298,7 +274,7 @@ printf '\\n' >> "$FIREWALL_LOG"
   }
   await checkFirewallCleanup(binary, root);
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  await smoke.cleanup();
 }
 console.log('Configuration CLI checks passed');
 
@@ -509,20 +485,13 @@ writeFileSync(file, JSON.stringify(state));
     address, transport: 'tcp', use_iptables: true, target: { allowlist: '127.0.0.1', location: '127.0.0.1:9' },
   }]));
   save(a);
-  const child = spawn(binary, ['-t', '1', config], {
+  const child = smoke.launch(['-t', '1', config], {
     timeout: 20000, killSignal: 'SIGKILL',
     env: { ...process.env, PATH: bin, FIREWALL_LOG: log, FIREWALL_STATE: state, RUST_LOG: 'info' },
   });
-  const closed = once(child, 'close');
-  let logs = '';
-  child.stdout.on('data', data => { logs += data; });
-  child.stderr.on('data', data => { logs += data; });
   const waitFor = async message => {
-    while (!logs.includes(message)) {
-      assert(child.exitCode === null && child.signalCode === null, logs);
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    logs = '';
+    await smoke.waitForLog(child, message);
+    child.logs = '';
   };
   try {
     await waitFor('Listening (TCP): 127.0.0.1:');
@@ -551,6 +520,6 @@ writeFileSync(file, JSON.stringify(state));
     }
   } finally {
     child.kill('SIGTERM');
-    await closed;
+    await child.closed;
   }
 }

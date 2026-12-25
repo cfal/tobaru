@@ -3,25 +3,18 @@ import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync, renameSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { writeFileSync, renameSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { binary, Smoke, startupRetry } from './smoke/lib.mjs';
 
-const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const binary = resolve(process.argv[2] ?? join(root, 'target/release/tobaru'));
-const scratch = join(homedir(), 'tmp');
-mkdirSync(scratch, { recursive: true });
-const directory = mkdtempSync(join(scratch, 'tobaru-http-smoke-'));
-const signal = AbortSignal.timeout(30_000);
-const sockets = new Set();
+const smoke = new Smoke('tobaru-http-smoke-');
+const directory = smoke.directory;
+const { signal } = smoke;
 const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
 let connections = 0;
 let child;
-let childClosed;
-let childError;
-let logs = '';
+let retry = false;
 
 const backend = http.createServer((request, response) => {
   const chunks = [];
@@ -35,80 +28,47 @@ const backend = http.createServer((request, response) => {
     response.end(body);
   });
 });
-backend.on('connection', socket => {
-  connections++;
-  sockets.add(socket);
-  socket.on('close', () => sockets.delete(socket));
-});
-
-// Separates log entries even when a reset lets the kernel reuse a source port.
-let nextClient = 2;
-const logAddress = () => `127.0.0.${nextClient++}`;
-
-async function listen(server) {
-  server.listen(0, '0.0.0.0');
-  await once(server, 'listening', { signal });
-  return server.address().port;
-}
-
-async function close(server) {
-  if (server.listening) {
-    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-  }
-}
+backend.on('connection', () => { connections++; });
 
 async function waitForLog(message) {
-  while (!logs.includes(message)) {
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error('Proxy exited during reload');
-    await delay(25, undefined, { signal });
-  }
+  return smoke.waitForLog(child, message);
 }
 
 async function assertAcceptRecovery(configPath, config) {
-  const reservation = net.createServer(socket => socket.destroy());
-  const port = await listen(reservation);
-  await close(reservation);
-  writeFileSync(configPath, JSON.stringify([{ ...config, address: `0.0.0.0:${port}` }]));
-  const limited = spawn('/bin/sh', ['-c', 'ulimit -n 64; exec "$@"', 'listener-test', binary, '-t', '1', configPath]);
-  const closed = new Promise(resolve => limited.once('close', resolve));
+  writeFileSync(configPath, JSON.stringify([{ ...config, address: '0.0.0.0:0' }]));
+  const limited = smoke.capture(spawn('/bin/sh', ['-c', 'ulimit -n 64; exec "$@"', 'listener-test', binary, '-t', '1', configPath]));
   const deadline = AbortSignal.timeout(10000);
   const clients = [];
-  let output = '';
-  const capture = bytes => { output = (output + bytes).slice(-16384); };
-  limited.stdout.on('data', capture);
-  limited.stderr.on('data', capture);
   try {
-    while (!output.includes('Listening (TCP)')) {
-      assert.equal(limited.exitCode, null, output);
-      await delay(20, undefined, { signal: deadline });
-    }
+    const match = await smoke.waitForLog(limited, /Listening \(TCP\): 0\.0\.0\.0:(\d+)/, 'output');
+    const port = Number(match[1]);
     // Incomplete request heads retain accepted sockets until the FD limit is hit.
     for (let i = 0; i < 96; i++) {
       const client = net.connect(port, '127.0.0.1');
       client.on('error', () => {});
       clients.push(client);
     }
-    while (!output.includes('TCP accept failed')) {
-      assert.equal(limited.exitCode, null, output);
+    while (!limited.logs.includes('TCP accept failed')) {
+      assert.equal(limited.exitCode, null, limited.logs);
       await delay(20, undefined, { signal: deadline });
     }
     await delay(200, undefined, { signal: deadline });
-    assert.equal(limited.exitCode, null, output);
+    assert.equal(limited.exitCode, null, limited.logs);
     const disconnected = clients.map(client => once(client, 'close'));
     for (const client of clients) client.destroy();
     await Promise.all(disconnected);
-    while (!output.includes('TCP accept recovered')) {
-      assert.equal(limited.exitCode, null, output);
+    while (!limited.logs.includes('TCP accept recovered')) {
+      assert.equal(limited.exitCode, null, limited.logs);
       await delay(20, undefined, { signal: deadline });
     }
     const recovered = await request(port, 'GET', '/after-exhaustion');
     assert.equal(recovered.response.statusCode, 200);
     assert.equal(recovered.body.toString(), 'working');
-    assert.doesNotMatch(output, /panicked/);
+    assert.doesNotMatch(limited.logs, /panicked/);
   } finally {
     for (const client of clients) client.destroy();
     if (limited.exitCode === null) limited.kill('SIGKILL');
-    await closed;
+    await limited.closed;
   }
 }
 
@@ -137,36 +97,40 @@ function request(port, method, path, body) {
   });
 }
 
-const reservation = net.createServer(socket => socket.destroy());
 try {
-  const backendPort = await listen(backend);
-  const port = await listen(reservation);
-  await close(reservation);
+  const fake = join(directory, 'fake-proxy');
+  writeFileSync(fake, `#!/bin/sh
+if [ "$3" = reload ]; then
+  printf 'Listening (TCP): localhost\\n'
+  read -r command
+fi
+printf 'Listener localhost failed: Address already in use\\n' >&2
+exit 1
+`, { mode: 0o700 });
+  console.log('Checking the startup retry with a fake proxy:');
+  await assert.rejects(smoke.start('startup', 1, { command: fake }), error =>
+    startupRetry(error, true) && !startupRetry(error, false));
+
+  const started = await smoke.start('reload', 1, { command: fake, stdio: 'pipe' });
+  started.stdin.end('reload\n');
+  await assert.rejects(smoke.waitForListeners(started, 2), error =>
+    /^Waiting for/.test(error.message) && !/during startup/.test(error.message)
+    && /Address already in use/.test(error.message) && !startupRetry(error, true));
+  assert.equal(started.exitCode, 1);
+
+  const backendPort = await smoke.listen(backend);
+  const port = await smoke.reservePort();
   const config = [{ address: `0.0.0.0:${port}`, transport: 'tcp', target: {
     allowlist: '127.0.0.0/8',
     default_http_action: { type: 'forward', location: `127.0.0.1:${backendPort}` },
   } }];
   const configPath = join(directory, 'config.json');
   writeFileSync(configPath, JSON.stringify(config));
-  child = spawn(binary, ['-t', '1', configPath]);
-  childClosed = new Promise(resolve => child.once('close', resolve));
-  child.on('error', error => { childError = error; });
-  const capture = bytes => { logs = (logs + bytes).slice(-65536); };
-  child.stdout.on('data', capture);
-  child.stderr.on('data', capture);
+  await smoke.releasePorts();
+  child = await smoke.start(configPath, 1);
 
-  for (;;) {
-    if (childError) throw childError;
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error('Proxy exited during startup');
-    try {
-      const ready = await request(port, 'GET', '/');
-      assert.equal(ready.response.statusCode, 200);
-      break;
-    } catch (error) {
-      if (error.code !== 'ECONNREFUSED') throw error;
-      await delay(25, undefined, { signal });
-    }
-  }
+  const ready = await request(port, 'GET', '/');
+  assert.equal(ready.response.statusCode, 200);
 
   const ordinary = await request(port, 'GET', '/');
   assert.equal(ordinary.response.statusCode, 200);
@@ -186,11 +150,9 @@ try {
   const sensitive = await request(port, 'GET', '/logged-path?token=not-for-access-logs');
   assert.equal(sensitive.response.statusCode, 200);
   await waitForLog('GET /logged-path [forward]');
-  assert(!logs.includes('not-for-access-logs'));
+  assert(!child.logs.includes('not-for-access-logs'));
 
-  const socket = new net.Socket({ signal });
-  sockets.add(socket);
-  socket.on('close', () => sockets.delete(socket));
+  const socket = smoke.track(new net.Socket({ signal }));
   socket.connect(port, '127.0.0.1');
   await once(socket, 'connect', { signal });
   let wire = '';
@@ -202,28 +164,28 @@ try {
   assert.equal((wire.match(/working/g) ?? []).length, 2);
   assert.equal(connections, 2, 'Each frontend connection owns its backend');
 
-  const idle = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  const idle = net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port, signal });
   await once(idle, 'connect', { signal });
   const idleClient = `${idle.localAddress}:${idle.localPort}`;
   idle.end();
   await once(idle, 'close', { signal });
-  const reset = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  const reset = net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port, signal });
   await once(reset, 'connect', { signal });
   const resetClient = `${reset.localAddress}:${reset.localPort}`;
   reset.resetAndDestroy();
   await once(reset, 'close', { signal });
-  const interrupted = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  const interrupted = net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port, signal });
   await once(interrupted, 'connect', { signal });
   const interruptedClient = `${interrupted.localAddress}:${interrupted.localPort}`;
   interrupted.write('GET /interrupted HTTP/1.1\r\nHost: ex');
   interrupted.resetAndDestroy();
   await once(interrupted, 'close', { signal });
-  const invalid = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  const invalid = net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port, signal });
   await once(invalid, 'connect', { signal });
   const invalidClient = `${invalid.localAddress}:${invalid.localPort}`;
   invalid.end('bad-start?secret-query-value\r\nHost: secret-header-value\r\n\r\n');
   await once(invalid, 'close', { signal });
-  const legacy = net.connect({ localAddress: logAddress(), host: '127.0.0.1', port, signal });
+  const legacy = net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port, signal });
   await once(legacy, 'connect', { signal });
   const legacyClient = `${legacy.localAddress}:${legacy.localPort}`;
   legacy.end('GET /ten?secret-query-value HTTP/1.0\r\n\r\n');
@@ -231,7 +193,7 @@ try {
   const longPath = '/' + 'a'.repeat(255);
   await request(port, 'GET', longPath + 'hidden-tail?secret-query-value');
   await waitForLog(longPath);
-  const entries = logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line));
+  const entries = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line));
   assert.equal(entries.filter(line => line.includes(idleClient)).length, 0);
   assert.equal(entries.filter(line => line.includes(resetClient)).length, 0);
   const interruptedLines = entries.filter(line => line.includes(interruptedClient));
@@ -243,7 +205,7 @@ try {
   const malformed = entries.filter(line => line.includes(invalidClient));
   assert.equal(malformed.length, 1);
   assert(malformed[0].includes(`[http] ${invalidClient} - - [no answer: Not a http/1.1 request]`));
-  assert.doesNotMatch(logs, / ERROR |hidden-tail|secret-query-value|secret-header-value/);
+  assert.doesNotMatch(child.logs, / ERROR |hidden-tail|secret-query-value|secret-header-value/);
 
   const failurePath = join(directory, 'invalid.json');
   const assertFailure = args => {
@@ -263,7 +225,7 @@ try {
   await waitForLog('Config reload rejected');
   agent.destroy();
   assert.equal((await request(port, 'GET', '/')).body.toString(), 'working');
-  logs = '';
+  child.logs = '';
   writeFileSync(configPath, JSON.stringify([{ ...config[0], target: {
     allowlist: '127.0.0.1/32', location: `127.0.0.1:${backendPort}`,
     server_tls: { cert: join(directory, 'missing.pem'), key: join(directory, 'missing.key') },
@@ -272,7 +234,8 @@ try {
   agent.destroy();
   assert.equal((await request(port, 'GET', '/')).body.toString(), 'working');
   for (const content of ['atomic-one', 'atomic-two']) {
-    logs = '';
+    child.logs = '';
+    child.output = '';
     const replacement = [{ ...config[0], target: {
       allowlist: '127.0.0.1/32',
       default_http_action: { type: 'serve-message', status_code: 200, content },
@@ -281,27 +244,21 @@ try {
     writeFileSync(staged, JSON.stringify(replacement));
     renameSync(staged, configPath);
     await waitForLog('Config reload complete');
+    await smoke.waitForListeners(child, 1);
     // Established TCP sessions intentionally keep their old configuration.
     agent.destroy();
     assert.equal((await request(port, 'GET', '/')).body.toString(), content);
   }
   console.log('HTTP CLI smoke passed: dispatch, reuse, HEAD, ordered cookies, Expect, echo, pipelining, bind failures, FD exhaustion recovery, last-good reload, repeated atomic saves.');
 } catch (error) {
-  console.error(logs);
-  throw error;
+  retry = startupRetry(error, !new URL(import.meta.url).search);
+  if (!retry) {
+    if (child) console.error(child.logs);
+    throw error;
+  }
 } finally {
   agent.destroy();
-  for (const socket of sockets) socket.destroy();
-  if (child) {
-    child.kill('SIGTERM');
-    const killTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
-    try {
-      await childClosed;
-    } finally {
-      clearTimeout(killTimer);
-    }
-  }
-  await close(reservation);
-  await close(backend);
-  rmSync(directory, { recursive: true, force: true });
+  await smoke.cleanup();
 }
+
+if (retry) await import(import.meta.url + '?retry');

@@ -1,5 +1,5 @@
-use super::test_io::{ReadStep, ScriptedIo};
 use super::*;
+use crate::test_util::{ReadStep, ScriptedIo};
 
 fn session<'a>(
     action: &'a TargetHttpActionData,

@@ -5,30 +5,66 @@ use crate::tcp::{setup_http_target_stream, TargetHttpActionData, TargetLocationD
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::task::Poll;
 use std::time::Duration;
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
+
+type Io = TimedIo<Box<dyn crate::async_stream::AsyncStream>>;
+type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+struct Open {
+    connection: h2::client::Connection<Io, Bytes>,
+    permits: Permits,
+}
+type Transport = Arc<Mutex<Option<Open>>>;
+
+struct DriverGuard {
+    transport: Transport,
+    healthy: Arc<AtomicBool>,
+}
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        self.healthy.store(false, Ordering::Release);
+        *self.transport.lock() = None;
+    }
+}
 
 pub(super) struct Client {
     sender: h2::client::SendRequest<Bytes>,
     healthy: Arc<AtomicBool>,
     driver: AbortHandle,
+    transport: Transport,
     sections: Sections,
 }
+
+impl Client {
+    fn close(&self) -> Option<Permits> {
+        let mut transport = self.transport.lock();
+        self.driver.abort();
+        let open = transport.take()?;
+        drop(open.connection);
+        Some(open.permits)
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
-        self.driver.abort();
+        self.close();
     }
 }
 
 pub(crate) struct Clients {
     entries: Mutex<HashMap<usize, ClientSlot>>,
     drivers: Mutex<JoinSet<()>>,
-    live: Arc<tokio::sync::Semaphore>,
+    live: Arc<Semaphore>,
 }
 
 impl Default for Clients {
@@ -36,7 +72,7 @@ impl Default for Clients {
         Self {
             entries: Mutex::new(HashMap::new()),
             drivers: Mutex::new(JoinSet::new()),
-            live: Arc::new(tokio::sync::Semaphore::new(16)),
+            live: Arc::new(Semaphore::new(16)),
         }
     }
 }
@@ -50,7 +86,88 @@ pub(super) struct OpenRequest {
     pub _sections: SectionLease,
 }
 
+// Removes an unused entry, empty ones first, and returns its permits.
+// None means all entries are in use. Some(None) means the entry held no permits.
+// Keeps both permits out of circulation until the replacement owns them.
+fn evict(entries: &mut HashMap<usize, ClientSlot>) -> Option<Option<Permits>> {
+    let (_, id) = entries
+        .iter()
+        .filter_map(|(id, entry)| {
+            // A request may have cloned the slot but not yet locked it.
+            if Arc::strong_count(entry) != 1 {
+                return None;
+            }
+            let slot = entry.try_lock().ok()?;
+            match &*slot {
+                Some(client) if Arc::strong_count(client) != 1 => None,
+                _ => Some((slot.is_some(), *id)),
+            }
+        })
+        .min()?;
+    let entry = entries.remove(&id)?;
+    let slot = Arc::into_inner(entry)?.into_inner();
+    Some(slot.and_then(|client| client.close()))
+}
+
 impl Clients {
+    pub(super) fn acquire_h1(&self, limit: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+        loop {
+            if let Ok(permit) = limit.clone().try_acquire_owned() {
+                return Some(permit);
+            }
+            if let Some((physical, _)) = evict(&mut self.entries.lock())? {
+                return Some(physical);
+            }
+        }
+    }
+
+    fn acquire(&self, limit: &Arc<Semaphore>) -> io::Result<Permits> {
+        loop {
+            let error = match self.live.clone().try_acquire_owned() {
+                Ok(frontend) => match limit.clone().try_acquire_owned() {
+                    Ok(physical) => return Ok((physical, frontend)),
+                    Err(_) => "max_backend_connections reached",
+                },
+                Err(_) => "Per-frontend limit of 16 HTTP/2 backend connections reached",
+            };
+            match evict(&mut self.entries.lock()) {
+                Some(Some(permits)) => return Ok(permits),
+                Some(None) => {}
+                None => return Err(io::Error::other(error)),
+            }
+        }
+    }
+
+    /// Locks the slot of an action. A new action that meets 16 entries evicts one and gets its permits.
+    async fn slot(
+        &self,
+        id: usize,
+    ) -> io::Result<(OwnedMutexGuard<Option<Arc<Client>>>, Option<Permits>)> {
+        let entry = {
+            let mut entries = self.entries.lock();
+            match entries.get(&id) {
+                Some(entry) => entry.clone(),
+                None => {
+                    let mut permits = None;
+                    if entries.len() >= 16 {
+                        permits = evict(&mut entries).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Too many active upstream actions",
+                            )
+                        })?;
+                    }
+                    let entry = ClientSlot::default();
+                    // Locked before another request can see it.
+                    let slot = entry.clone().try_lock_owned().unwrap();
+                    entries.insert(id, entry);
+                    return Ok((slot, permits));
+                }
+            }
+        };
+        Ok((entry.lock_owned().await, None))
+    }
+
     pub async fn shutdown(&self) {
         self.entries.lock().clear();
         let mut drivers = std::mem::take(&mut *self.drivers.lock());
@@ -94,44 +211,18 @@ impl Clients {
             unreachable!()
         };
         let config = context.config;
-        let slot = {
-            let mut entries = self.entries.lock();
-            if !entries.contains_key(id) && entries.len() >= 16 {
-                entries.retain(|_, entry| {
-                    Arc::strong_count(entry) > 1
-                        || match entry.try_lock() {
-                            Ok(slot) => slot
-                                .as_ref()
-                                .is_some_and(|client| Arc::strong_count(client) > 1),
-                            Err(_) => true,
-                        }
-                });
-                if entries.len() >= 16 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "Too many active upstream actions",
-                    ));
-                }
-            }
-            entries.entry(*id).or_default().clone()
-        };
         let client = {
-            let mut slot = slot.lock().await;
-            if slot
-                .as_ref()
-                .is_some_and(|client| !client.healthy.load(Ordering::Acquire))
-            {
-                *slot = None;
+            let (mut slot, mut permits) = self.slot(*id).await?;
+            if let Some(client) = slot.take_if(|client| !client.healthy.load(Ordering::Acquire)) {
+                permits = Arc::into_inner(client).and_then(|client| client.close());
             }
-            if slot.is_none() {
-                let permit = context
-                    .physical_backends
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| io::Error::other("max_backend_connections reached"))?;
-                let frontend_permit = self.live.clone().try_acquire_owned().map_err(|_| {
-                    io::Error::other("Per-frontend limit of 16 HTTP/2 backend connections reached")
-                })?;
+            if let Some(client) = slot.as_ref() {
+                client.clone()
+            } else {
+                let permits = match permits {
+                    Some(permits) => permits,
+                    None => self.acquire(&context.physical_backends)?,
+                };
                 let index =
                     next_address_index.fetch_add(1, Ordering::Relaxed) % location_data.len();
                 let location = &location_data[index];
@@ -170,32 +261,41 @@ impl Clients {
                         .await
                         .map_err(h2_error)?;
                     let healthy = Arc::new(AtomicBool::new(true));
-                    let flag = healthy.clone();
                     let mut drivers = self.drivers.lock();
                     while drivers.try_join_next().is_some() {}
+                    let transport = Arc::new(Mutex::new(Some(Open {
+                        connection,
+                        permits,
+                    })));
+                    let guard = DriverGuard {
+                        transport: transport.clone(),
+                        healthy: healthy.clone(),
+                    };
                     let driver = drivers.spawn(async move {
-                        let _permit = permit;
-                        let _frontend_permit = frontend_permit;
                         let result = tokio::select! {
-                            result = connection => result.map_err(h2_error),
+                            result = std::future::poll_fn(|cx| match guard.transport.lock().as_mut() {
+                                Some(open) => std::pin::Pin::new(&mut open.connection).poll(cx),
+                                None => Poll::Ready(Ok(())),
+                            }) => result.map_err(h2_error),
                             error = watchdog => Err(error),
                         };
-                        if let Err(error) = result {
+                        if let (true, Err(error)) = (guard.transport.lock().is_some(), result) {
                             log::debug!("[h2] backend connection: {error}");
                         }
-                        flag.store(false, Ordering::Release);
                     });
                     Ok(Arc::new(Client {
                         sender,
                         healthy,
                         driver,
+                        transport,
                         sections,
                     }))
                 };
-                *slot = Some(progress(config.connect_timeout_secs.get(), connect).await?);
+                let client = progress(config.connect_timeout_secs.get(), connect).await?;
+                *slot = Some(client.clone());
                 *connecting = None;
+                client
             }
-            slot.as_ref().unwrap().clone()
         };
         let mut sender = match progress(config.connect_timeout_secs.get(), async {
             client.sender.clone().ready().await.map_err(h2_error)
@@ -229,3 +329,6 @@ impl Clients {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
