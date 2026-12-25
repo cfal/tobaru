@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 
 use crate::config::HttpValueMatch;
 use crate::http::h2::tests::action;
-use crate::http::target::{TargetHttpActionData, TargetHttpPathData};
+use crate::http::target::{Action, Route};
 use crate::test_util::{checked, closed_port, identity, listener as backend, Files, Task};
 
 impl Task<std::io::Result<()>> {
@@ -82,29 +82,29 @@ impl<T: crate::net::stream::AsyncStream> crate::net::stream::AsyncStream for Obs
     }
 }
 
-fn message(content: &str) -> TargetHttpActionData {
+fn message(content: &str) -> Action {
     action(json!({"type": "serve-message", "status_code": 200, "content": content}))
 }
 
-fn forward(address: std::net::SocketAddr) -> TargetHttpActionData {
+fn forward(address: std::net::SocketAddr) -> Action {
     action(json!({"type": "forward", "location": address.to_string()}))
 }
 
-fn route(action: TargetHttpActionData) -> TargetHttpPathData {
-    TargetHttpPathData {
+fn route(action: Action) -> Route {
+    Route {
         required_request_headers: HashMap::new(),
         http_action: action,
     }
 }
 
 fn session(
-    default: TargetHttpActionData,
-    paths: Trie<String, Vec<TargetHttpPathData>>,
+    default: Action,
+    paths: Trie<String, Vec<Route>>,
     initial: Option<Vec<u8>>,
 ) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, proxy) = UnixStream::pair().unwrap();
     let task = tokio::spawn(async move {
-        let http = crate::http::target::HttpTargetData {
+        let http = crate::http::target::HttpTarget {
             http_protocols: crate::config::HttpProtocols::default(),
             http2: crate::config::Http2Config::default(),
             h2_admission: crate::http::h2::Admission::new(
@@ -1680,7 +1680,7 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                         let stream: Box<dyn AsyncStream> = if frontend_tls {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
-                        let http = crate::http::target::HttpTargetData { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
+                        let http = crate::http::target::HttpTarget { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
                         super::handle_http_stream(&http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
@@ -1703,7 +1703,7 @@ fn shutdown_target(
     root: PathBuf,
     addr: std::net::SocketAddr,
     stall_addr: std::net::SocketAddr,
-) -> crate::http::target::HttpTargetData {
+) -> crate::http::target::HttpTarget {
     let mut paths = Trie::new();
     paths.insert("/timeout".into(), vec![route(forward(stall_addr))]);
     paths.insert(
@@ -1728,7 +1728,7 @@ fn shutdown_target(
             json!({"type":"forward","location":addr.to_string(),"upstream_protocol":"http2"}),
         ))],
     );
-    crate::http::target::HttpTargetData {
+    crate::http::target::HttpTarget {
         http_protocols: Default::default(),
         http2: Default::default(),
         h2_admission: crate::http::h2::Admission::new(Default::default(), None),

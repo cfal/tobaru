@@ -7,13 +7,13 @@ use tokio::net::UnixStream;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
-pub(super) fn target(protocols: HttpProtocols) -> Arc<TargetData> {
+pub(super) fn target(protocols: HttpProtocols) -> Arc<Target> {
     let action = crate::http::h2::tests::action(json!({
         "type":"serve-message", "status_code":200, "content":"selected"
     }));
     let mut http = crate::http::h2::tests::runtime(action, Default::default(), None);
     http.http_protocols = protocols;
-    Arc::new(TargetData::Http(Arc::new(http)))
+    Arc::new(Target::Http(Arc::new(http)))
 }
 
 #[tokio::test]
@@ -238,7 +238,7 @@ async fn disabled_protocols_and_invalid_h2_prefaces_never_fall_back() {
 async fn detection_uses_the_request_header_timeout_override() {
     let (_client, server) = UnixStream::pair().unwrap();
     let mut target = target(HttpProtocols::BOTH);
-    let TargetData::Http(http) = Arc::get_mut(&mut target).unwrap() else {
+    let Target::Http(http) = Arc::get_mut(&mut target).unwrap() else {
         unreachable!()
     };
     Arc::get_mut(http)

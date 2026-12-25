@@ -188,13 +188,11 @@ async fn wire_harness_distinguishes_success_reset_and_connection_closure() {
     .await;
 }
 
-async fn raw_frontend(
-    action: TargetHttpActionData,
-) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
+async fn raw_frontend(action: Action) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
     raw_target(runtime(action, Http2Config::default(), None)).await
 }
 
-async fn raw_target(http: HttpTargetData) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
+async fn raw_target(http: HttpTarget) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
     let (client, proxy) = UnixStream::pair().unwrap();
     let target = Arc::new(http);
     let task = Task(tokio::spawn(handle(
@@ -1556,7 +1554,7 @@ async fn unanswered_requests_share_reset_and_goaway() {
                     };
                     http.path_configs.insert(
                         "/".into(),
-                        vec![crate::http::target::TargetHttpPathData {
+                        vec![crate::http::target::Route {
                             required_request_headers: std::collections::HashMap::from([(
                                 key.into(),
                                 rule,
@@ -1610,11 +1608,11 @@ async fn ordinary_miss_after_oversized_request_shares_reset_and_goaway() {
     .await;
 }
 
-fn page_target() -> HttpTargetData {
+fn page_target() -> HttpTarget {
     let mut http = runtime(action(json!("close")), Http2Config::default(), None);
     http.path_configs.insert(
         "/ok".into(),
-        vec![crate::http::target::TargetHttpPathData {
+        vec![crate::http::target::Route {
             required_request_headers: Default::default(),
             http_action: action(json!({"type":"serve-message","status_code":200,"content":"ok"})),
         }],

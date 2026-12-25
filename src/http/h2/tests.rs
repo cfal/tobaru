@@ -13,9 +13,9 @@ pub(crate) mod forwarding;
 mod timeouts;
 mod wire;
 
-pub(crate) fn action(value: Value) -> TargetHttpActionData {
+pub(crate) fn action(value: Value) -> Action {
     let config: HttpPathAction = serde_json::from_value(value).unwrap();
-    TargetHttpActionData::prepare(
+    Action::prepare(
         config,
         crate::backend::tests::TEST_OPTIONS,
         &crate::tunnel::Registry::default(),
@@ -35,11 +35,11 @@ pub(crate) fn testing_context() -> Context {
 }
 
 pub(crate) fn runtime(
-    action: TargetHttpActionData,
+    action: Action,
     config: Http2Config,
     reload: Option<watch::Receiver<()>>,
-) -> HttpTargetData {
-    HttpTargetData {
+) -> HttpTarget {
+    HttpTarget {
         http_protocols: crate::config::HttpProtocols::BOTH,
         path_configs: radix_trie::Trie::new(),
         default_http_action: action,
@@ -50,7 +50,7 @@ pub(crate) fn runtime(
 }
 
 async fn frontend(
-    action: TargetHttpActionData,
+    action: Action,
 ) -> (
     h2::client::SendRequest<Bytes>,
     Task<()>,
@@ -60,7 +60,7 @@ async fn frontend(
 }
 
 pub(crate) async fn configured_frontend(
-    http: HttpTargetData,
+    http: HttpTarget,
 ) -> (
     h2::client::SendRequest<Bytes>,
     Task<()>,
@@ -76,7 +76,7 @@ pub(crate) fn is_proxy_reset(error: &h2::Error) -> bool {
 
 /// Connects a new client to a target that other clients may share.
 pub(crate) async fn shared_frontend(
-    target: Arc<HttpTargetData>,
+    target: Arc<HttpTarget>,
 ) -> (
     h2::client::SendRequest<Bytes>,
     Task<()>,
@@ -493,7 +493,7 @@ async fn reset_cancels_backend_and_keeps_sibling_alive() {
         );
         http.path_configs.insert(
             "/slow/".into(),
-            vec![crate::http::target::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: Default::default(),
                 http_action: action(json!({"type":"forward", "location":addr.to_string()})),
             }],
@@ -551,7 +551,7 @@ async fn blocked_response_does_not_starve_sibling() {
         );
         http.path_configs.insert(
             "/fast/".into(),
-            vec![crate::http::target::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: Default::default(),
                 http_action: action(
                     json!({"type":"serve-message", "status_code":200, "content":"fast"}),
@@ -560,7 +560,7 @@ async fn blocked_response_does_not_starve_sibling() {
         );
         http.path_configs.insert(
             "/miss".into(),
-            vec![crate::http::target::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: Default::default(),
                 http_action: action(json!("close")),
             }],
@@ -902,7 +902,7 @@ async fn backend_admission_is_bounded_and_recovers_after_reset() {
         );
         http.path_configs.insert(
             "/warm".into(),
-            vec![crate::http::target::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: Default::default(),
                 http_action: action(
                     json!({"type":"serve-message","status_code":200,"content":"ok"}),
@@ -986,7 +986,7 @@ async fn local_bodyless_statuses_and_config_validation() {
             .is_err());
             let mut action =
                 action(json!({"type":"serve-message", "status_code":200, "content":"short"}));
-            let TargetHttpActionData::ServeMessage {
+            let Action::ServeMessage {
                 response_headers, ..
             } = &mut action
             else {
@@ -1014,7 +1014,7 @@ async fn directory_not_found_preflight_validates_id_headers() {
             let mut directory = action(json!({
                 "type": "serve-directory", "path": ".", "not_found_content": content,
             }));
-            let TargetHttpActionData::ServeDirectory {
+            let Action::ServeDirectory {
                 response_id_header_name,
                 ..
             } = &mut directory
@@ -1047,7 +1047,7 @@ async fn directory_not_found_preflight_counts_generated_headers() {
             if routed {
                 http.path_configs.insert(
                     "/files".into(),
-                    vec![crate::http::target::TargetHttpPathData {
+                    vec![crate::http::target::Route {
                         required_request_headers: Default::default(),
                         http_action: directory,
                     }],
@@ -1076,7 +1076,7 @@ async fn routing_uses_path_segments_and_ignores_queries() {
         for (path, content) in [("/", "root"), ("/api", "api"), ("/api/deep", "deep")] {
             http.path_configs.insert(
                 path.into(),
-                vec![crate::http::target::TargetHttpPathData {
+                vec![crate::http::target::Route {
                     required_request_headers: Default::default(),
                     http_action: message(content),
                 }],
@@ -1115,7 +1115,7 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
         );
         http.path_configs.insert(
             "/api".into(),
-            vec![crate::http::target::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: std::collections::HashMap::from([
                     (
                         "x-key".into(),

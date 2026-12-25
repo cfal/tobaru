@@ -3,11 +3,7 @@ use super::*;
 use crate::test_util::{ReadStep, ScriptedIo};
 use serde_json::json;
 
-fn session<'a>(
-    action: &'a TargetHttpActionData,
-    frontend: ScriptedIo,
-    backend: ScriptedIo,
-) -> Session<'a> {
+fn session<'a>(action: &'a Action, frontend: ScriptedIo, backend: ScriptedIo) -> Session<'a> {
     static ADDRESS: std::net::SocketAddr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
         std::net::Ipv4Addr::LOCALHOST,
         12345,

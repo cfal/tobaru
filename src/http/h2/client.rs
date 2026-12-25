@@ -1,8 +1,8 @@
 use super::h2_error;
 use super::io::{SectionLease, Sections, TimedIo};
-use crate::backend::{setup_http_target_stream, TargetLocationData};
+use crate::backend::Backend;
 use crate::http::message::{invalid, progress};
-use crate::http::target::TargetHttpActionData;
+use crate::http::target::Action;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -177,7 +177,7 @@ impl Clients {
 
     pub(super) async fn open(
         &self,
-        action: &TargetHttpActionData,
+        action: &Action,
         request: http::Request<()>,
         end: bool,
         context: &super::Context,
@@ -196,16 +196,13 @@ impl Clients {
 
     async fn open_inner<'a>(
         &self,
-        action: &'a TargetHttpActionData,
+        action: &'a Action,
         request: http::Request<()>,
         end: bool,
         context: &super::Context,
-        connecting: &mut Option<&'a TargetLocationData>,
+        connecting: &mut Option<&'a Backend>,
     ) -> io::Result<OpenRequest> {
-        let TargetHttpActionData::Forward {
-            id, location_data, ..
-        } = action
-        else {
+        let Action::Forward { id, backends, .. } = action else {
             unreachable!()
         };
         let config = context.config;
@@ -221,11 +218,11 @@ impl Clients {
                     Some(permits) => permits,
                     None => self.acquire(&context.physical_backends)?,
                 };
-                let location = location_data.next();
+                let location = backends.next();
                 // The outer deadline can cancel setup before the inner timeout fires.
                 *connecting = Some(location);
                 let connect = async {
-                    let transport = setup_http_target_stream(&context.addr, location).await?;
+                    let transport = crate::backend::connect(&context.addr, location).await?;
                     if location.uses_tls() && transport.negotiated_alpn.as_deref() != Some(b"h2") {
                         return Err(invalid("Backend did not negotiate h2"));
                     }

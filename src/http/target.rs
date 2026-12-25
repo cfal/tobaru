@@ -1,6 +1,6 @@
 //! Holds prepared HTTP targets, routes and actions.
 
-use crate::backend::{BackendOptions, TargetLocationData};
+use crate::backend::{Backend, BackendOptions};
 use crate::config::{
     HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocols, HttpServeMessageConfig,
     HttpTcpActionConfig, HttpTimeouts, HttpValueMatch, ServerTlsConfig,
@@ -11,16 +11,16 @@ use radix_trie::Trie;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(crate) struct HttpTargetData {
+pub(crate) struct HttpTarget {
     pub(crate) http_protocols: HttpProtocols,
     pub(crate) http2: crate::config::Http2Config,
     pub(crate) h2_admission: crate::http::h2::Admission,
-    pub(crate) path_configs: Trie<String, Vec<TargetHttpPathData>>,
-    pub(crate) default_http_action: TargetHttpActionData,
+    pub(crate) path_configs: Trie<String, Vec<Route>>,
+    pub(crate) default_http_action: Action,
     pub(crate) http_timeouts: HttpTimeouts,
 }
 
-impl HttpTargetData {
+impl HttpTarget {
     pub(crate) fn prepare(
         config: HttpTcpActionConfig,
         server_tls: Option<&mut ServerTlsConfig>,
@@ -69,13 +69,13 @@ impl HttpTargetData {
                 disabled.join(", ")
             );
         }
-        let prepare = |action| TargetHttpActionData::prepare(action, options, tunnels);
+        let prepare = |action| Action::prepare(action, options, tunnels);
         let mut path_configs = Trie::new();
         for (path, path_config_vec) in http_paths {
             let path_data_vec = path_config_vec
                 .into_iter()
                 .map(|path_config| {
-                    Ok(TargetHttpPathData {
+                    Ok(Route {
                         required_request_headers: path_config.required_request_headers,
                         http_action: prepare(path_config.http_action)?,
                     })
@@ -98,14 +98,14 @@ impl HttpTargetData {
     }
 }
 
-pub(crate) struct TargetHttpPathData {
+pub(crate) struct Route {
     pub(crate) required_request_headers: HashMap<String, HttpValueMatch>,
-    pub(crate) http_action: TargetHttpActionData,
+    pub(crate) http_action: Action,
 }
 
 // TODO: preprocess some of these fields, eg status_code/status_message/content into a single
 // prepared response.
-pub(crate) enum TargetHttpActionData {
+pub(crate) enum Action {
     CloseConnection,
     ServeMessage {
         status_code: u16,
@@ -123,7 +123,7 @@ pub(crate) enum TargetHttpActionData {
     Forward {
         id: usize,
         upstream_protocol: crate::config::HttpProtocol,
-        location_data: Destinations<TargetLocationData>,
+        backends: Destinations<Backend>,
         // replacement paths are best effort - it's entirely possible that absolute paths are specified
         // in the returned content and it would break.
         replacement_path: Option<String>,
@@ -134,21 +134,21 @@ pub(crate) enum TargetHttpActionData {
     },
 }
 
-impl TargetHttpActionData {
+impl Action {
     pub(super) fn prepare(
         http_path_action: HttpPathAction,
         options: BackendOptions,
         tunnels: &crate::tunnel::Registry,
     ) -> std::io::Result<Self> {
         Ok(match http_path_action {
-            HttpPathAction::CloseConnection => TargetHttpActionData::CloseConnection,
+            HttpPathAction::CloseConnection => Action::CloseConnection,
             HttpPathAction::ServeMessage(HttpServeMessageConfig {
                 status_code,
                 status_message,
                 content,
                 response_headers,
                 response_id_header_name,
-            }) => TargetHttpActionData::ServeMessage {
+            }) => Action::ServeMessage {
                 status_code,
                 status_message,
                 content,
@@ -159,7 +159,7 @@ impl TargetHttpActionData {
                 config
                     .validate_response_id_header()
                     .map_err(std::io::Error::other)?;
-                TargetHttpActionData::ServeDirectory {
+                Action::ServeDirectory {
                     path: config.path,
                     not_found_content: config.not_found_content,
                     response_headers: config.response_headers,
@@ -174,13 +174,13 @@ impl TargetHttpActionData {
                 response_header_patch,
                 request_id_header_name,
                 response_id_header_name,
-            }) => TargetHttpActionData::Forward {
+            }) => Action::Forward {
                 id: {
                     static NEXT_ACTION: AtomicUsize = AtomicUsize::new(0);
                     NEXT_ACTION.fetch_add(1, Ordering::Relaxed)
                 },
                 upstream_protocol,
-                location_data: TargetLocationData::prepare_all(
+                backends: Backend::prepare_all(
                     locations,
                     Some(upstream_protocol),
                     options,
@@ -216,7 +216,7 @@ mod tests {
                         response_headers: Default::default(),
                         response_id_header_name: Some(name.into()),
                     });
-                let result = TargetHttpActionData::prepare(
+                let result = Action::prepare(
                     config,
                     crate::backend::tests::TEST_OPTIONS,
                     &crate::tunnel::Registry::default(),

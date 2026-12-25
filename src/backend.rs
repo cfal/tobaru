@@ -41,13 +41,13 @@ enum Destination {
     },
 }
 
-pub(crate) struct TargetLocationData {
+pub(crate) struct Backend {
     destination: Destination,
     options: BackendOptions,
     tls_connector: Option<(tokio_rustls::TlsConnector, ServerName<'static>)>,
 }
 
-impl std::fmt::Display for TargetLocationData {
+impl std::fmt::Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.destination {
             Destination::Address(address) => address.fmt(f),
@@ -57,7 +57,7 @@ impl std::fmt::Display for TargetLocationData {
     }
 }
 
-impl TargetLocationData {
+impl Backend {
     pub(crate) fn prepare_all(
         locations: OneOrSome<TcpTargetLocation>,
         protocol: Option<HttpProtocol>,
@@ -177,7 +177,7 @@ fn backend_server_name(
 /// Wraps a stream with a TLS connector if present.
 async fn maybe_wrap_tls<S: AsyncStream + 'static>(
     stream: S,
-    target_location: &TargetLocationData,
+    target_location: &Backend,
 ) -> std::io::Result<EstablishedStream> {
     if let Some((connector, server_name)) = &target_location.tls_connector {
         let tls_stream = connector
@@ -205,7 +205,7 @@ pub(crate) struct BackendFailure {
 }
 
 impl BackendFailure {
-    pub(crate) fn at(target: &TargetLocationData, cause: io::Error) -> io::Error {
+    pub(crate) fn at(target: &Backend, cause: io::Error) -> io::Error {
         io::Error::new(
             cause.kind(),
             Self {
@@ -229,19 +229,19 @@ impl std::fmt::Display for BackendFailure {
 
 impl std::error::Error for BackendFailure {}
 
-pub(crate) async fn setup_target_stream(
+pub(crate) async fn connect_named(
     addr: &std::net::SocketAddr,
-    target_location: &TargetLocationData,
+    target_location: &Backend,
 ) -> std::io::Result<Box<dyn AsyncStream>> {
-    Ok(setup_http_target_stream(addr, target_location)
+    Ok(connect(addr, target_location)
         .await
         .map_err(|error| BackendFailure::at(target_location, error))?
         .io)
 }
 
-pub(crate) async fn setup_http_target_stream(
+pub(crate) async fn connect(
     addr: &std::net::SocketAddr,
-    target_location: &TargetLocationData,
+    target_location: &Backend,
 ) -> std::io::Result<EstablishedStream> {
     match &target_location.destination {
         Destination::Tunnel { binding, .. } => {
@@ -312,7 +312,7 @@ pub(crate) mod tests {
     #[test]
     fn prepared_backends_use_the_target_socket_options() {
         use crate::config::TcpAction;
-        use crate::http::target::{HttpTargetData, TargetHttpActionData};
+        use crate::http::target::{Action, HttpTarget};
         use serde_json::json;
 
         let tunnels = crate::tunnel::Registry::default();
@@ -335,7 +335,7 @@ pub(crate) mod tests {
                 Some((77, 19)),
             ),
         ] {
-            let check = |backend: &TargetLocationData| {
+            let check = |backend: &Backend| {
                 assert_eq!(backend.options.tcp_nodelay, nodelay);
                 assert_eq!(
                     backend
@@ -359,13 +359,12 @@ pub(crate) mod tests {
                 match target.action {
                     TcpAction::Raw(raw) => {
                         let backends =
-                            TargetLocationData::prepare_all(raw.locations, None, options, &tunnels)
-                                .unwrap();
+                            Backend::prepare_all(raw.locations, None, options, &tunnels).unwrap();
                         check(backends.next());
                     }
                     TcpAction::Http(config) => {
                         let (_generation, retired) = tokio::sync::watch::channel(());
-                        let http = HttpTargetData::prepare(
+                        let http = HttpTarget::prepare(
                             *config,
                             None,
                             "127.0.0.1:0".parse().unwrap(),
@@ -376,10 +375,10 @@ pub(crate) mod tests {
                         .unwrap();
                         let route = &http.path_configs.get("/route/").unwrap()[0];
                         for action in [&http.default_http_action, &route.http_action] {
-                            let TargetHttpActionData::Forward { location_data, .. } = action else {
+                            let Action::Forward { backends, .. } = action else {
                                 unreachable!()
                             };
-                            check(location_data.next());
+                            check(backends.next());
                         }
                     }
                 }
@@ -392,7 +391,7 @@ pub(crate) mod tests {
         use serde_json::json;
 
         let prepare = |cfg| {
-            TargetLocationData::prepare(
+            Backend::prepare(
                 serde_json::from_value::<TcpTargetLocation>(cfg).unwrap(),
                 None,
                 TEST_OPTIONS,
@@ -471,7 +470,7 @@ pub(crate) mod tests {
                 "address": address, "client_tls": {"sni_hostname": sni}
             }))
             .unwrap();
-            let mut target = TargetLocationData::prepare(
+            let mut target = Backend::prepare(
                 location,
                 Some(HttpProtocol::Http2),
                 TEST_OPTIONS,

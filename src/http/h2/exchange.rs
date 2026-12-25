@@ -4,9 +4,8 @@ use super::{
     deadline::HeaderDeadline,
     Clients,
 };
-use crate::backend::setup_http_target_stream;
 use crate::config::{Http2Config, HttpProtocol, HttpTimeouts};
-use crate::http::target::TargetHttpActionData;
+use crate::http::target::Action;
 use crate::http::{
     bridge,
     header_map::rewrite_location,
@@ -36,7 +35,7 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    pub fn new(addr: std::net::SocketAddr, http: &crate::http::target::HttpTargetData) -> Self {
+    pub fn new(addr: std::net::SocketAddr, http: &crate::http::target::HttpTarget) -> Self {
         Self {
             addr,
             config: http.http2,
@@ -49,14 +48,14 @@ impl Context {
 }
 
 pub(super) struct Plan<'a> {
-    pub action: &'a TargetHttpActionData,
+    pub action: &'a Action,
     pub base_path: &'a str,
     pub request_id: &'a str,
 }
 
 impl Plan<'_> {
     fn prepare(&self, request: &mut Request<()>, limit: usize) -> io::Result<()> {
-        let TargetHttpActionData::Forward {
+        let Action::Forward {
             replacement_path,
             request_header_patch,
             request_id_header_name,
@@ -88,7 +87,7 @@ impl Plan<'_> {
     }
 
     pub(super) fn response(&self, response: &mut Response<()>, limit: usize) -> io::Result<()> {
-        let TargetHttpActionData::Forward {
+        let Action::Forward {
             response_header_patch,
             response_id_header_name,
             replacement_path,
@@ -147,9 +146,9 @@ pub(super) async fn forward(
         message::set(request.headers_mut(), "content-length", &length.to_string())?;
     }
     let method = request.method().clone();
-    let TargetHttpActionData::Forward {
+    let Action::Forward {
         upstream_protocol,
-        location_data,
+        backends,
         ..
     } = plan.action
     else {
@@ -218,10 +217,10 @@ pub(super) async fn forward(
             .acquire_h1(&context.physical_backends)
             .ok_or_else(|| io::Error::other("max_backend_connections reached"))?;
         // The permit comes first: a refused request must not move on to the next destination.
-        let location = location_data.next();
+        let location = backends.next();
         let transport = progress(
             config.connect_timeout_secs.get(),
-            setup_http_target_stream(&context.addr, location),
+            crate::backend::connect(&context.addr, location),
         )
         .await
         .map_err(|error| crate::backend::BackendFailure::at(location, error))?;

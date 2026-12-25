@@ -3,16 +3,16 @@ use super::http_parser;
 use super::string_util::path_prefix_matches;
 use crate::config::HttpValueMatch;
 use crate::hostname::{matches_host_header, strip_host_port, validate_host_header};
-use crate::http::target::{TargetHttpActionData, TargetHttpPathData};
+use crate::http::target::{Action, Route};
 use radix_trie::{Trie, TrieCommon};
 use std::collections::HashMap;
 
 pub(super) fn find_matching_action<'a>(
-    path_configs: &'a Trie<String, Vec<TargetHttpPathData>>,
-    default_action: &'a TargetHttpActionData,
+    path_configs: &'a Trie<String, Vec<Route>>,
+    default_action: &'a Action,
     request_path: &str,
     request_data: &http_parser::ParsedHttpData,
-) -> std::io::Result<(&'a str, &'a TargetHttpActionData)> {
+) -> std::io::Result<(&'a str, &'a Action)> {
     find_matching_headers(path_configs, default_action, request_path, |key| {
         single_required_header(
             key,
@@ -26,11 +26,11 @@ pub(super) fn find_matching_action<'a>(
 }
 
 pub(super) fn find_matching_headers<'a, 'h>(
-    path_configs: &'a Trie<String, Vec<TargetHttpPathData>>,
-    default_action: &'a TargetHttpActionData,
+    path_configs: &'a Trie<String, Vec<Route>>,
+    default_action: &'a Action,
     request_path: &str,
     header: impl Fn(&str) -> std::io::Result<Option<&'h str>>,
-) -> std::io::Result<(&'a str, &'a TargetHttpActionData)> {
+) -> std::io::Result<(&'a str, &'a Action)> {
     let request_path = request_path
         .split_once('?')
         .map_or(request_path, |(path, _)| path);

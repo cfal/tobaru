@@ -34,7 +34,7 @@ use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::HttpTimeouts;
-use crate::http::target::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
+use crate::http::target::{Action, HttpTarget, Route};
 use crate::net::copy::copy_bidirectional;
 use crate::net::stream::{AsyncStream, ResponseStream};
 use crate::net::with_timeout;
@@ -46,7 +46,7 @@ pub(crate) fn log_incomplete_request(addr: &std::net::SocketAddr, error: &std::i
 }
 
 struct CachedTarget<'a> {
-    action: &'a TargetHttpActionData,
+    action: &'a Action,
     stream: Box<dyn AsyncStream>,
     reader: line_reader::LineReader,
 }
@@ -74,15 +74,15 @@ struct Request<'a> {
     path: String,
     id: String,
     base_path: &'a str,
-    action: &'a TargetHttpActionData,
+    action: &'a Action,
 }
 
 impl<'a> Request<'a> {
     fn new(
         data: http_parser::ParsedHttpData,
         id: String,
-        path_configs: &'a Trie<String, Vec<TargetHttpPathData>>,
-        default_action: &'a TargetHttpActionData,
+        path_configs: &'a Trie<String, Vec<Route>>,
+        default_action: &'a Action,
     ) -> std::io::Result<Self> {
         if data.headers().header_values("host").count() > 1 {
             return Err(std::io::Error::other(
@@ -182,19 +182,19 @@ impl<'a> Session<'a> {
 
     async fn dispatch(&mut self, request: Request<'a>) -> std::io::Result<Outcome> {
         match request.action {
-            TargetHttpActionData::CloseConnection => {
+            Action::CloseConnection => {
                 self.access.outcome = "close".into();
                 Ok(Outcome::Close)
             }
-            TargetHttpActionData::ServeMessage { .. } => self.serve_message(request).await,
-            TargetHttpActionData::ServeDirectory { .. } => self.serve_directory(request).await,
-            TargetHttpActionData::Forward { .. } => self.forward(request).await,
+            Action::ServeMessage { .. } => self.serve_message(request).await,
+            Action::ServeDirectory { .. } => self.serve_directory(request).await,
+            Action::Forward { .. } => self.forward(request).await,
         }
     }
 }
 
 pub async fn handle_http_stream(
-    http: &HttpTargetData,
+    http: &HttpTarget,
     stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
     initial_data: Option<Vec<u8>>,

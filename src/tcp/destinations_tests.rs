@@ -262,13 +262,13 @@ async fn label(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Res
 }
 
 /// Returns a raw route to the destinations.
-fn target(destinations: &[Site; 2]) -> Arc<TargetData> {
-    let location_data = destinations
+fn target(destinations: &[Site; 2]) -> Arc<Target> {
+    let backends = destinations
         .iter()
         .map(|site| security_tests::backend(site.address))
         .collect::<Vec<_>>();
-    Arc::new(TargetData::Raw {
-        location_data: Destinations::new(location_data).unwrap(),
+    Arc::new(Target::Raw {
+        backends: Destinations::new(backends).unwrap(),
     })
 }
 
@@ -335,7 +335,7 @@ struct Client {
 
 impl Client {
     /// Connects through the entry point of a listener, which tells the protocols apart.
-    async fn connect(protocol: Protocol, target: Arc<TargetData>) -> Self {
+    async fn connect(protocol: Protocol, target: Arc<Target>) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         let proxy = Task(tokio::spawn(async move {
             run_stream_action(Box::new(server), &PEER, target, None).await
@@ -390,7 +390,7 @@ async fn exchange(sender: &h2::client::SendRequest<Bytes>) -> std::io::Result<u8
 /// Runs the steps against one route, as a listener serves all its clients from one.
 async fn clients(
     protocol: Protocol,
-    target: Arc<TargetData>,
+    target: Arc<Target>,
     steps: &'static [Step],
     second: SocketAddr,
 ) {
@@ -452,7 +452,7 @@ async fn http(
         config,
         None,
     );
-    let target = Arc::new(TargetData::Http(Arc::new(http)));
+    let target = Arc::new(Target::Http(Arc::new(http)));
     let client = if client == HttpProtocol::Http1 {
         Protocol::Http1
     } else {

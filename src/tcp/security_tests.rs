@@ -22,8 +22,8 @@ async fn inspect(
     }
 }
 
-pub(super) fn backend(address: SocketAddr) -> crate::backend::TargetLocationData {
-    crate::backend::TargetLocationData::prepare(
+pub(super) fn backend(address: SocketAddr) -> crate::backend::Backend {
+    crate::backend::Backend::prepare(
         TcpTargetLocation::OnlyAddress(address.to_string().parse().unwrap()),
         None,
         crate::backend::tests::TEST_OPTIONS,
@@ -32,16 +32,16 @@ pub(super) fn backend(address: SocketAddr) -> crate::backend::TargetLocationData
     .unwrap()
 }
 
-pub(super) fn raw_target(address: SocketAddr) -> Arc<TargetData> {
-    Arc::new(TargetData::Raw {
-        location_data: Destinations::new(vec![backend(address)]).unwrap(),
+pub(super) fn raw_target(address: SocketAddr) -> Arc<Target> {
+    Arc::new(Target::Raw {
+        backends: Destinations::new(vec![backend(address)]).unwrap(),
     })
 }
 
-pub(super) fn tls_target(address: SocketAddr) -> TlsTargetData {
+pub(super) fn tls_target(address: SocketAddr) -> TlsTarget {
     let mut ip_lookup_table = IpLookupTable::new();
     ip_lookup_table.insert(Ipv6Addr::UNSPECIFIED, 0, true);
-    TlsTargetData {
+    TlsTarget {
         config_order: 0,
         handshake_timeout_secs: None,
         allow_no_alpn: false,
@@ -397,7 +397,7 @@ pub(super) fn client_config() -> Arc<rustls::ClientConfig> {
         .unwrap()
 }
 
-fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTargetData {
+fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTarget {
     let identity = identity("localhost");
     let fingerprints = if require_client_cert {
         vec!["00".repeat(32)]

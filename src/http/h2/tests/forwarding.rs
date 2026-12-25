@@ -1,9 +1,9 @@
 use super::*;
-use crate::http::target::TargetHttpPathData;
+use crate::http::target::Route;
 use std::future::poll_fn;
 use tokio::sync::mpsc;
 
-fn forwarding(addr: std::net::SocketAddr) -> HttpTargetData {
+fn forwarding(addr: std::net::SocketAddr) -> HttpTarget {
     runtime(
         action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})),
         Http2Config::default(),
@@ -11,7 +11,7 @@ fn forwarding(addr: std::net::SocketAddr) -> HttpTargetData {
     )
 }
 
-pub(crate) fn h1_frontend(http: HttpTargetData) -> (UnixStream, Task<std::io::Result<()>>) {
+pub(crate) fn h1_frontend(http: HttpTarget) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, server) = UnixStream::pair().unwrap();
     let task = Task(tokio::spawn(async move {
         crate::http::handle_http_stream(
@@ -81,7 +81,7 @@ async fn h1_to_h2_rejects_fragments_before_lossy_uri_conversion() {
             let mut http = forwarding(addr);
             http.path_configs.insert(
                 "/admin/".into(),
-                vec![TargetHttpPathData {
+                vec![Route {
                     required_request_headers: Default::default(),
                     http_action: action(json!({"type":"close"})),
                 }],
@@ -300,7 +300,7 @@ async fn h2_upstream_expect_rewrites_and_patches_only_final_heads() {
                 }
             }).await;
             let mut http = runtime(action(json!({"type":"close"})), Http2Config::default(), None);
-            http.path_configs.insert("/public/".into(), vec![TargetHttpPathData {
+            http.path_configs.insert("/public/".into(), vec![Route {
                 required_request_headers: Default::default(),
                 http_action: action(json!({
                     "type":"forward", "location":addr.to_string(), "upstream_protocol":"http2",
@@ -931,7 +931,7 @@ async fn h2_to_h1_rewrites_and_patches_only_final_heads() {
             request
         }));
         let mut http = runtime(action(json!({"type":"close"})), Http2Config::default(), None);
-        http.path_configs.insert("/public/".into(), vec![TargetHttpPathData {
+        http.path_configs.insert("/public/".into(), vec![Route {
             required_request_headers: Default::default(),
             http_action: action(json!({
                 "type":"forward", "location":addr.to_string(), "replacement_path":"/internal/",

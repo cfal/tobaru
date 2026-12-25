@@ -24,7 +24,7 @@ async fn finish_upstream(open: OpenRequest) {
     assert!(collect(response.into_body()).await.0.is_empty());
 }
 
-fn upstream(addr: std::net::SocketAddr) -> TargetHttpActionData {
+fn upstream(addr: std::net::SocketAddr) -> Action {
     action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}))
 }
 
@@ -35,7 +35,7 @@ fn limited(limit: usize) -> Context {
     context
 }
 
-async fn open(context: &Context, action: &TargetHttpActionData) -> std::io::Result<OpenRequest> {
+async fn open(context: &Context, action: &Action) -> std::io::Result<OpenRequest> {
     context
         .clients
         .open(action, upstream_request(), true, context)
@@ -55,7 +55,7 @@ async fn responding_backend() -> (std::net::SocketAddr, Arc<AtomicUsize>, Task<(
     .await
 }
 
-fn refused(context: &Context, action: &TargetHttpActionData) -> std::io::Error {
+fn refused(context: &Context, action: &Action) -> std::io::Error {
     use futures::FutureExt;
     match open(context, action).now_or_never() {
         Some(Err(error)) => error,
@@ -330,7 +330,7 @@ async fn upstream_h1_reclaims_idle_h2_connection() {
         other.physical_backends = http.h2_admission.physical_backends.clone();
         http.path_configs.insert(
             "/h1".into(),
-            vec![crate::http::target::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: Default::default(),
                 http_action: action(json!({"type":"forward","location":h1.to_string()})),
             }],

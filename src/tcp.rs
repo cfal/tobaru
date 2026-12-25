@@ -8,13 +8,13 @@ use log::{debug, error, warn};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
 
-use crate::backend::{setup_target_stream, BackendFailure, BackendOptions, TargetLocationData};
+use crate::backend::{connect_named, Backend, BackendFailure, BackendOptions};
 use crate::config::{
     parse_fingerprints, AlpnValue, HttpProtocol, IpMask, IpMaskSelection, RawTcpActionConfig,
     TcpAction, TcpKeepaliveOption, TcpTargetConfig,
 };
 use crate::firewall::{configure_iptables, Protocol};
-use crate::http::target::HttpTargetData;
+use crate::http::target::HttpTarget;
 use crate::net::accept_retry;
 use crate::net::copy::copy_bidirectional;
 use crate::net::counter::Counter;
@@ -41,11 +41,9 @@ mod security_tests;
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-enum TargetData {
-    Raw {
-        location_data: Destinations<TargetLocationData>,
-    },
-    Http(Arc<HttpTargetData>),
+enum Target {
+    Raw { backends: Destinations<Backend> },
+    Http(Arc<HttpTarget>),
 }
 
 enum TlsMode {
@@ -56,7 +54,7 @@ enum TlsMode {
     Passthrough,
 }
 
-struct TlsTargetData {
+struct TlsTarget {
     pub config_order: usize,
     pub handshake_timeout_secs: Option<std::num::NonZeroU64>,
     pub allow_no_alpn: bool,
@@ -64,7 +62,7 @@ struct TlsTargetData {
     pub alpn_protocols: HashSet<Vec<u8>>,
     pub ip_lookup_table: IpLookupTable<Ipv6Addr, bool>,
     pub tls_mode: TlsMode,
-    pub target_data: Arc<TargetData>,
+    pub target_data: Arc<Target>,
 }
 
 /// Parse ALPN configuration into flags and exact protocol identifiers.
@@ -172,10 +170,10 @@ pub async fn prepare_tcp_server(
         }
 
         let target_data = Arc::new(match action {
-            TcpAction::Raw(RawTcpActionConfig { locations }) => TargetData::Raw {
-                location_data: TargetLocationData::prepare_all(locations, None, options, tunnels)?,
+            TcpAction::Raw(RawTcpActionConfig { locations }) => Target::Raw {
+                backends: Backend::prepare_all(locations, None, options, tunnels)?,
             },
-            TcpAction::Http(config) => TargetData::Http(Arc::new(HttpTargetData::prepare(
+            TcpAction::Http(config) => Target::Http(Arc::new(HttpTarget::prepare(
                 *config,
                 server_tls.as_mut(),
                 server_address,
@@ -270,8 +268,8 @@ pub async fn prepare_tcp_server(
                     }
                 }
 
-                // Create unified TlsTargetData
-                let tls_target_data = Arc::new(TlsTargetData {
+                // Create unified TlsTarget
+                let tls_target_data = Arc::new(TlsTarget {
                     config_order,
                     handshake_timeout_secs: tls_config.handshake_timeout(),
                     allow_no_alpn,
@@ -396,9 +394,9 @@ async fn handle_terminate_with_parsed(
     stream: TcpStream,
     addr: &std::net::SocketAddr,
     client_hello_frame: Vec<u8>,
-    target_data: Arc<TlsTargetData>,
+    target_data: Arc<TlsTarget>,
     tls_config: Arc<rustls::ServerConfig>,
-) -> std::io::Result<(EstablishedStream, Arc<TargetData>)> {
+) -> std::io::Result<(EstablishedStream, Arc<Target>)> {
     use tokio_rustls::TlsAcceptor;
 
     debug!("Terminate TLS for {}", addr);
@@ -495,7 +493,7 @@ async fn relay(
 async fn run_buffered_fallback(
     stream: TcpStream,
     addr: &std::net::SocketAddr,
-    target_data: Arc<TargetData>,
+    target_data: Arc<Target>,
     reader: crate::tls::reader::TlsReader,
 ) -> std::io::Result<()> {
     let buf = reader.into_replay();
@@ -635,7 +633,7 @@ async fn process_tls_stream_with_timeout(
 async fn run_stream_action(
     source_stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
-    target_data: Arc<TargetData>,
+    target_data: Arc<Target>,
     initial_data: Option<Vec<u8>>,
 ) -> std::io::Result<()> {
     run_stream_action_with_protocol(source_stream, addr, target_data, initial_data, None, false)
@@ -645,15 +643,15 @@ async fn run_stream_action(
 async fn run_stream_action_with_protocol(
     mut source_stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
-    target_data: Arc<TargetData>,
+    target_data: Arc<Target>,
     mut initial_data: Option<Vec<u8>>,
     alpn: Option<Vec<u8>>,
     tls: bool,
 ) -> std::io::Result<()> {
     match target_data.as_ref() {
-        TargetData::Raw { location_data } => {
-            let target_location = location_data.next();
-            let target_stream = match setup_target_stream(addr, target_location).await {
+        Target::Raw { backends } => {
+            let target_location = backends.next();
+            let target_stream = match connect_named(addr, target_location).await {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = source_stream.try_shutdown().await;
@@ -665,7 +663,7 @@ async fn run_stream_action_with_protocol(
 
             relay(source_stream, target_stream, initial_data).await
         }
-        TargetData::Http(http) => {
+        Target::Http(http) => {
             let protocol = if tls {
                 if alpn.as_deref() == Some(b"h2") {
                     HttpProtocol::Http2
@@ -786,7 +784,7 @@ mod tests {
                         serde_json::json!({"address":"backend:443","client_tls":tls}),
                     )
                     .unwrap();
-                    let error = TargetLocationData::prepare(
+                    let error = Backend::prepare(
                         location,
                         None,
                         crate::backend::tests::TEST_OPTIONS,
@@ -839,7 +837,7 @@ mod tests {
             fragmented.extend(payload);
         }
         let (_client, server, peer) = pair().await;
-        let target = Arc::new(TlsTargetData {
+        let target = Arc::new(TlsTarget {
             config_order: 0,
             handshake_timeout_secs: std::num::NonZeroU64::new(1),
             allow_no_alpn: true,

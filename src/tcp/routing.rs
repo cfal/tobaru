@@ -4,23 +4,23 @@ use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::{address::Address, IpLookupTable};
 
-use super::{TargetData, TlsTargetData};
+use super::{Target, TlsTarget};
 use crate::config::{IpMask, NoneOrSome, SniValue};
 use crate::hostname::trie::DomainTrie;
 use crate::tls::client_hello::ParsedClientHello;
 
 #[derive(Default)]
 pub(super) struct RoutingTable {
-    non_tls: IpLookupTable<Ipv6Addr, Arc<TargetData>>,
-    raw: IpLookupTable<Ipv6Addr, Arc<TargetData>>,
+    non_tls: IpLookupTable<Ipv6Addr, Arc<Target>>,
+    raw: IpLookupTable<Ipv6Addr, Arc<Target>>,
     tls: IpLookupTable<Ipv6Addr, bool>,
-    sni: DomainTrie<Vec<Arc<TlsTargetData>>>,
-    no_sni: Vec<Arc<TlsTargetData>>,
+    sni: DomainTrie<Vec<Arc<TlsTarget>>>,
+    no_sni: Vec<Arc<TlsTarget>>,
 }
 
 struct IpMatch {
     prefix_len: u32,
-    target: Arc<TargetData>,
+    target: Arc<Target>,
 }
 
 pub(super) struct IpTargets {
@@ -34,9 +34,9 @@ impl IpTargets {
         self.non_tls.is_none() && self.tls_prefix_len.is_none()
     }
 
-    pub fn direct_target(&self) -> Option<Arc<TargetData>> {
+    pub fn direct_target(&self) -> Option<Arc<Target>> {
         let candidate = self.non_tls.as_ref()?;
-        if matches!(candidate.target.as_ref(), TargetData::Raw { .. }) {
+        if matches!(candidate.target.as_ref(), Target::Raw { .. }) {
             if self
                 .tls_prefix_len
                 .is_none_or(|prefix_len| candidate.prefix_len > prefix_len)
@@ -49,7 +49,7 @@ impl IpTargets {
         None
     }
 
-    pub fn fallback(&self, starts_with_tls: bool) -> Option<Arc<TargetData>> {
+    pub fn fallback(&self, starts_with_tls: bool) -> Option<Arc<Target>> {
         // HTTP targets can accept plaintext detection failures, never opaque TLS.
         let candidate = if starts_with_tls {
             &self.raw
@@ -67,7 +67,7 @@ pub(super) enum AlpnMatch {
     Exact,
 }
 
-pub(super) fn alpn_match(candidate: &TlsTargetData, protocols: &[Vec<u8>]) -> Option<AlpnMatch> {
+pub(super) fn alpn_match(candidate: &TlsTarget, protocols: &[Vec<u8>]) -> Option<AlpnMatch> {
     if protocols.is_empty() {
         candidate.allow_no_alpn.then_some(AlpnMatch::Absent)
     } else if protocols
@@ -89,8 +89,8 @@ struct TlsRank {
 }
 
 pub(super) enum SelectedTarget {
-    Raw(Arc<TargetData>),
-    Tls(Arc<TlsTargetData>, AlpnMatch),
+    Raw(Arc<Target>),
+    Tls(Arc<TlsTarget>, AlpnMatch),
 }
 
 fn prefix_specificity(ip: Ipv6Addr, prefix_len: u32) -> u32 {
@@ -105,7 +105,7 @@ impl RoutingTable {
     pub fn insert_non_tls(
         &mut self,
         allowlist: &[IpMask],
-        target: Arc<TargetData>,
+        target: Arc<Target>,
     ) -> std::io::Result<()> {
         let mut seen = IpLookupTable::new();
         for &IpMask(address, prefix_len) in allowlist {
@@ -124,7 +124,7 @@ impl RoutingTable {
                 if self.non_tls.exact_match(address, prefix_len).is_none() {
                     self.non_tls.insert(address, prefix_len, target.clone());
                 }
-                if matches!(target.as_ref(), TargetData::Raw { .. })
+                if matches!(target.as_ref(), Target::Raw { .. })
                     && self.raw.exact_match(address, prefix_len).is_none()
                 {
                     self.raw.insert(address, prefix_len, target.clone());
@@ -134,7 +134,7 @@ impl RoutingTable {
         Ok(())
     }
 
-    pub fn insert_tls(&mut self, hostnames: &NoneOrSome<SniValue>, target: Arc<TlsTargetData>) {
+    pub fn insert_tls(&mut self, hostnames: &NoneOrSome<SniValue>, target: Arc<TlsTarget>) {
         for (address, prefix_len, _) in target.ip_lookup_table.iter() {
             self.tls.insert(address, prefix_len, true);
         }
@@ -162,7 +162,7 @@ impl RoutingTable {
     }
 
     pub fn ip_targets(&self, ip: Ipv6Addr) -> IpTargets {
-        let lookup = |table: &IpLookupTable<Ipv6Addr, Arc<TargetData>>| {
+        let lookup = |table: &IpLookupTable<Ipv6Addr, Arc<Target>>| {
             table
                 .longest_match(ip)
                 .map(|(_, prefix_len, target)| IpMatch {
@@ -186,8 +186,8 @@ impl RoutingTable {
         parsed: &ParsedClientHello,
         ip_targets: &IpTargets,
     ) -> Option<SelectedTarget> {
-        let mut best: Option<(TlsRank, Arc<TlsTargetData>)> = None;
-        let mut consider = |sni_specificity, candidates: &Vec<Arc<TlsTargetData>>| {
+        let mut best: Option<(TlsRank, Arc<TlsTarget>)> = None;
+        let mut consider = |sni_specificity, candidates: &Vec<Arc<TlsTarget>>| {
             for candidate in candidates {
                 let Some((_, ip_prefix_len, _)) = candidate.ip_lookup_table.longest_match(ip)
                 else {

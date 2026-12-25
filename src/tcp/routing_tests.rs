@@ -3,7 +3,7 @@ use crate::config::{HttpProtocols, NoneOrSome, SniValue};
 use crate::test_util::identity;
 use crate::tls::client_hello::ParsedClientHello;
 
-fn raw_target() -> Arc<TargetData> {
+fn raw_target() -> Arc<Target> {
     security_tests::raw_target("127.0.0.1:9".parse().unwrap())
 }
 
@@ -11,14 +11,14 @@ fn masks(values: &[&str]) -> Vec<IpMask> {
     values.iter().map(|value| value.parse().unwrap()).collect()
 }
 
-fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTargetData {
+fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTarget {
     let config = serde_json::from_value(serde_json::json!(protocols)).unwrap();
     let (allow_no_alpn, allow_any_alpn, alpn_protocols) = parse_alpn_config(&config);
     let mut ip_lookup_table = IpLookupTable::new();
     for IpMask(address, prefix_len) in masks(allowlist) {
         ip_lookup_table.insert(address, prefix_len, true);
     }
-    TlsTargetData {
+    TlsTarget {
         config_order: order,
         handshake_timeout_secs: None,
         allow_no_alpn,
@@ -30,7 +30,7 @@ fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTarget
     }
 }
 
-fn add_tls(routes: &mut RoutingTable, target: TlsTargetData, names: &[&str]) -> Arc<TargetData> {
+fn add_tls(routes: &mut RoutingTable, target: TlsTarget, names: &[&str]) -> Arc<Target> {
     let names: NoneOrSome<SniValue> = serde_json::from_value(serde_json::json!(names)).unwrap();
     let data = target.target_data.clone();
     routes.insert_tls(&names, Arc::new(target));
@@ -49,7 +49,7 @@ fn select(
     address: &str,
     name: Option<&str>,
     protocols: &[&str],
-) -> Option<Arc<TargetData>> {
+) -> Option<Arc<Target>> {
     let ip = peer(address);
     let parsed = ParsedClientHello {
         server_name: name.map(str::to_owned),

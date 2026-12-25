@@ -2,7 +2,7 @@ use super::h2::tests::{
     action, collect, configured_frontend, forwarding::h1_frontend, h2_backend, runtime,
 };
 use crate::{
-    http::target::TargetHttpPathData,
+    http::target::Route,
     test_util::{checked, listener, Files, Task},
 };
 use bytes::Bytes;
@@ -1176,7 +1176,7 @@ async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) -> Opt
     let mut http = runtime(action(default), Default::default(), None);
     http.path_configs.insert(
         "/public/".into(),
-        vec![TargetHttpPathData {
+        vec![Route {
             required_request_headers,
             http_action: action(config),
         }],

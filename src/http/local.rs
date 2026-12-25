@@ -8,13 +8,13 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::body::drain_request;
 use super::header_map::HeaderMap;
 use super::{string_util, Outcome, Request, Session};
-use crate::http::target::TargetHttpActionData;
+use crate::http::target::Action;
 use crate::net::with_timeout;
 
 impl Session<'_> {
     pub(super) async fn serve_message(&mut self, request: Request<'_>) -> io::Result<Outcome> {
         self.close_target().await;
-        let TargetHttpActionData::ServeMessage {
+        let Action::ServeMessage {
             status_code,
             status_message,
             content,
@@ -67,7 +67,7 @@ impl Session<'_> {
 
     pub(super) async fn serve_directory(&mut self, request: Request<'_>) -> io::Result<Outcome> {
         self.close_target().await;
-        let TargetHttpActionData::ServeDirectory {
+        let Action::ServeDirectory {
             path,
             not_found_content,
             response_headers,

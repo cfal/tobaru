@@ -7,8 +7,8 @@ use super::header_map::HeaderMap;
 use super::http_parser::ParsedHttpData;
 use super::line_reader::LineReader;
 use super::{string_util, CachedTarget, Outcome, Request, Session};
-use crate::backend::setup_target_stream;
-use crate::http::target::TargetHttpActionData;
+use crate::backend::connect_named;
+use crate::http::target::Action;
 use crate::net::stream::AsyncStream;
 use crate::net::transport_is_idle;
 
@@ -48,20 +48,17 @@ impl Upgrade {
 }
 
 impl<'a> Session<'a> {
-    async fn target_for(
-        &mut self,
-        action: &'a TargetHttpActionData,
-    ) -> io::Result<CachedTarget<'a>> {
+    async fn target_for(&mut self, action: &'a Action) -> io::Result<CachedTarget<'a>> {
         if let Some(target) = &mut self.cached_target {
             if std::ptr::eq(target.action, action) && transport_is_idle(&mut target.stream).await {
                 return Ok(self.cached_target.take().unwrap());
             }
         }
         self.close_target().await;
-        let TargetHttpActionData::Forward { location_data, .. } = action else {
+        let Action::Forward { backends, .. } = action else {
             unreachable!("forward action required")
         };
-        let stream = setup_target_stream(self.addr, location_data.next()).await?;
+        let stream = connect_named(self.addr, backends.next()).await?;
         Ok(CachedTarget {
             action,
             stream,
@@ -72,14 +69,14 @@ impl<'a> Session<'a> {
     pub(super) async fn forward(&mut self, mut request: Request<'a>) -> io::Result<Outcome> {
         if matches!(
             request.action,
-            TargetHttpActionData::Forward {
+            Action::Forward {
                 upstream_protocol: crate::config::HttpProtocol::Http2,
                 ..
             }
         ) {
             return self.forward_h2(request).await;
         }
-        let TargetHttpActionData::Forward {
+        let Action::Forward {
             replacement_path,
             request_header_patch,
             response_header_patch,

@@ -16,7 +16,7 @@ use super::{
     routing, Access,
 };
 use crate::config::Http2Config;
-use crate::http::target::{HttpTargetData, TargetHttpActionData};
+use crate::http::target::{Action, HttpTarget};
 use crate::net::stream::AsyncStream;
 use body::{H2Body, H2Response};
 use bytes::Bytes;
@@ -57,7 +57,7 @@ async fn retired(generation: &mut Option<watch::Receiver<()>>) {
     }
 }
 
-pub(crate) fn validate_config(http: &HttpTargetData) -> std::io::Result<()> {
+pub(crate) fn validate_config(http: &HttpTarget) -> std::io::Result<()> {
     use radix_trie::TrieCommon;
     for action in std::iter::once(&http.default_http_action).chain(
         http.path_configs
@@ -65,7 +65,7 @@ pub(crate) fn validate_config(http: &HttpTargetData) -> std::io::Result<()> {
             .flat_map(|(_, paths)| paths.iter().map(|path| &path.http_action)),
     ) {
         let fields = match action {
-            TargetHttpActionData::ServeMessage {
+            Action::ServeMessage {
                 status_code,
                 content,
                 response_headers,
@@ -86,7 +86,7 @@ pub(crate) fn validate_config(http: &HttpTargetData) -> std::io::Result<()> {
                 }
                 Some(response_headers)
             }
-            TargetHttpActionData::ServeDirectory {
+            Action::ServeDirectory {
                 not_found_content,
                 response_headers,
                 response_id_header_name,
@@ -155,7 +155,7 @@ fn h2_error(error: h2::Error) -> std::io::Error {
 pub(crate) async fn handle(
     stream: Box<dyn AsyncStream>,
     addr: std::net::SocketAddr,
-    target: Arc<HttpTargetData>,
+    target: Arc<HttpTarget>,
     initial: Option<Vec<u8>>,
 ) -> std::io::Result<()> {
     let _connection = target
@@ -290,7 +290,7 @@ fn spawn_stream(
     request: Request<h2::RecvStream>,
     response: h2::server::SendResponse<Bytes>,
     context: Arc<Context>,
-    target: Arc<HttpTargetData>,
+    target: Arc<HttpTarget>,
     answered: Arc<AtomicBool>,
 ) {
     let mut access = Access::default();
@@ -330,7 +330,7 @@ async fn serve_stream(
     request: Request<h2::RecvStream>,
     mut stream_log: StreamLog,
     context: Arc<Context>,
-    target: Arc<HttpTargetData>,
+    target: Arc<HttpTarget>,
 ) {
     let stream_id = request.body().stream_id();
     let (parts, body) = request.into_parts();
@@ -364,11 +364,11 @@ async fn serve_stream(
         )?;
         let request_id = format!("{:x}#{}", rand::random::<u64>(), stream_id.as_u32());
         match action {
-            TargetHttpActionData::CloseConnection => {
+            Action::CloseConnection => {
                 access.outcome = "close".into();
                 response.reset(h2::Reason::INTERNAL_ERROR);
             }
-            TargetHttpActionData::Forward { .. } => {
+            Action::Forward { .. } => {
                 access.outcome = "forward".into();
                 exchange::forward(
                     &context,
@@ -407,7 +407,7 @@ async fn serve_stream(
 }
 
 async fn local_response(
-    action: &TargetHttpActionData,
+    action: &Action,
     request: &Request<()>,
     base: &str,
     id: &str,
@@ -416,7 +416,7 @@ async fn local_response(
     access: &mut Access,
 ) -> std::io::Result<()> {
     if message::expect_continue(request.headers())? {
-        access.outcome = if matches!(action, TargetHttpActionData::ServeMessage { .. }) {
+        access.outcome = if matches!(action, Action::ServeMessage { .. }) {
             "serve message: expectation failed"
         } else {
             "serve file: expectation failed"
@@ -427,7 +427,7 @@ async fn local_response(
             .await;
     }
     let (mut response, file, content) = match action {
-        TargetHttpActionData::ServeMessage {
+        Action::ServeMessage {
             status_code,
             content,
             response_headers,
@@ -446,7 +446,7 @@ async fn local_response(
                 content.as_bytes(),
             )
         }
-        TargetHttpActionData::ServeDirectory {
+        Action::ServeDirectory {
             path,
             not_found_content,
             response_headers,
