@@ -9,6 +9,11 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 
+pub(crate) struct EstablishedStream {
+    pub(crate) io: Box<dyn AsyncStream>,
+    pub(crate) negotiated_alpn: Option<Vec<u8>>,
+}
+
 #[async_trait]
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     async fn try_shutdown(&mut self) -> std::io::Result<()>;

@@ -498,7 +498,7 @@ async fn reset_cancels_backend_and_keeps_sibling_alive() {
         );
         http.path_configs.insert(
             "/slow/".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::TargetHttpPathData {
                 required_request_headers: Default::default(),
                 http_action: action(json!({"type":"forward", "location":addr.to_string()})),
             }],
@@ -556,7 +556,7 @@ async fn blocked_response_does_not_starve_sibling() {
         );
         http.path_configs.insert(
             "/fast/".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::TargetHttpPathData {
                 required_request_headers: Default::default(),
                 http_action: action(
                     json!({"type":"serve-message", "status_code":200, "content":"fast"}),
@@ -565,7 +565,7 @@ async fn blocked_response_does_not_starve_sibling() {
         );
         http.path_configs.insert(
             "/miss".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::TargetHttpPathData {
                 required_request_headers: Default::default(),
                 http_action: action(json!("close")),
             }],
@@ -907,7 +907,7 @@ async fn backend_admission_is_bounded_and_recovers_after_reset() {
         );
         http.path_configs.insert(
             "/warm".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::TargetHttpPathData {
                 required_request_headers: Default::default(),
                 http_action: action(
                     json!({"type":"serve-message","status_code":200,"content":"ok"}),
@@ -1047,7 +1047,7 @@ async fn directory_not_found_preflight_counts_generated_headers() {
             if routed {
                 http.path_configs.insert(
                     "/files".into(),
-                    vec![crate::tcp::TargetHttpPathData {
+                    vec![crate::http::target::TargetHttpPathData {
                         required_request_headers: Default::default(),
                         http_action: directory,
                     }],
@@ -1076,7 +1076,7 @@ async fn routing_uses_path_segments_and_ignores_queries() {
         for (path, content) in [("/", "root"), ("/api", "api"), ("/api/deep", "deep")] {
             http.path_configs.insert(
                 path.into(),
-                vec![crate::tcp::TargetHttpPathData {
+                vec![crate::http::target::TargetHttpPathData {
                     required_request_headers: Default::default(),
                     http_action: message(content),
                 }],
@@ -1115,7 +1115,7 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
         );
         http.path_configs.insert(
             "/api".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::TargetHttpPathData {
                 required_request_headers: std::collections::HashMap::from([
                     (
                         "x-key".into(),

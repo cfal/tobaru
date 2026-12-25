@@ -2,7 +2,7 @@ use super::h2::tests::{
     action, collect, configured_frontend, forwarding::h1_frontend, h2_backend, runtime,
 };
 use crate::{
-    tcp::TargetHttpPathData,
+    http::target::TargetHttpPathData,
     test_util::{checked, listener, Files, Task},
 };
 use bytes::Bytes;

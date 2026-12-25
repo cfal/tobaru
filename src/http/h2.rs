@@ -16,8 +16,9 @@ use super::{
     routing, Access,
 };
 use crate::config::Http2Config;
+use crate::http::target::{HttpTargetData, TargetHttpActionData};
 use crate::net::stream::AsyncStream;
-use crate::tcp::{HttpTargetData, TargetActionData, TargetData, TargetHttpActionData};
+use crate::tcp::{TargetActionData, TargetData};
 use body::{H2Body, H2Response};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
@@ -213,7 +214,7 @@ pub(crate) async fn handle(
             Err(_) => {
                 // Consumes the result to release the handshake borrow before inspecting io.
                 let error = result.err().unwrap();
-                if io.awaiting_first_byte() && crate::tcp::idle_end(&error) {
+                if io.awaiting_first_byte() && crate::net::failure::idle_end(&error) {
                     return Ok(());
                 }
                 return Err(error);
@@ -284,7 +285,7 @@ pub(crate) async fn handle(
             std::io::ErrorKind::UnexpectedEof,
             "Incomplete HTTP/2 frame or header block",
         )),
-        (Err(error), false) if tasks.is_empty() && crate::tcp::idle_end(&error) => Ok(()),
+        (Err(error), false) if tasks.is_empty() && crate::net::failure::idle_end(&error) => Ok(()),
         (result, _) => result,
     };
     tasks.abort_all();

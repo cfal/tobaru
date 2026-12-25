@@ -7,9 +7,10 @@ use super::header_map::HeaderMap;
 use super::http_parser::ParsedHttpData;
 use super::line_reader::LineReader;
 use super::{string_util, CachedTarget, Outcome, Request, Session};
+use crate::backend::setup_target_stream;
+use crate::http::target::TargetHttpActionData;
 use crate::net::stream::AsyncStream;
 use crate::net::transport_is_idle;
-use crate::tcp::{setup_target_stream, TargetHttpActionData};
 
 #[derive(PartialEq, Eq)]
 struct Upgrade {

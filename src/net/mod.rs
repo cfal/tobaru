@@ -3,6 +3,7 @@
 pub(crate) mod copy;
 pub(crate) mod counter;
 pub(crate) mod destinations;
+pub(crate) mod failure;
 pub(crate) mod socket;
 pub(crate) mod stream;
 

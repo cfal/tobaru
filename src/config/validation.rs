@@ -408,36 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn directory_typed_configs_reserve_content_type_for_response_id() {
-        for name in [
-            "content-type",
-            "Content-Type",
-            "CONTENT-TYPE",
-            "x-request-id",
-        ] {
-            for content in [Some("Not Found"), Some(""), None] {
-                let config =
-                    HttpPathAction::ServeDirectory(super::super::HttpServeDirectoryConfig {
-                        path: ".".into(),
-                        not_found_content: content.map(str::to_owned),
-                        response_headers: Default::default(),
-                        response_id_header_name: Some(name.into()),
-                    });
-                let result = crate::tcp::TargetHttpActionData::try_from(config);
-                if name.eq_ignore_ascii_case("content-type") {
-                    assert!(result
-                        .err()
-                        .expect("content-type id header rejected")
-                        .to_string()
-                        .contains("managed by the server"));
-                } else {
-                    assert!(result.is_ok(), "{name}, {content:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn passthrough_rejects_http_actions_before_accepting_connections() {
         let tls: super::super::ServerTlsConfig =
             serde_json::from_value(json!({"mode":"passthrough"})).unwrap();

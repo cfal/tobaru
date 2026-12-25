@@ -1,7 +1,9 @@
 use super::*;
+use crate::config::NoneOrOne;
 use crate::test_util::pair;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 

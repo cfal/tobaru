@@ -226,7 +226,7 @@ mod tests {
     }
     use super::*;
     use crate::config::HttpPathAction;
-    use crate::tcp::TargetHttpActionData;
+    use crate::http::target::TargetHttpActionData;
 
     #[test]
     fn repeated_fields_keep_order_and_patches_replace_case_insensitively() {

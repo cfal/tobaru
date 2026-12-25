@@ -969,13 +969,14 @@ async fn stalled_origin_tls_uses_the_remaining_tunnel_setup_budget() {
         "client_tls": {"verify": false, "sni_hostname": "localhost"}
     }))
     .unwrap();
-    let mut target = crate::tcp::TargetLocationData::try_from(location).unwrap();
+    let mut target = crate::backend::TargetLocationData::try_from(location).unwrap();
     target.tunnel = Some(super::super::Binding {
         peer: peer.clone(),
         service: "web".into(),
     });
     let mut setup = tokio::spawn(async move {
-        crate::tcp::setup_target_stream(&"127.0.0.1:1".parse().unwrap(), &target, true, None).await
+        crate::backend::setup_target_stream(&"127.0.0.1:1".parse().unwrap(), &target, true, None)
+            .await
     });
     timeout(Duration::from_secs(2), async {
         while peer.pending.count() == 0 {

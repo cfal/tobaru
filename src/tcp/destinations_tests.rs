@@ -1,12 +1,12 @@
 use super::*;
-use crate::config::{Http2Config, HttpProtocol};
+use crate::config::{Http2Config, HttpProtocol, Location};
 use crate::http::h2::tests::{action, collect, h2_backend, http_target, is_proxy_reset, runtime};
 use crate::test_util::{checked, closed_port, listener, pair, Task};
 use bytes::Bytes;
 use serde_json::json;
 use std::net::Ipv4Addr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::net::{UdpSocket, UnixStream};
 use tokio::task::JoinSet;
 
 const FIRST: u8 = b'A';

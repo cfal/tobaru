@@ -1,7 +1,8 @@
 use super::h2_error;
 use super::io::{SectionLease, Sections, TimedIo};
+use crate::backend::{setup_http_target_stream, TargetLocationData};
 use crate::http::message::{invalid, progress};
-use crate::tcp::{setup_http_target_stream, TargetHttpActionData, TargetLocationData};
+use crate::http::target::TargetHttpActionData;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -188,7 +189,7 @@ impl Clients {
         )
         .await;
         match (result, connecting) {
-            (Err(error), Some(target)) => Err(crate::tcp::BackendFailure::at(target, error)),
+            (Err(error), Some(target)) => Err(crate::backend::BackendFailure::at(target, error)),
             (result, _) => result,
         }
     }

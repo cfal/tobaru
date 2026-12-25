@@ -1,30 +1,30 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use radix_trie::Trie;
-use rustls::pki_types::ServerName;
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
 
+use crate::backend::{setup_target_stream, BackendFailure, TargetLocationData};
 use crate::config::{
-    parse_fingerprints, AlpnValue, HttpForwardConfig, HttpHeaderPatch, HttpPathAction,
-    HttpProtocol, HttpProtocols, HttpServeMessageConfig, HttpTcpActionConfig, HttpTimeouts,
-    HttpValueMatch, IpMask, IpMaskSelection, Location, NetLocation, NoneOrOne, RawTcpActionConfig,
-    TcpAction, TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
+    parse_fingerprints, AlpnValue, HttpProtocol, HttpProtocols, HttpTcpActionConfig, IpMask,
+    IpMaskSelection, RawTcpActionConfig, TcpAction, TcpKeepaliveConfig, TcpKeepaliveOption,
+    TcpTargetConfig,
 };
 use crate::firewall::{configure_iptables, Protocol};
+use crate::http::target::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
+use crate::net::accept_retry;
 use crate::net::copy::copy_bidirectional;
 use crate::net::counter::Counter;
 use crate::net::destinations::Destinations;
-use crate::net::stream::AsyncStream;
-use crate::net::{accept_retry, resolve_host};
-use crate::tls::files::{read_client_identity, tls_error, tls_pair_error};
-use crate::tls::{create_server_config, get_dummy_server_name, load_certs, load_private_key};
+use crate::net::failure::{idle_end, log_detail, reported, Reported, LOG_DETAIL_LIMIT};
+use crate::net::stream::{AsyncStream, EstablishedStream};
+use crate::tls::files::{tls_error, tls_pair_error};
+use crate::tls::{create_server_config, load_certs, load_private_key};
 
 mod routing;
 use routing::{AlpnMatch, RoutingTable, SelectedTarget};
@@ -43,111 +43,6 @@ mod security_tests;
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct TargetLocationData {
-    pub location: Location,
-    pub tls_connector: Option<(tokio_rustls::TlsConnector, ServerName<'static>)>,
-    pub tunnel: Option<crate::tunnel::Binding>,
-}
-
-impl TargetLocationData {
-    fn prepare(
-        location: TcpTargetLocation,
-        tunnels: &crate::tunnel::Registry,
-    ) -> std::io::Result<Self> {
-        let mut target = Self::try_from(location)?;
-        target.bind(tunnels)?;
-        Ok(target)
-    }
-
-    fn bind(&mut self, tunnels: &crate::tunnel::Registry) -> std::io::Result<()> {
-        if let Location::Tunnel(reference) = &self.location {
-            self.tunnel = Some(tunnels.bind(reference)?);
-        }
-        Ok(())
-    }
-    fn for_http(
-        location: TcpTargetLocation,
-        protocol: crate::config::HttpProtocol,
-    ) -> std::io::Result<Self> {
-        let mut target = Self::try_from(location)?;
-        if protocol == crate::config::HttpProtocol::Http2 {
-            if let Some((connector, _)) = &mut target.tls_connector {
-                let mut config = connector.config().as_ref().clone();
-                if !config.alpn_protocols.is_empty() && config.alpn_protocols != [b"h2".to_vec()] {
-                    return Err(std::io::Error::other(
-                        "HTTP/2 backend requires ALPN h2 only",
-                    ));
-                }
-                config.alpn_protocols = vec![b"h2".to_vec()];
-                *connector = Arc::new(config).into();
-            }
-        }
-        Ok(target)
-    }
-}
-
-pub struct EstablishedStream {
-    pub io: Box<dyn AsyncStream>,
-    pub negotiated_alpn: Option<Vec<u8>>,
-}
-
-impl TryFrom<TcpTargetLocation> for TargetLocationData {
-    type Error = std::io::Error;
-
-    fn try_from(tcp_target_location: TcpTargetLocation) -> std::io::Result<Self> {
-        let (location, client_tls) = tcp_target_location.into_components();
-
-        let client_cert = if client_tls.has_client_cert() {
-            Some(read_client_identity(
-                client_tls.cert().unwrap(),
-                client_tls.key().unwrap(),
-            )?)
-        } else {
-            None
-        };
-
-        // Extract and convert ALPN protocols to bytes
-        let alpn_protocols: Vec<Vec<u8>> = client_tls
-            .alpn_protocols()
-            .clone()
-            .into_vec()
-            .into_iter()
-            .map(|s| s.into_bytes())
-            .collect();
-
-        let server_fingerprints: Vec<String> = client_tls.server_fingerprints().clone().into_vec();
-        parse_fingerprints("client_tls.server_fingerprints", &server_fingerprints)?;
-
-        // Determine if SNI should be enabled
-        // Only disable SNI when explicitly set to None (via YAML null)
-        let enable_sni = !matches!(client_tls.sni_hostname(), NoneOrOne::None);
-
-        Ok(Self {
-            tunnel: None,
-            tls_connector: if client_tls.is_enabled() {
-                Some((
-                    crate::tls::create_client_config_with_cert(
-                        client_tls.should_verify(),
-                        client_cert,
-                        alpn_protocols,
-                        enable_sni,
-                        server_fingerprints,
-                    )
-                    .map_err(|e| match (client_tls.cert(), client_tls.key()) {
-                        (Some(cert), Some(key)) => tls_pair_error("client_tls", cert, key)(e),
-                        _ => e,
-                    })?
-                    .into(),
-                    backend_server_name(&location, client_tls.sni_hostname())?,
-                ))
-            } else {
-                None
-            },
-            location,
-        })
-    }
-}
-
 pub struct TargetData {
     pub tcp_nodelay: bool,
     pub tcp_keepalive: Option<TcpKeepaliveConfig>,
@@ -159,122 +54,6 @@ pub enum TargetActionData {
         location_data: Destinations<TargetLocationData>,
     },
     Http(Box<HttpTargetData>),
-}
-
-pub struct HttpTargetData {
-    pub http_protocols: HttpProtocols,
-    pub http2: crate::config::Http2Config,
-    pub h2_admission: crate::http::h2::Admission,
-    pub path_configs: Trie<String, Vec<TargetHttpPathData>>,
-    pub default_http_action: TargetHttpActionData,
-    pub http_timeouts: HttpTimeouts,
-}
-
-pub struct TargetHttpPathData {
-    pub required_request_headers: HashMap<String, HttpValueMatch>,
-    pub http_action: TargetHttpActionData,
-}
-
-// TODO: preprocess some of these fields, eg status_code/status_message/content into a single
-// prepared response.
-pub enum TargetHttpActionData {
-    CloseConnection,
-    ServeMessage {
-        status_code: u16,
-        status_message: Option<String>,
-        content: String,
-        response_headers: HashMap<String, String>,
-        response_id_header_name: Option<String>,
-    },
-    ServeDirectory {
-        path: String,
-        not_found_content: Option<String>,
-        response_headers: HashMap<String, String>,
-        response_id_header_name: Option<String>,
-    },
-    Forward {
-        id: usize,
-        upstream_protocol: crate::config::HttpProtocol,
-        location_data: Destinations<TargetLocationData>,
-        // replacement paths are best effort - it's entirely possible that absolute paths are specified
-        // in the returned content and it would break.
-        replacement_path: Option<String>,
-        request_header_patch: Option<Box<HttpHeaderPatch>>,
-        response_header_patch: Option<Box<HttpHeaderPatch>>,
-        request_id_header_name: Option<String>,
-        response_id_header_name: Option<String>,
-    },
-}
-
-impl TargetHttpActionData {
-    fn prepare(action: HttpPathAction, tunnels: &crate::tunnel::Registry) -> std::io::Result<Self> {
-        let mut prepared = Self::try_from(action)?;
-        if let Self::Forward { location_data, .. } = &mut prepared {
-            for location in location_data {
-                location.bind(tunnels)?;
-            }
-        }
-        Ok(prepared)
-    }
-}
-
-impl TryFrom<HttpPathAction> for TargetHttpActionData {
-    type Error = std::io::Error;
-
-    fn try_from(http_path_action: HttpPathAction) -> std::io::Result<Self> {
-        Ok(match http_path_action {
-            HttpPathAction::CloseConnection => TargetHttpActionData::CloseConnection,
-            HttpPathAction::ServeMessage(HttpServeMessageConfig {
-                status_code,
-                status_message,
-                content,
-                response_headers,
-                response_id_header_name,
-            }) => TargetHttpActionData::ServeMessage {
-                status_code,
-                status_message,
-                content,
-                response_headers,
-                response_id_header_name,
-            },
-            HttpPathAction::ServeDirectory(config) => {
-                config
-                    .validate_response_id_header()
-                    .map_err(std::io::Error::other)?;
-                TargetHttpActionData::ServeDirectory {
-                    path: config.path,
-                    not_found_content: config.not_found_content,
-                    response_headers: config.response_headers,
-                    response_id_header_name: config.response_id_header_name,
-                }
-            }
-            HttpPathAction::Forward(HttpForwardConfig {
-                upstream_protocol,
-                locations,
-                replacement_path,
-                request_header_patch,
-                response_header_patch,
-                request_id_header_name,
-                response_id_header_name,
-            }) => TargetHttpActionData::Forward {
-                id: {
-                    static NEXT_ACTION: AtomicUsize = AtomicUsize::new(0);
-                    NEXT_ACTION.fetch_add(1, Ordering::Relaxed)
-                },
-                upstream_protocol,
-                location_data: locations
-                    .into_iter()
-                    .map(|location| TargetLocationData::for_http(location, upstream_protocol))
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .and_then(Destinations::new)?,
-                replacement_path,
-                request_header_patch,
-                response_header_patch,
-                request_id_header_name,
-                response_id_header_name,
-            },
-        })
-    }
 }
 
 enum TlsMode {
@@ -1045,205 +824,11 @@ async fn run_stream_action_with_protocol(
     }
 }
 
-fn backend_server_name(
-    location: &Location,
-    sni_hostname: &NoneOrOne<String>,
-) -> std::io::Result<ServerName<'static>> {
-    let name = match (sni_hostname, location) {
-        (NoneOrOne::One(name), _) => name,
-        (_, Location::Address(addr)) => &addr.address,
-        (_, Location::Path(_)) => return Ok(get_dummy_server_name()),
-        (_, Location::Tunnel(_)) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Tunnel origin TLS requires an explicit valid sni_hostname",
-            ));
-        }
-    };
-    ServerName::try_from(name.clone()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "Invalid backend TLS server name \"{}\" for \"{}\"; configure a valid sni_hostname",
-                name.escape_default(),
-                location.to_string().escape_default()
-            ),
-        )
-    })
-}
-
-/// Wraps a stream with a TLS connector if present.
-async fn maybe_wrap_tls<S: AsyncStream + 'static>(
-    stream: S,
-    target_location: &TargetLocationData,
-) -> std::io::Result<EstablishedStream> {
-    if let Some((connector, server_name)) = &target_location.tls_connector {
-        let tls_stream = connector
-            .connect_with(server_name.clone(), stream, |server_conn| {
-                server_conn.set_buffer_limit(Some(32768));
-            })
-            .await?;
-        let negotiated_alpn = tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-        Ok(EstablishedStream {
-            io: Box::new(tls_stream),
-            negotiated_alpn,
-        })
-    } else {
-        Ok(EstablishedStream {
-            io: Box::new(stream),
-            negotiated_alpn: None,
-        })
-    }
-}
-
-pub(crate) fn idle_end(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::BrokenPipe
-    )
-}
-
-const LOG_DETAIL_LIMIT: usize = 200;
-
-pub(crate) fn log_detail(value: impl std::fmt::Display) -> String {
-    value
-        .to_string()
-        .escape_debug()
-        .take(LOG_DETAIL_LIMIT)
-        .collect()
-}
-
-#[derive(Debug)]
-pub(crate) struct BackendFailure {
-    location: String,
-    cause: io::Error,
-}
-
-impl BackendFailure {
-    pub(crate) fn at(target: &TargetLocationData, cause: io::Error) -> io::Error {
-        io::Error::new(
-            cause.kind(),
-            Self {
-                location: target.location.to_string(),
-                cause,
-            },
-        )
-    }
-
-    pub(crate) fn get(error: &io::Error) -> Option<&Self> {
-        error.get_ref()?.downcast_ref()
-    }
-}
-
-impl std::fmt::Display for BackendFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cannot reach {}: ", self.location.escape_debug())?;
-        f.write_str(&log_detail(&self.cause))
-    }
-}
-
-impl std::error::Error for BackendFailure {}
-
-// Preserves the result for callers without logging an already reported request again.
-#[derive(Debug)]
-struct Reported(io::Error);
-
-impl std::fmt::Display for Reported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl std::error::Error for Reported {}
-
-pub(crate) fn reported(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), Reported(error))
-}
-
-pub async fn setup_target_stream(
-    addr: &std::net::SocketAddr,
-    target_location: &TargetLocationData,
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
-) -> std::io::Result<Box<dyn AsyncStream>> {
-    Ok(
-        setup_http_target_stream(addr, target_location, tcp_nodelay, tcp_keepalive)
-            .await
-            .map_err(|error| BackendFailure::at(target_location, error))?
-            .io,
-    )
-}
-
-pub async fn setup_http_target_stream(
-    addr: &std::net::SocketAddr,
-    target_location: &TargetLocationData,
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
-) -> std::io::Result<EstablishedStream> {
-    match target_location.location {
-        Location::Tunnel(_) => {
-            let binding = target_location
-                .tunnel
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("Unprepared tunnel destination"))?;
-            let deadline = tokio::time::Instant::now() + binding.setup_timeout();
-            tokio::time::timeout_at(deadline, async {
-                let stream = binding.open(deadline).await?;
-                maybe_wrap_tls(stream, target_location).await
-            })
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Reverse tunnel backend setup timed out",
-                )
-            })?
-        }
-        Location::Address(NetLocation { ref address, port }) => {
-            let target_addr = resolve_host((address.as_str(), port)).await?;
-            let tcp_stream = TcpStream::connect(target_addr).await?;
-            if tcp_nodelay {
-                if let Err(e) = tcp_stream.set_nodelay(true) {
-                    error!("Failed to set tcp_nodelay on target stream: {}", e);
-                }
-            }
-            if let Some(keepalive_config) = tcp_keepalive {
-                if let Err(e) = crate::net::socket::set_tcp_keepalive(
-                    &tcp_stream,
-                    Duration::from_secs(keepalive_config.idle_secs),
-                    Duration::from_secs(keepalive_config.interval_secs),
-                ) {
-                    error!("Failed to set tcp_keepalive on target stream: {}", e);
-                }
-            }
-            debug!(
-                "Connected to remote: {} using local addr {:?}",
-                addr,
-                tcp_stream.local_addr()
-            );
-
-            maybe_wrap_tls(tcp_stream, target_location).await
-        }
-        Location::Path(ref path_buf) => {
-            let unix_stream = UnixStream::connect(path_buf.as_path()).await?;
-            debug!(
-                "Connected to unix domain socket: {} using local addr {:?}",
-                path_buf.as_path().display(),
-                unix_stream.local_addr()
-            );
-
-            maybe_wrap_tls(unix_stream, target_location).await
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::config::TcpTargetLocation;
     use crate::net::counter::Counters;
     use crate::test_util::{identity, pair, Files};
 

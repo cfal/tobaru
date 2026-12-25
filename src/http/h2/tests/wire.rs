@@ -1560,7 +1560,7 @@ async fn unanswered_requests_share_reset_and_goaway() {
                     };
                     http.path_configs.insert(
                         "/".into(),
-                        vec![crate::tcp::TargetHttpPathData {
+                        vec![crate::http::target::TargetHttpPathData {
                             required_request_headers: std::collections::HashMap::from([(
                                 key.into(),
                                 rule,
@@ -1618,7 +1618,7 @@ fn page_target() -> HttpTargetData {
     let mut http = runtime(action(json!("close")), Http2Config::default(), None);
     http.path_configs.insert(
         "/ok".into(),
-        vec![crate::tcp::TargetHttpPathData {
+        vec![crate::http::target::TargetHttpPathData {
             required_request_headers: Default::default(),
             http_action: action(json!({"type":"serve-message","status_code":200,"content":"ok"})),
         }],
@@ -1977,7 +1977,7 @@ async fn connect_timeout(protocol: &str) {
     tokio::time::resume();
     let error = result.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    let failure = crate::tcp::BackendFailure::get(&error).expect("unnamed connection timeout");
+    let failure = crate::backend::BackendFailure::get(&error).expect("unnamed connection timeout");
     assert_eq!(
         failure.to_string(),
         format!("cannot reach {address}: HTTP stream made no progress")

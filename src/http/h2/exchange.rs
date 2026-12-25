@@ -4,7 +4,9 @@ use super::{
     deadline::HeaderDeadline,
     Clients,
 };
+use crate::backend::setup_http_target_stream;
 use crate::config::{Http2Config, HttpProtocol, HttpTimeouts, TcpKeepaliveConfig};
+use crate::http::target::TargetHttpActionData;
 use crate::http::{
     bridge,
     header_map::rewrite_location,
@@ -13,7 +15,6 @@ use crate::http::{
     string_util,
     upload::Upload,
 };
-use crate::tcp::{setup_http_target_stream, TargetHttpActionData};
 use http::{Method, Request, Response};
 use std::future::{poll_fn, Future};
 use std::io;
@@ -41,7 +42,7 @@ impl Context {
         addr: std::net::SocketAddr,
         nodelay: bool,
         keepalive: Option<TcpKeepaliveConfig>,
-        http: &crate::tcp::HttpTargetData,
+        http: &crate::http::target::HttpTargetData,
     ) -> Self {
         Self {
             addr,
@@ -232,13 +233,13 @@ pub(super) async fn forward(
             setup_http_target_stream(&context.addr, location, context.nodelay, context.keepalive),
         )
         .await
-        .map_err(|error| crate::tcp::BackendFailure::at(location, error))?;
+        .map_err(|error| crate::backend::BackendFailure::at(location, error))?;
         if transport
             .negotiated_alpn
             .as_deref()
             .is_some_and(|alpn| alpn != b"http/1.1")
         {
-            return Err(crate::tcp::BackendFailure::at(
+            return Err(crate::backend::BackendFailure::at(
                 location,
                 invalid("H1 backend negotiated another protocol"),
             ));

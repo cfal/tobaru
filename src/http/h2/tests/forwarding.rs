@@ -1,5 +1,5 @@
 use super::*;
-use crate::tcp::TargetHttpPathData;
+use crate::http::target::TargetHttpPathData;
 use std::future::poll_fn;
 use tokio::sync::mpsc;
 

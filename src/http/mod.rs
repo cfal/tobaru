@@ -14,6 +14,7 @@ mod proxy;
 mod routing;
 mod string_util;
 pub(crate) mod syntax;
+pub(crate) mod target;
 mod upload;
 
 #[cfg(test)]
@@ -33,10 +34,10 @@ use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{HttpTimeouts, TcpKeepaliveConfig};
+use crate::http::target::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
 use crate::net::copy::copy_bidirectional;
 use crate::net::stream::{AsyncStream, ResponseStream};
 use crate::net::with_timeout;
-use crate::tcp::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
 use header_map::HeaderMap;
 use routing::find_matching_action;
 
@@ -230,13 +231,13 @@ pub async fn handle_http_stream(
             session.stream.started = false;
             let data = match session.read_request(iteration > 1).await {
                 Ok(data) => data,
-                Err(error) if !session.access.received && crate::tcp::idle_end(&error) => {
+                Err(error) if !session.access.received && crate::net::failure::idle_end(&error) => {
                     log::debug!("[http] {addr} idle connection ended");
                     break;
                 }
                 Err(error) => {
                     session.access.finish(addr, false, Some(&error));
-                    return Err(crate::tcp::reported(error));
+                    return Err(crate::net::failure::reported(error));
                 }
             };
             let result = async {
@@ -252,7 +253,7 @@ pub async fn handle_http_stream(
             session
                 .access
                 .finish(addr, session.stream.started, result.as_ref().err());
-            match result.map_err(crate::tcp::reported)? {
+            match result.map_err(crate::net::failure::reported)? {
                 Outcome::Continue => {}
                 Outcome::Close => break,
                 Outcome::Tunnel(mut target, target_reader) => {

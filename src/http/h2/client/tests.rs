@@ -330,7 +330,7 @@ async fn upstream_h1_reclaims_idle_h2_connection() {
         other.physical_backends = http.h2_admission.physical_backends.clone();
         http.path_configs.insert(
             "/h1".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::TargetHttpPathData {
                 required_request_headers: Default::default(),
                 http_action: action(json!({"type":"forward","location":h1.to_string()})),
             }],

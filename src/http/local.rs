@@ -8,8 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::body::drain_request;
 use super::header_map::HeaderMap;
 use super::{string_util, Outcome, Request, Session};
+use crate::http::target::TargetHttpActionData;
 use crate::net::with_timeout;
-use crate::tcp::TargetHttpActionData;
 
 impl Session<'_> {
     pub(super) async fn serve_message(&mut self, request: Request<'_>) -> io::Result<Outcome> {

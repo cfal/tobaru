@@ -1,5 +1,6 @@
 //! Provides the tobaru library for the program, tests and fuzz targets, with no stable interface.
 
+mod backend;
 pub mod cli;
 mod config;
 mod firewall;
