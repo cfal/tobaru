@@ -176,9 +176,9 @@ function h1ToH2Upload(port, payload, chunked) {
   });
 }
 
-function clearH1Get(port, method = 'GET') {
+function clearH1Get(port, method = 'GET', path = '/') {
   return new Promise((resolve, reject) => {
-    const request = http.request({ hostname: '127.0.0.1', port, method, path: '/', agent: false, signal }, response => {
+    const request = http.request({ hostname: '127.0.0.1', port, method, path, agent: false, signal }, response => {
       const chunks = [];
       response.on('data', chunk => chunks.push(chunk));
       response.on('end', () => resolve(Buffer.concat(chunks).toString()));
@@ -432,6 +432,7 @@ try {
       http2: { max_backend_connections: 1, header_timeout_secs: 1 },
       default_http_action: { type: 'serve-message', status_code: 200, content: 'clear h2' },
       http_paths: {
+        '/scheme/': { http_action: forward },
         '/log-goaway/': { http_action: { type: 'forward', upstream_protocol: 'http2', location: `127.0.0.1:${closingPort}` } },
         '/log-stalled/': { http_action: { type: 'forward', location: `127.0.0.1:${stalledPort}` } },
         '/log-repeat/': { required_request_headers: { 'x-key': 'secret' }, http_action: 'close' },
@@ -489,6 +490,12 @@ try {
   assert.equal(backendConnections, 1);
   assert.equal(pushDisabled, true);
   assert.equal((await get(client, '*', 'OPTIONS', { ':scheme': 'HtTpS' })).body, 'https *');
+  for (const ALPNProtocols of [['http/1.1'], []]) {
+    const result = await h1Get(tlsPort, { method: 'OPTIONS', path: '/scheme/', ALPNProtocols });
+    assert.equal(result.alpn, ALPNProtocols[0] ?? false);
+    assert.equal(result.body, 'https /scheme/');
+  }
+  assert.equal(await clearH1Get(clearPort, 'OPTIONS', '/scheme/'), 'http /scheme/');
   await duplex(client);
   await exactLimitTrailers(client);
   const h1 = await get(client, '/h1/');
@@ -527,6 +534,17 @@ try {
   for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'PRINT']) {
     assert.equal(await clearH1Get(clearPort, method), 'clear h2');
   }
+  async function closeDuringDetection(prefix) {
+    const socket = smoke.track(net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: clearPort, signal }));
+    await once(socket, 'connect', { signal });
+    const address = `${socket.localAddress}:${socket.localPort}`;
+    socket.resume();
+    socket.end(prefix);
+    await once(socket, 'close', { signal });
+    return address;
+  }
+  const clearIdle = await closeDuringDetection('');
+  const partialPrefix = await closeDuringDetection('PR');
   const idle = smoke.track(tlsConnect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: tlsPort, servername: 'localhost', ALPNProtocols: ['h2'], rejectUnauthorized: false, signal }));
   await once(idle, 'secureConnect', { signal });
   const idleClient = `${idle.localAddress}:${idle.localPort}`;
@@ -645,7 +663,11 @@ try {
   }
   assert.match(child.logs, / WARN .* GET \/untrusted\/ \[no answer: cannot reach .*invalid peer certificate: UnknownIssuer/);
   assert.doesNotMatch(child.logs, /secret-query-value|secret-header-value| ERROR /);
-  assert.equal(child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(idleClient)).length, 0, idleClient);
+  const entries = address => child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
+  for (const address of [idleClient, clearIdle]) assert.deepEqual(entries(address), [], address);
+  const partial = entries(partialPrefix);
+  assert.equal(partial.length, 1, partial.join('\n'));
+  assert.match(partial[0], / INFO .*Incomplete HTTP protocol prefix/);
   // The same listener accepts TLS and plaintext; ClientHello read-ahead must replay intact.
   for (const scheme of ['http', 'https']) {
     const automatic = smoke.track(http2.connect(`${scheme}://127.0.0.1:${autoPort}`, { rejectUnauthorized: false, servername: 'localhost' }));
