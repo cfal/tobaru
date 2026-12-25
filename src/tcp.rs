@@ -681,8 +681,7 @@ pub async fn prepare_tcp_server(
                 let result = if let Some(target) = ip_targets.direct_target() {
                     run_stream_action(Box::new(stream), &addr, target, None).await
                 } else {
-                    process_tls_stream(stream, &addr, ip, ip_targets, &routes, CLIENT_HELLO_TIMEOUT)
-                        .await
+                    process_tls_stream(stream, &addr, ip, ip_targets, &routes).await
                 };
                 if let Err(e) = result {
                     if let Some(backend) = BackendFailure::get(&e) {
@@ -888,6 +887,17 @@ async fn run_buffered_fallback(
 }
 
 async fn process_tls_stream(
+    stream: TcpStream,
+    addr: &std::net::SocketAddr,
+    ip: Ipv6Addr,
+    ip_targets: routing::IpTargets,
+    routes: &RoutingTable,
+) -> std::io::Result<()> {
+    process_tls_stream_with_timeout(stream, addr, ip, ip_targets, routes, CLIENT_HELLO_TIMEOUT)
+        .await
+}
+
+async fn process_tls_stream_with_timeout(
     mut stream: TcpStream,
     addr: &std::net::SocketAddr,
     ip: Ipv6Addr,

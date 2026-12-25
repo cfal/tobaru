@@ -122,7 +122,7 @@ export class Smoke {
         if (child.launchError) throw child.launchError;
         if (child.exitCode !== null || child.signalCode !== null) {
           await child.closed;
-          if (startup) throw new StartupError(child);
+          if (startup && !child.ready) throw new StartupError(child);
           throw new Error('Process exited');
         }
         await delay(20, undefined, { signal: this.signal });
@@ -155,6 +155,7 @@ export class Smoke {
     const { transport = 'TCP', ...spawnOptions } = options;
     const child = this.launch(['-t', '1', configPath], spawnOptions);
     await this.waitForListeners(child, listeners, transport);
+    child.ready = true;
     return child;
   }
 

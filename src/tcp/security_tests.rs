@@ -4,6 +4,22 @@ use tokio::io::AsyncWriteExt;
 
 const TEST_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_millis(100);
 
+async fn inspect(
+    server: TcpStream,
+    peer: &SocketAddr,
+    routes: &RoutingTable,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let ip = Ipv6Addr::LOCALHOST;
+    let targets = routes.ip_targets(ip);
+    // Uses the production entry point for the default timeout so the test checks its actual duration.
+    if timeout == CLIENT_HELLO_TIMEOUT {
+        process_tls_stream(server, peer, ip, targets, routes).await
+    } else {
+        process_tls_stream_with_timeout(server, peer, ip, targets, routes, timeout).await
+    }
+}
+
 fn raw_target(address: SocketAddr) -> Arc<TargetData> {
     Arc::new(TargetData {
         tcp_nodelay: true,
@@ -213,16 +229,9 @@ async fn malformed_and_incomplete_tls_cannot_fall_back_to_plaintext_http() {
         let (mut client, server, peer) = pair().await;
         client.write_all(bytes).await.unwrap();
         let start = tokio::time::Instant::now();
-        let error = process_tls_stream(
-            server,
-            &peer,
-            Ipv6Addr::LOCALHOST,
-            routes.ip_targets(Ipv6Addr::LOCALHOST),
-            &routes,
-            client_hello_timeout,
-        )
-        .await
-        .unwrap_err();
+        let error = inspect(server, &peer, &routes, client_hello_timeout)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.kind(),
             if bytes.len() == 1 {
@@ -259,14 +268,7 @@ async fn plaintext_and_server_first_connections_keep_their_raw_fallback() {
             client.write_all(b"G").await.unwrap();
             client.shutdown().await.unwrap();
         }
-        let proxy = process_tls_stream(
-            server,
-            &peer,
-            Ipv6Addr::LOCALHOST,
-            routes.ip_targets(Ipv6Addr::LOCALHOST),
-            &routes,
-            client_hello_timeout,
-        );
+        let proxy = inspect(server, &peer, &routes, client_hello_timeout);
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
             if !server_first {
@@ -309,7 +311,7 @@ async fn check_idle_http_fallback(with_raw: bool) {
     let ip = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
     let ip_targets = routes.ip_targets(ip);
     assert!(ip_targets.direct_target().is_none());
-    let proxy = process_tls_stream(server, &peer, ip, ip_targets, &routes, CLIENT_HELLO_TIMEOUT);
+    let proxy = process_tls_stream(server, &peer, ip, ip_targets, &routes);
     let downstream = async {
         tokio::time::sleep(CLIENT_HELLO_TIMEOUT + Duration::from_millis(1)).await;
         client
@@ -383,7 +385,6 @@ async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and
                 Ipv6Addr::LOCALHOST,
                 routes.ip_targets(Ipv6Addr::LOCALHOST),
                 &routes,
-                CLIENT_HELLO_TIMEOUT,
             );
             let upstream = async {
                 let (mut stream, _) = backend.accept().await.unwrap();
@@ -425,14 +426,7 @@ async fn raw_fallback_replays_malformed_and_timed_out_tls_without_losing_read_ah
             .unwrap();
         let (mut client, server, peer) = pair().await;
         client.write_all(bytes).await.unwrap();
-        let proxy = process_tls_stream(
-            server,
-            &peer,
-            Ipv6Addr::LOCALHOST,
-            routes.ip_targets(Ipv6Addr::LOCALHOST),
-            &routes,
-            client_hello_timeout,
-        );
+        let proxy = inspect(server, &peer, &routes, client_hello_timeout);
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
             let mut received = vec![0; bytes.len()];
@@ -495,7 +489,6 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
-            CLIENT_HELLO_TIMEOUT,
         );
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
@@ -575,7 +568,6 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
                 Ipv6Addr::LOCALHOST,
                 routes.ip_targets(Ipv6Addr::LOCALHOST),
                 &routes,
-                CLIENT_HELLO_TIMEOUT,
             );
             let downstream = async {
                 let connector = tokio_rustls::TlsConnector::from(client_config());
@@ -630,7 +622,6 @@ async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
         Ipv6Addr::LOCALHOST,
         routes.ip_targets(Ipv6Addr::LOCALHOST),
         &routes,
-        CLIENT_HELLO_TIMEOUT,
     )
     .await
     .unwrap_err();
@@ -666,7 +657,6 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
-            CLIENT_HELLO_TIMEOUT,
         ),
     )
     .await
@@ -712,7 +702,6 @@ async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
             Ipv6Addr::LOCALHOST,
             routes.ip_targets(Ipv6Addr::LOCALHOST),
             &routes,
-            CLIENT_HELLO_TIMEOUT,
         );
 
         let upstream = async {

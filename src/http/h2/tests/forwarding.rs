@@ -965,3 +965,32 @@ async fn h2_to_h1_rewrites_and_patches_only_final_heads() {
         assert_eq!(values(&request, "x-request-id"), [response_id]);
     }).await;
 }
+
+#[tokio::test]
+async fn configured_header_limit_applies_to_h1_backend_heads() {
+    checked(async {
+        let config = serde_json::from_value(json!({"max_header_list_size":1024})).unwrap();
+        for (size, accepted) in [(1024, true), (1025, false)] {
+            let (listener, addr) = backend().await;
+            // Counts the line plus 32. Later checks miss this field because it is stripped.
+            let field = format!("keep-alive: {}", "a".repeat(size - 32 - 12));
+            let mut server = Task(tokio::spawn(async move {
+                let (mut io, _) = listener.accept().await.unwrap();
+                head(&mut io).await;
+                let response = format!("HTTP/1.1 200 OK\r\n{field}\r\n\r\n");
+                io.write_all(response.as_bytes()).await.unwrap();
+            }));
+            let target = action(json!({"type":"forward", "location":addr.to_string()}));
+            let (mut client, _driver, _proxy) =
+                configured_frontend(runtime(target, config, None)).await;
+            let request = Request::builder()
+                .uri("http://example.test/")
+                .body(())
+                .unwrap();
+            let (response, _) = client.send_request(request, true).unwrap();
+            assert_eq!(response.await.is_ok(), accepted, "{size}");
+            (&mut server.0).await.unwrap();
+        }
+    })
+    .await;
+}

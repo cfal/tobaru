@@ -22,6 +22,7 @@ struct Row {
 }
 
 // Forwarding columns are H1→H1, H1→H2, H2→H1, H2→H2. Local columns are H1, H2.
+// `required_key` makes the route need that x-key; other requests get the default answer "miss".
 // Requests target /public/a.txt at example.test. The H1 prefix marks H1-only
 // input fields. The >> separator precedes the next response. A space after
 // the status code belongs to the wire when the reason is empty.
@@ -36,8 +37,8 @@ fn rows(files: &Files) -> Vec<Row> {
             action: json!({
                 "replacement_path": "/internal/",
                 "request_id_header_name": "x-id", "response_id_header_name": "x-id",
-                "request_header_patch": {"remove_headers": ["x-remove"], "overwrite_headers": {"x-old": "new", "x-create": "created"}, "default_headers": {"x-new": "yes", "x-keep": "unused"}},
-                "response_header_patch": {"remove_headers": ["x-drop"], "overwrite_headers": {"x-set": "new", "x-create": "created"}, "default_headers": {"x-added": "yes", "x-keep": "unused"}}
+                "request_header_patch": {"remove_headers": ["x-remove"], "overwrite_headers": {"x-old": "new", "x-create": "created", "x-id": "patched"}, "default_headers": {"x-new": "yes", "x-keep": "unused"}},
+                "response_header_patch": {"remove_headers": ["x-drop"], "overwrite_headers": {"x-set": "new", "x-create": "created", "x-id": "patched"}, "default_headers": {"x-added": "yes", "x-keep": "unused"}}
             }),
             request: "GET | cookie: a=1 | cookie: b=2 | x-old: old | x-remove: gone | x-id: fake | x-keep: original | x-list: 1 | x-list: 2 | H1 connection: x-private, x-secret | H1 x-private: hidden | H1 x-secret: hidden",
             answer: "200 Test | content-length: 2 | set-cookie: a=1 | set-cookie: b=2 | location: /internal/next | x-id: fake | x-keep: original | x-list: 1 | x-list: 2 | x-drop: gone | x-set: old | H1 connection: x-private, x-secret | H1 x-private: hidden | H1 x-secret: hidden | ok",
@@ -54,6 +55,64 @@ fn rows(files: &Files) -> Vec<Row> {
                 "HTTP/1.1 200 OK | connection: keep-alive | location: /public/next | set-cookie: a=1 | set-cookie: b=2 | transfer-encoding: chunked | x-added: yes | x-create: created | x-id: <id> | x-keep: original | x-list: 1 | x-list: 2 | x-set: new | ok | open",
                 "200 | content-length: 2 | location: /public/next | set-cookie: a=1 | set-cookie: b=2 | x-added: yes | x-create: created | x-id: <id> | x-keep: original | x-list: 1 | x-list: 2 | x-set: new | ok",
                 "200 | content-length: 2 | location: /public/next | set-cookie: a=1 | set-cookie: b=2 | x-added: yes | x-create: created | x-id: <id> | x-keep: original | x-list: 1 | x-list: 2 | x-set: new | ok",
+            ],
+        },
+        Row {
+            name: "right routing key",
+            action: json!({"required_key": "right"}),
+            request: "GET | x-key: right",
+            answer: "200 OK | content-length: 2 | ok",
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | host: example.test | x-key: right | open",
+                "GET http://example.test/public/a.txt | host: example.test | x-key: right",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | x-key: right | closed",
+                "GET http://example.test/public/a.txt | host: example.test | x-key: right",
+            ],
+            client: &[
+                "HTTP/1.1 200 OK | content-length: 2 | ok | open",
+                "HTTP/1.1 200 OK | connection: keep-alive | transfer-encoding: chunked | ok | open",
+                "200 | content-length: 2 | ok",
+                "200 | content-length: 2 | ok",
+            ],
+        },
+        Row {
+            name: "wrong routing key",
+            action: json!({"required_key": "right", "type": "close"}),
+            request: "GET | x-key: wrong",
+            answer: "",
+            backend: &[],
+            client: &[
+                "HTTP/1.1 200 Fine | connection: close | transfer-encoding: chunked | miss | closed",
+                "200 | content-length: 4 | miss",
+            ],
+        },
+        Row {
+            name: "missing routing key",
+            action: json!({"required_key": "right", "type": "close"}),
+            request: "GET",
+            answer: "",
+            backend: &[],
+            client: &[
+                "HTTP/1.1 200 Fine | connection: close | transfer-encoding: chunked | miss | closed",
+                "200 | content-length: 4 | miss",
+            ],
+        },
+        Row {
+            name: "Redirect with query and fragment",
+            action: json!({"replacement_path": "/internal/"}),
+            request: "GET",
+            answer: "302 Found | content-length: 2 | location: /internal/next?q=1#part | ok",
+            backend: &[
+                "GET /internal/a.txt HTTP/1.1 | host: example.test | open",
+                "GET http://example.test/internal/a.txt | host: example.test",
+                "GET /internal/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/internal/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 302 Found | content-length: 2 | location: /public/next?q=1#part | ok | open",
+                "HTTP/1.1 302 Found | connection: keep-alive | location: /public/next?q=1#part | transfer-encoding: chunked | ok | open",
+                "302 | content-length: 2 | location: /public/next?q=1#part | ok",
+                "302 | content-length: 2 | location: /public/next?q=1#part | ok",
             ],
         },
         Row {
@@ -939,7 +998,7 @@ fn check_id(
     }
 }
 
-async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) {
+async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) -> Option<String> {
     let (observed, mut requests) = mpsc::unbounded_channel();
     let mut config = row.action.clone();
     let mut server = None;
@@ -953,11 +1012,21 @@ async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) {
         config["location"] = json!(address.to_string());
         config["upstream_protocol"] = json!(if upstream_h2 { "http2" } else { "http1" });
     }
-    let mut http = runtime(action(json!({"type":"close"})), Default::default(), None);
+    let mut required_request_headers = std::collections::HashMap::new();
+    let default = if let Some(key) = config.as_object_mut().unwrap().remove("required_key") {
+        required_request_headers.insert(
+            "x-key".into(),
+            crate::config::HttpValueMatch::Single(key.as_str().unwrap().into()),
+        );
+        json!({"type":"serve-message", "status_code":200, "status_message":"Fine", "content":"miss"})
+    } else {
+        json!({"type":"close"})
+    };
+    let mut http = runtime(action(default), Default::default(), None);
     http.path_configs.insert(
         "/public/".into(),
         vec![TargetHttpPathData {
-            required_request_headers: Default::default(),
+            required_request_headers,
             http_action: action(config),
         }],
     );
@@ -1048,6 +1117,7 @@ async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) {
         }
         assert_eq!(client, row.client[index], "client");
     }
+    prefix
 }
 
 #[tokio::test]
@@ -1069,11 +1139,17 @@ async fn parity() {
         };
         for (index, &(client_h2, upstream_h2, label)) in combinations.iter().enumerate() {
             let test = row.clone();
-            if let Err(error) =
-                tokio::spawn(
-                    async move { checked(run(&test, index, client_h2, upstream_h2)).await },
-                )
+            if let Err(error) = tokio::spawn(async move {
+                checked(async {
+                    let prefix = run(&test, index, client_h2, upstream_h2).await;
+                    if !client_h2 && prefix.is_some() {
+                        let next = run(&test, index, client_h2, upstream_h2).await;
+                        assert_ne!(prefix, next, "H1 connections shared an ID prefix");
+                    }
+                })
                 .await
+            })
+            .await
             {
                 failures.push(format!(
                     "{} ({label}), expected backend {:?}, client {:?}, received {error}",

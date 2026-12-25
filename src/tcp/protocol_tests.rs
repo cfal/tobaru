@@ -34,15 +34,7 @@ async fn optional_tls_hands_off_after_four_plaintext_bytes() {
                 .insert_non_tls(&[IpMask::all()], target(HttpProtocols::BOTH))
                 .unwrap();
             let ip = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-            process_tls_stream(
-                server,
-                &peer,
-                ip,
-                routes.ip_targets(ip),
-                &routes,
-                CLIENT_HELLO_TIMEOUT,
-            )
-            .await
+            process_tls_stream(server, &peer, ip, routes.ip_targets(ip), &routes).await
         });
         for byte in b"PRI " {
             client.write_all(&[*byte]).await.unwrap();

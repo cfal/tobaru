@@ -98,6 +98,26 @@ function request(port, method, path, body) {
 }
 
 try {
+  const fake = join(directory, 'fake-proxy');
+  writeFileSync(fake, `#!/bin/sh
+if [ "$3" = reload ]; then
+  printf 'Listening (TCP): localhost\\n'
+  read -r command
+fi
+printf 'Listener localhost failed: Address already in use\\n' >&2
+exit 1
+`, { mode: 0o700 });
+  console.log('Checking the startup retry with a fake proxy:');
+  await assert.rejects(smoke.start('startup', 1, { command: fake }), error =>
+    startupRetry(error, true) && !startupRetry(error, false));
+
+  const started = await smoke.start('reload', 1, { command: fake, stdio: 'pipe' });
+  started.stdin.end('reload\n');
+  await assert.rejects(smoke.waitForListeners(started, 2), error =>
+    /^Waiting for/.test(error.message) && !/during startup/.test(error.message)
+    && /Address already in use/.test(error.message) && !startupRetry(error, true));
+  assert.equal(started.exitCode, 1);
+
   const backendPort = await smoke.listen(backend);
   const port = await smoke.reservePort();
   const config = [{ address: `0.0.0.0:${port}`, transport: 'tcp', target: {
