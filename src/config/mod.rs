@@ -37,7 +37,8 @@ pub use server::{
 pub use shortcut::static_http_server;
 pub use sni_value::SniValue;
 pub(crate) use tls::parse_fingerprints;
-pub use tls::{process_fingerprints, ClientTlsConfig, ServerTlsConfig};
+use tls::ClientTlsConfig;
+pub use tls::{process_fingerprints, ServerTlsConfig};
 
 fn default_true() -> bool {
     true
