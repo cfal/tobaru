@@ -9,16 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 
-mod forwarding;
+pub(crate) mod forwarding;
 mod timeouts;
 mod wire;
 
-fn action(value: Value) -> TargetHttpActionData {
+pub(crate) fn action(value: Value) -> TargetHttpActionData {
     let config: HttpPathAction = serde_json::from_value(value).unwrap();
     config.try_into().unwrap()
 }
 
-fn runtime(
+pub(crate) fn runtime(
     action: TargetHttpActionData,
     config: Http2Config,
     reload: Option<watch::Receiver<()>>,
@@ -43,7 +43,7 @@ async fn frontend(
     configured_frontend(runtime(action, Http2Config::default(), None)).await
 }
 
-async fn configured_frontend(
+pub(crate) async fn configured_frontend(
     http: HttpTargetData,
 ) -> (
     h2::client::SendRequest<Bytes>,
@@ -75,7 +75,7 @@ async fn configured_frontend(
     (send, driver, server)
 }
 
-async fn collect(body: h2::RecvStream) -> (Vec<u8>, HeaderMap) {
+pub(crate) async fn collect(body: h2::RecvStream) -> (Vec<u8>, HeaderMap) {
     let mut source = body::H2Body::new(body);
     let mut data = Vec::new();
     let mut trailers = HeaderMap::new();
@@ -100,7 +100,9 @@ async fn head(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     data
 }
 
-async fn h2_backend<F, Fut>(handler: F) -> (std::net::SocketAddr, Arc<AtomicUsize>, Task<()>)
+pub(crate) async fn h2_backend<F, Fut>(
+    handler: F,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>, Task<()>)
 where
     F: Fn(Request<h2::RecvStream>, h2::server::SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
