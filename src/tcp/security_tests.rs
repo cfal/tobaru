@@ -20,17 +20,17 @@ async fn inspect(
     }
 }
 
-fn raw_target(address: SocketAddr) -> Arc<TargetData> {
+pub(super) fn raw_target(address: SocketAddr) -> Arc<TargetData> {
     Arc::new(TargetData {
         tcp_nodelay: true,
         tcp_keepalive: None,
         action_data: TargetActionData::Raw {
-            location_data: vec![TargetLocationData {
+            location_data: Destinations::new(vec![TargetLocationData {
                 location: Location::Address(address.to_string().parse().unwrap()),
                 tls_connector: None,
                 tunnel: None,
-            }],
-            next_address_index: AtomicUsize::new(0),
+            }])
+            .unwrap(),
         },
     })
 }
@@ -158,7 +158,7 @@ async fn h2_backend_verifies_the_prepared_name_even_without_wire_sni() {
     }
 }
 
-fn tls_target(address: SocketAddr) -> TlsTargetData {
+pub(super) fn tls_target(address: SocketAddr) -> TlsTargetData {
     let mut ip_lookup_table = IpLookupTable::new();
     ip_lookup_table.insert(Ipv6Addr::UNSPECIFIED, 0, true);
     TlsTargetData {
@@ -512,7 +512,7 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
     .unwrap();
 }
 
-fn client_config() -> Arc<rustls::ClientConfig> {
+pub(super) fn client_config() -> Arc<rustls::ClientConfig> {
     crate::rustls_util::create_client_config_with_cert(
         false,
         None,

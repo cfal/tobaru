@@ -2,7 +2,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::IpLookupTable;
@@ -15,6 +14,7 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::{interval_at, Duration, Instant};
 
 use crate::config::{IpMask, IpMaskSelection, NetLocation, UdpTargetConfig};
+use crate::destinations::Destinations;
 use crate::iptables_util::{configure_iptables, Protocol};
 use crate::tokio_util::resolve_host;
 
@@ -33,8 +33,7 @@ const DEFAULT_ASSOCIATION_TIMEOUT_SECS: u32 = 200;
 type EndedQueue = VecDeque<(Instant, SocketAddr, Id)>;
 
 struct UdpTargetData {
-    addresses: Vec<NetLocation>,
-    next_address_index: AtomicUsize,
+    addresses: Destinations<NetLocation>,
     association_timeout_secs: u32,
     queue_capacity: NonZeroU16,
 }
@@ -76,8 +75,7 @@ pub fn prepare_udp_server(
         }
 
         let target_data = Arc::new(UdpTargetData {
-            addresses: addresses.into_vec(),
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(addresses.into_vec())?,
             association_timeout_secs,
             queue_capacity,
         });
@@ -237,11 +235,7 @@ fn forward_packet(
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(_) if at_capacity => return Ok(()),
         Entry::Vacant(entry) => {
-            // fetch_add wraps around on overflow.
-            let index = target_data
-                .next_address_index
-                .fetch_add(1, Ordering::Relaxed);
-            let target_address = &target_data.addresses[index % target_data.addresses.len()];
+            let target_address = target_data.addresses.next();
             debug!("Creating new association: {} -> {}", addr, target_address);
             entry.insert(Association::new(
                 addr,
@@ -487,18 +481,98 @@ async fn forward_on_socket(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::tcp::destinations_tests::{Site, Step};
     use crate::test_util::Task;
     use std::net::{Ipv4Addr, Shutdown};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::Interest;
+
+    /// Runs the destination scenarios of `tcp::destinations_tests` through `forward_packet`.
+    pub(crate) async fn destinations(
+        sites: [Site; 2],
+        max_associations: Option<NonZeroUsize>,
+        steps: &'static [Step],
+    ) {
+        let server = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        // A closed UDP port keeps its association, so an unreachable destination
+        // is a name that fails to resolve.
+        let addresses: Vec<NetLocation> = sites
+            .iter()
+            .map(|site| {
+                if site.reachable {
+                    site.address.to_string().parse().unwrap()
+                } else {
+                    failing_name_location(0)
+                }
+            })
+            .collect();
+        let target = UdpTargetData {
+            addresses: Destinations::new(addresses).unwrap(),
+            association_timeout_secs: 60,
+            queue_capacity: NonZeroU16::new(8).unwrap(),
+        };
+        let mut associations = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let mut clients: Vec<UdpSocket> = Vec::new();
+        for &step in steps {
+            while clients.len() <= step.client() {
+                clients.push(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            }
+            let socket = &clients[step.client()];
+            let address = socket.local_addr().unwrap();
+            if let Step::Closed(_) = step {
+                // Idle cleanup removes the association the same way.
+                associations.remove(&address);
+                continue;
+            }
+            forward_packet(
+                &mut associations,
+                max_associations,
+                address,
+                &server,
+                &target,
+                b"ping",
+                &mut tasks,
+            )
+            .unwrap();
+            let mut byte = [0];
+            let outcome = if !associations.contains_key(&address) {
+                Step::Refused(step.client())
+            } else {
+                tokio::select! {
+                    received = socket.recv_from(&mut byte) => {
+                        received.unwrap();
+                        Step::Hit(step.client(), byte[0])
+                    }
+                    ended = async {
+                        loop {
+                            match tasks.join_next().await {
+                                Some(Ok(client)) => break client,
+                                // The task of an association that was removed.
+                                Some(Err(error)) => assert!(error.is_cancelled(), "{error}"),
+                                None => std::future::pending().await,
+                            }
+                        }
+                    } => {
+                        assert_eq!(ended, address);
+                        Step::Unreachable(step.client())
+                    }
+                }
+            };
+            assert_eq!(outcome, step);
+        }
+        drop(associations);
+        tasks.shutdown().await;
+    }
 
     #[tokio::test]
     async fn configured_packet_budget_bounds_bursts_before_tasks_can_drain() {
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: vec!["127.0.0.1:9".parse::<NetLocation>().unwrap()],
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(vec!["127.0.0.1:9".parse::<NetLocation>().unwrap()])
+                .unwrap(),
             association_timeout_secs: 200,
             queue_capacity: NonZeroU16::new(8).unwrap(),
         };
@@ -750,11 +824,11 @@ mod tests {
                 let server_socket =
                     Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
                 let target = UdpTargetData {
-                    addresses: vec![
+                    addresses: Destinations::new(vec![
                         failing_name_location(backend_port),
                         net_location(backend_port),
-                    ],
-                    next_address_index: AtomicUsize::new(0),
+                    ])
+                    .unwrap(),
                     association_timeout_secs: 60,
                     queue_capacity: NonZeroU16::new(8).unwrap(),
                 };
@@ -1133,12 +1207,13 @@ mod tests {
         let backend = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let server = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let target = UdpTargetData {
-            addresses: vec![
-                format!("127.0.0.1:{}", backend.local_addr().unwrap().port())
-                    .parse()
-                    .unwrap(),
-            ],
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(vec![format!(
+                "127.0.0.1:{}",
+                backend.local_addr().unwrap().port()
+            )
+            .parse()
+            .unwrap()])
+            .unwrap(),
             association_timeout_secs: 5,
             queue_capacity: NonZeroU16::new(8).unwrap(),
         };
@@ -1335,8 +1410,7 @@ mod tests {
         let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server_address = server_socket.local_addr().unwrap();
         let target_data = Arc::new(UdpTargetData {
-            addresses,
-            next_address_index: AtomicUsize::new(0),
+            addresses: Destinations::new(addresses).unwrap(),
             association_timeout_secs: 60,
             queue_capacity: NonZeroU16::new(64).unwrap(),
         });

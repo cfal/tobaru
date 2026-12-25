@@ -4,6 +4,8 @@ mod async_stream;
 mod cli;
 mod config;
 mod copy_bidirectional;
+mod counter;
+mod destinations;
 mod domain_trie;
 mod hostname_util;
 mod http;

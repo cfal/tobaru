@@ -4,14 +4,7 @@ use crate::test_util::identity;
 use crate::tls_parser::ParsedClientHello;
 
 fn raw_target() -> Arc<TargetData> {
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Raw {
-            location_data: vec![],
-            next_address_index: AtomicUsize::new(0),
-        },
-    })
+    security_tests::raw_target("127.0.0.1:9".parse().unwrap())
 }
 
 fn masks(values: &[&str]) -> Vec<IpMask> {

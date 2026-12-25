@@ -158,7 +158,6 @@ pub(super) async fn forward(
     let TargetHttpActionData::Forward {
         upstream_protocol,
         location_data,
-        next_address_index,
         ..
     } = plan.action
     else {
@@ -226,25 +225,21 @@ pub(super) async fn forward(
             .clients
             .acquire_h1(&context.physical_backends)
             .ok_or_else(|| io::Error::other("max_backend_connections reached"))?;
-        let index = next_address_index.fetch_add(1, Ordering::Relaxed) % location_data.len();
+        // The permit comes first: a refused request must not move on to the next destination.
+        let location = location_data.next();
         let transport = progress(
             config.connect_timeout_secs.get(),
-            setup_http_target_stream(
-                &context.addr,
-                &location_data[index],
-                context.nodelay,
-                context.keepalive,
-            ),
+            setup_http_target_stream(&context.addr, location, context.nodelay, context.keepalive),
         )
         .await
-        .map_err(|error| crate::tcp::BackendFailure::at(&location_data[index], error))?;
+        .map_err(|error| crate::tcp::BackendFailure::at(location, error))?;
         if transport
             .negotiated_alpn
             .as_deref()
             .is_some_and(|alpn| alpn != b"http/1.1")
         {
             return Err(crate::tcp::BackendFailure::at(
-                &location_data[index],
+                location,
                 invalid("H1 backend negotiated another protocol"),
             ));
         }

@@ -202,10 +202,7 @@ impl Clients {
         connecting: &mut Option<&'a TargetLocationData>,
     ) -> io::Result<OpenRequest> {
         let TargetHttpActionData::Forward {
-            id,
-            location_data,
-            next_address_index,
-            ..
+            id, location_data, ..
         } = action
         else {
             unreachable!()
@@ -223,9 +220,7 @@ impl Clients {
                     Some(permits) => permits,
                     None => self.acquire(&context.physical_backends)?,
                 };
-                let index =
-                    next_address_index.fetch_add(1, Ordering::Relaxed) % location_data.len();
-                let location = &location_data[index];
+                let location = location_data.next();
                 // The outer deadline can cancel setup before the inner timeout fires.
                 *connecting = Some(location);
                 let connect = async {

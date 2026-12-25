@@ -12,10 +12,11 @@ use tokio::time::{timeout, timeout_at, Duration, Instant};
 use super::control::Pumps;
 use super::dns::Resolver;
 use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{timed_out, unavailable, Counter, Gate, Permit, Stop};
+use super::state::{acquire, timed_out, unavailable, Gate, Stop};
 use super::tls;
 use crate::async_stream::AsyncStream;
 use crate::config::{tunnel::TunnelClientConfig, Location};
+use crate::counter::{Counter, Permit};
 
 type ClientIo = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -212,8 +213,8 @@ impl Client {
     }
 
     fn reserve_data_channel(&self) -> io::Result<(Permit, Permit)> {
-        let socket = self.sockets.acquire(self.config.max_data_connections)?;
-        let job = self.data_setup_jobs.acquire(8)?;
+        let socket = acquire(&self.sockets, self.config.max_data_connections)?;
+        let job = acquire(&self.data_setup_jobs, 8)?;
         Ok((socket, job))
     }
 
@@ -261,10 +262,8 @@ impl Client {
             ));
         }
         let export = self.config.services.get(service).ok_or_else(unavailable)?;
-        let active = self.active.acquire(self.config.max_active_connections)?;
-        let dial = self
-            .local_dials
-            .acquire(self.config.max_concurrent_local_dials)?;
+        let active = acquire(&self.active, self.config.max_active_connections)?;
+        let dial = acquire(&self.local_dials, self.config.max_concurrent_local_dials)?;
         let (location, _) = export.location.clone().into_components();
         let backend: Box<dyn AsyncStream> = match location {
             Location::Address(address) => {

@@ -1,8 +1,6 @@
 use std::io;
-use std::pin::Pin;
-use std::task::Poll;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::body::{forward_body, request_framing, response_framing, write_head, Framing};
 use super::header_map::HeaderMap;
@@ -11,6 +9,7 @@ use super::line_reader::LineReader;
 use super::{string_util, CachedTarget, Outcome, Request, Session};
 use crate::async_stream::AsyncStream;
 use crate::tcp::{setup_target_stream, TargetHttpActionData};
+use crate::tokio_util::transport_is_idle;
 
 #[derive(PartialEq, Eq)]
 struct Upgrade {
@@ -58,23 +57,12 @@ impl<'a> Session<'a> {
             }
         }
         self.close_target().await;
-        let TargetHttpActionData::Forward {
-            location_data,
-            next_address_index,
-            ..
-        } = action
-        else {
+        let TargetHttpActionData::Forward { location_data, .. } = action else {
             unreachable!("forward action required")
-        };
-        let index = if location_data.len() > 1 {
-            next_address_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % location_data.len()
-        } else {
-            0
         };
         let stream = setup_target_stream(
             self.addr,
-            &location_data[index],
+            location_data.next(),
             self.tcp_nodelay,
             self.tcp_keepalive,
         )
@@ -246,20 +234,6 @@ impl<'a> Session<'a> {
             Ok(Outcome::Continue)
         }
     }
-}
-
-async fn transport_is_idle<R: AsyncRead + Unpin>(stream: &mut R) -> bool {
-    // With no outstanding request, ready bytes, EOF, and errors all forbid reuse.
-    std::future::poll_fn(|cx| {
-        let mut byte = [0];
-        let mut buffer = ReadBuf::new(&mut byte);
-        Poll::Ready(
-            Pin::new(&mut *stream)
-                .poll_read(cx, &mut buffer)
-                .is_pending(),
-        )
-    })
-    .await
 }
 
 async fn exchange(

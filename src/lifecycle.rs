@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, Duration};
 
 use crate::config::{ServerConfig, TargetConfigs};
-use crate::{config, iptables_util, tcp, udp, QuickAction};
+use crate::{config, counter::Counters, iptables_util, tcp, udp, QuickAction};
 
 type ServerTask = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
@@ -140,7 +140,7 @@ fn watch_configs(config_paths: &[String]) -> io::Result<(ConfigWatcher, Receiver
 
 async fn prepare_servers(
     configs: Vec<ServerConfig>,
-    admissions: &mut tcp::Admissions,
+    counters: &mut Counters<SocketAddr>,
     tunnels: &crate::tunnel::Registry,
 ) -> io::Result<Vec<PreparedServer>> {
     let mut tasks = Vec::new();
@@ -170,7 +170,7 @@ async fn prepare_servers(
                     tcp_keepalive,
                     targets.into_vec(),
                     tcp_max_connections,
-                    admissions.for_listener(address),
+                    counters.get(address),
                     tunnels,
                 )
                 .await?;
@@ -210,18 +210,18 @@ async fn prepare_servers(
 #[cfg(test)]
 async fn prepare(
     configs: Vec<ServerConfig>,
-    admissions: &mut tcp::Admissions,
+    counters: &mut Counters<SocketAddr>,
 ) -> io::Result<Vec<PreparedServer>> {
-    prepare_servers(configs, admissions, &crate::tunnel::Registry::default()).await
+    prepare_servers(configs, counters, &crate::tunnel::Registry::default()).await
 }
 
 async fn prepare_runtime(
     config: config::RuntimeConfig,
-    admissions: &mut tcp::Admissions,
+    counters: &mut Counters<SocketAddr>,
     store: &mut crate::tunnel::Store,
 ) -> io::Result<(Vec<PreparedServer>, crate::tunnel::Prepared)> {
     let tunnels = store.prepare(&config)?;
-    let servers = prepare_servers(config.servers, admissions, &tunnels.registry).await?;
+    let servers = prepare_servers(config.servers, counters, &tunnels.registry).await?;
     Ok((servers, tunnels))
 }
 
@@ -240,7 +240,7 @@ async fn clear_rules(addresses: &HashSet<SocketAddr>) -> io::Result<()> {
 pub async fn run_standalone(config: ServerConfig, dry_run: bool) -> io::Result<()> {
     let tasks = prepare_servers(
         vec![config],
-        &mut tcp::Admissions::default(),
+        &mut Counters::default(),
         &crate::tunnel::Registry::default(),
     )
     .await?;
@@ -286,9 +286,9 @@ pub async fn run(
         return Ok(());
     }
     let mut firewall = firewall_addresses(&configs.servers);
-    let mut admissions = tcp::Admissions::default();
+    let mut counters = Counters::default();
     let mut tunnels = crate::tunnel::Store::default();
-    let (tasks, prepared_tunnels) = prepare_runtime(configs, &mut admissions, &mut tunnels).await?;
+    let (tasks, prepared_tunnels) = prepare_runtime(configs, &mut counters, &mut tunnels).await?;
     if quick == Some(QuickAction::DryRun) {
         info!("Dry run complete");
         return Ok(());
@@ -317,7 +317,7 @@ pub async fn run(
             }
             let firewall = firewall_addresses(&configs.servers);
             Ok::<_, io::Error>((
-                prepare_runtime(configs, &mut admissions, &mut tunnels).await?,
+                prepare_runtime(configs, &mut counters, &mut tunnels).await?,
                 firewall,
             ))
         })
@@ -628,7 +628,7 @@ mod tests {
             serde_json::json!({"address":"127.0.0.1:1", "transport":"tcp", "target":{"allowlist":"127.0.0.1", "server_tls":{"cert":"/does/not/exist", "key":"/does/not/exist"}, "location":"127.0.0.1:2"}}),
         ] {
             let config = serde_json::from_value(value).unwrap();
-            assert!(prepare(vec![config], &mut tcp::Admissions::default())
+            assert!(prepare(vec![config], &mut Counters::default())
                 .await
                 .is_err());
         }
@@ -643,7 +643,7 @@ mod tests {
             ),
         ] {
             let config = serde_json::from_value(value).unwrap();
-            let error = prepare(vec![config], &mut tcp::Admissions::default())
+            let error = prepare(vec![config], &mut Counters::default())
                 .await
                 .err()
                 .expect("accepted")
@@ -665,37 +665,42 @@ mod tests {
             }
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            let backend = TcpListener::bind("0.0.0.0:0").await.unwrap();
-            let reservation = TcpListener::bind("0.0.0.0:0").await.unwrap();
-            let bound = reservation.local_addr().unwrap();
-            let address = SocketAddr::from(([127, 0, 0, 1], bound.port()));
-            drop(reservation);
-            let config: ServerConfig = serde_json::from_value(serde_json::json!({
-                "address":bound.to_string(), "transport":"tcp", "tcp_max_connections":1,
-                "target":{"allowlist":"127.0.0.1/32", "location":format!("127.0.0.1:{}", backend.local_addr().unwrap().port())}
-            })).unwrap();
-            let mut admissions = tcp::Admissions::default();
-            let mut servers = JoinSet::new();
-            let stops = start_servers(prepare(vec![config.clone()], &mut admissions).await.unwrap(), &mut servers);
-            let first_client = connect(address).await;
-            let (first_backend, _) = backend.accept().await.unwrap();
-            stop_servers(stops, &mut servers).await.unwrap();
-            let stops = start_servers(prepare(vec![config], &mut admissions).await.unwrap(), &mut servers);
-            let mut rejected = connect(address).await;
-            assert!(matches!(rejected.read(&mut [0]).await, Ok(0) | Err(_)));
-            assert!(tokio::time::timeout(Duration::from_millis(30), backend.accept()).await.is_err());
-            drop(first_client);
-            drop(first_backend);
-            let mut clients = Vec::new();
-            let accepted = loop {
-                clients.push(connect(address).await);
-                if let Ok(accepted) = tokio::time::timeout(Duration::from_millis(10), backend.accept()).await {
-                    break accepted.unwrap();
-                }
-            };
-            drop(clients);
-            drop(accepted);
-            stop_servers(stops, &mut servers).await.unwrap();
+            // A listener without a limit counts its connections too, for a reload that sets one.
+            for first_limit in [None, Some(1)] {
+                let backend = TcpListener::bind("0.0.0.0:0").await.unwrap();
+                let reservation = TcpListener::bind("0.0.0.0:0").await.unwrap();
+                let bound = reservation.local_addr().unwrap();
+                let address = SocketAddr::from(([127, 0, 0, 1], bound.port()));
+                drop(reservation);
+                let config = |limit: Option<usize>| -> ServerConfig {
+                    serde_json::from_value(serde_json::json!({
+                        "address":bound.to_string(), "transport":"tcp", "tcp_max_connections":limit,
+                        "target":{"allowlist":"127.0.0.1/32", "location":format!("127.0.0.1:{}", backend.local_addr().unwrap().port())}
+                    })).unwrap()
+                };
+                let mut counters = Counters::default();
+                let mut servers = JoinSet::new();
+                let stops = start_servers(prepare(vec![config(first_limit)], &mut counters).await.unwrap(), &mut servers);
+                let first_client = connect(address).await;
+                let (first_backend, _) = backend.accept().await.unwrap();
+                stop_servers(stops, &mut servers).await.unwrap();
+                let stops = start_servers(prepare(vec![config(Some(1))], &mut counters).await.unwrap(), &mut servers);
+                let mut rejected = connect(address).await;
+                assert!(matches!(rejected.read(&mut [0]).await, Ok(0) | Err(_)));
+                assert!(tokio::time::timeout(Duration::from_millis(30), backend.accept()).await.is_err());
+                drop(first_client);
+                drop(first_backend);
+                let mut clients = Vec::new();
+                let accepted = loop {
+                    clients.push(connect(address).await);
+                    if let Ok(accepted) = tokio::time::timeout(Duration::from_millis(10), backend.accept()).await {
+                        break accepted.unwrap();
+                    }
+                };
+                drop(clients);
+                drop(accepted);
+                stop_servers(stops, &mut servers).await.unwrap();
+            }
         }).await.expect("TCP admission/reload timed out");
     }
 
@@ -714,7 +719,7 @@ mod tests {
             })).unwrap();
             let mut servers = JoinSet::new();
             for round in 0..3 {
-                let stops = start_servers(prepare(vec![config.clone()], &mut tcp::Admissions::default()).await.unwrap(), &mut servers);
+                let stops = start_servers(prepare(vec![config.clone()], &mut Counters::default()).await.unwrap(), &mut servers);
                 let mut clients = Vec::new();
                 let mut bytes = [0; 16];
                 for index in 0..24 {

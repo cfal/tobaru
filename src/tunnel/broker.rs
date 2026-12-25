@@ -7,9 +7,10 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{Duration, Instant};
 
 use super::protocol::{Id, Message};
-use super::state::{busy, timed_out, unavailable, Counter, Gate, Permit, Stop};
+use super::state::{acquire, busy, timed_out, unavailable, Gate, Stop};
 use super::stream::DataStream;
 use crate::config::tunnel::TunnelPeerConfig;
+use crate::counter::{Counter, Permit};
 
 pub struct Endpoint {
     pub accepted: Arc<Counter>,
@@ -29,14 +30,14 @@ impl Endpoint {
     }
     pub fn accept(&self) -> io::Result<Permit> {
         let _lock = self.scheduling.lock();
-        self.accepted.acquire(self.limit)
+        acquire(&self.accepted, self.limit)
     }
     fn reserve(&self) -> io::Result<Permit> {
         let _lock = self.scheduling.lock();
         if self.accepted.count() + self.credits.count() >= self.limit {
             return Err(busy());
         }
-        self.credits.acquire(self.limit)
+        acquire(&self.credits, self.limit)
     }
 }
 
@@ -102,8 +103,8 @@ impl Peer {
             if !session.services.contains(service) {
                 return Err(unavailable());
             }
-            let active = self.active.acquire(self.config.max_active_connections)?;
-            let pending = self.pending.acquire(self.config.max_pending_opens)?;
+            let active = acquire(&self.active, self.config.max_active_connections)?;
+            let pending = acquire(&self.pending, self.config.max_pending_opens)?;
             let (tx, rx) = oneshot::channel();
             session
                 .state
@@ -248,7 +249,7 @@ impl Session {
         }
         let wanted = state.opens.len().saturating_sub(state.credits.len());
         for _ in 0..wanted.min(4usize.saturating_sub(state.credits.len())) {
-            let Ok(physical) = peer.physical.acquire(peer.config.max_active_connections) else {
+            let Ok(physical) = acquire(&peer.physical, peer.config.max_active_connections) else {
                 break;
             };
             let Ok(endpoint) = peer.endpoint.reserve() else {

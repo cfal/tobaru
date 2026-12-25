@@ -2,11 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 
-use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Duration, Instant};
@@ -14,9 +11,14 @@ use tokio::time::{timeout, timeout_at, Duration, Instant};
 use super::broker::{Endpoint, Open, Peer, Session};
 use super::control::Pumps;
 use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{timed_out, unavailable, Counter, Gate, Permit};
+use super::state::{acquire, timed_out, unavailable, Gate};
 use super::stream::{Channel, DataStream, ServerIo};
 use super::tls;
+use crate::counter::{Counter, Permit};
+use crate::tokio_util::{accept_retry, transport_is_idle};
+
+// The log target and name of the tunnel listener, which `RUST_LOG` filters by.
+const LOG_SOURCE: (&str, &str) = ("tobaru::tunnel::server", "Tunnel");
 
 #[cfg(test)]
 mod tests;
@@ -42,7 +44,7 @@ impl Server {
         self: Arc<Self>,
         accept: impl FnMut() -> F + Copy,
     ) -> io::Result<()> {
-        let pending_accept = accept_retry(accept, self.address);
+        let pending_accept = accept_retry(accept, self.address, LOG_SOURCE);
         tokio::pin!(pending_accept);
         let mut children = JoinSet::new();
         loop {
@@ -55,11 +57,11 @@ impl Server {
                     }
                 }
                 (stream, _) = &mut pending_accept => {
-                    pending_accept.set(accept_retry(accept, self.address));
+                    pending_accept.set(accept_retry(accept, self.address, LOG_SOURCE));
                     let Ok(permit) = self.endpoint.accept() else {
                         continue;
                     };
-                    let Ok(handshake) = self.handshakes.acquire(self.max_handshakes) else {
+                    let Ok(handshake) = acquire(&self.handshakes, self.max_handshakes) else {
                         continue;
                     };
                     let server = self.clone();
@@ -185,30 +187,6 @@ impl Server {
     }
 }
 
-async fn accept_retry<T, F: Future<Output = io::Result<T>>>(
-    mut accept: impl FnMut() -> F,
-    address: SocketAddr,
-) -> T {
-    let mut failed = false;
-    loop {
-        match accept().await {
-            Ok(accepted) => {
-                if failed {
-                    log::info!("Tunnel accept recovered on {address}");
-                }
-                return accepted;
-            }
-            Err(error) => {
-                if !failed {
-                    log::warn!("Tunnel accept failed on {address}: {error}; retrying");
-                    failed = true;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-}
-
 struct SessionCleanup {
     peer: Arc<Peer>,
     session: Arc<Session>,
@@ -256,15 +234,6 @@ async fn run_control(peer: &Peer, session: &Session, pumps: &mut Pumps) -> io::R
             _ = &mut wake => {},
         }
     }
-}
-
-async fn transport_is_idle(stream: &mut ServerIo) -> bool {
-    std::future::poll_fn(|cx| {
-        let mut byte = [0];
-        let mut buf = ReadBuf::new(&mut byte);
-        Poll::Ready(Pin::new(&mut *stream).poll_read(cx, &mut buf).is_pending())
-    })
-    .await
 }
 
 async fn exchange_open(

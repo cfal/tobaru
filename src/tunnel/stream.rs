@@ -5,8 +5,9 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use super::state::{Permit, Revocation};
+use super::state::Revocation;
 use crate::async_stream::AsyncStream;
+use crate::counter::Permit;
 
 pub type ServerIo = tokio_rustls::server::TlsStream<TcpStream>;
 

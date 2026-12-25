@@ -22,17 +22,19 @@ use crate::config::{
     TcpKeepaliveConfig, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
 };
 use crate::copy_bidirectional::copy_bidirectional;
+use crate::counter::Counter;
+use crate::destinations::Destinations;
 use crate::iptables_util::{configure_iptables, Protocol};
 use crate::rustls_util::{
     create_server_config, get_dummy_server_name, load_certs, load_private_key,
 };
-use crate::tokio_util::resolve_host;
+use crate::tokio_util::{accept_retry, resolve_host};
 
-mod admission;
-pub(crate) use admission::{Admission, Admissions};
 mod routing;
 use routing::{AlpnMatch, RoutingTable, SelectedTarget};
 
+#[cfg(test)]
+pub(crate) mod destinations_tests;
 #[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
@@ -156,8 +158,7 @@ pub struct TargetData {
 
 pub enum TargetActionData {
     Raw {
-        location_data: Vec<TargetLocationData>,
-        next_address_index: AtomicUsize,
+        location_data: Destinations<TargetLocationData>,
     },
     Http(Box<HttpTargetData>),
 }
@@ -196,8 +197,7 @@ pub enum TargetHttpActionData {
     Forward {
         id: usize,
         upstream_protocol: crate::config::HttpProtocol,
-        location_data: Vec<TargetLocationData>,
-        next_address_index: AtomicUsize,
+        location_data: Destinations<TargetLocationData>,
         // replacement paths are best effort - it's entirely possible that absolute paths are specified
         // in the returned content and it would break.
         replacement_path: Option<String>,
@@ -267,8 +267,8 @@ impl TryFrom<HttpPathAction> for TargetHttpActionData {
                 location_data: locations
                     .into_iter()
                     .map(|location| TargetLocationData::for_http(location, upstream_protocol))
-                    .collect::<std::io::Result<_>>()?,
-                next_address_index: AtomicUsize::new(0),
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .and_then(Destinations::new)?,
                 replacement_path,
                 request_header_patch,
                 response_header_patch,
@@ -373,7 +373,7 @@ pub async fn prepare_tcp_server(
     tcp_keepalive: TcpKeepaliveOption,
     target_configs: Vec<TcpTargetConfig>,
     max_connections: Option<std::num::NonZeroUsize>,
-    admission: Arc<Admission>,
+    admission: Arc<Counter>,
     tunnels: &crate::tunnel::Registry,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send> {
     let (generation, retired) = tokio::sync::watch::channel(());
@@ -408,8 +408,8 @@ pub async fn prepare_tcp_server(
                 location_data: locations
                     .into_iter()
                     .map(|location| TargetLocationData::prepare(location, tunnels))
-                    .collect::<std::io::Result<_>>()?,
-                next_address_index: AtomicUsize::new(0),
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .and_then(Destinations::new)?,
             },
             TcpAction::Http(config) => {
                 let HttpTcpActionConfig {
@@ -612,29 +612,11 @@ pub async fn prepare_tcp_server(
         }
         println!("Listening (TCP): {}", listener.local_addr()?);
 
-        let mut accept_failed = false;
+        // Without a limit the open connections still count, for a reload that sets one.
+        let limit = max_connections.map_or(usize::MAX, |limit| limit.get());
         loop {
-            let (stream, addr) = match listener.accept().await {
-                Ok(accepted) => {
-                    if accept_failed {
-                        log::info!("TCP accept recovered on {}", server_address);
-                        accept_failed = false;
-                    }
-                    accepted
-                }
-                Err(error) => {
-                    if !accept_failed {
-                        warn!(
-                            "TCP accept failed on {}: {}; retrying",
-                            server_address, error
-                        );
-                        accept_failed = true;
-                    }
-                    // Resource exhaustion and aborted connections must not kill other listeners.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
+            let (stream, addr) =
+                accept_retry(|| listener.accept(), server_address, ("tobaru::tcp", "TCP")).await;
 
             let ip = match addr.ip() {
                 IpAddr::V4(a) => a.to_ipv6_mapped(),
@@ -647,7 +629,7 @@ pub async fn prepare_tcp_server(
                 continue;
             }
 
-            let Some(permit) = admission.try_acquire(max_connections) else {
+            let Some(permit) = admission.acquire(limit) else {
                 debug!("TCP connection limit reached on {}", server_address);
                 continue;
             };
@@ -981,17 +963,8 @@ async fn run_stream_action_with_protocol(
     tls: bool,
 ) -> std::io::Result<()> {
     match &target_data.action_data {
-        TargetActionData::Raw {
-            location_data,
-            next_address_index,
-        } => {
-            let target_location = if location_data.len() > 1 {
-                // fetch_add wraps around on overflow.
-                let index = next_address_index.fetch_add(1, Ordering::Relaxed);
-                &location_data[index % location_data.len()]
-            } else {
-                &location_data[0]
-            };
+        TargetActionData::Raw { location_data } => {
+            let target_location = location_data.next();
             let target_stream = match setup_target_stream(
                 addr,
                 target_location,
@@ -1273,6 +1246,7 @@ pub async fn setup_http_target_stream(
 mod tests {
     use super::*;
 
+    use crate::counter::Counters;
     use crate::test_util::{identity, pair, Files};
 
     #[tokio::test]
@@ -1286,8 +1260,8 @@ mod tests {
         std::fs::write(&cert, first.cert.pem()).unwrap();
         std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut admissions = Admissions::default();
-        let admission = admissions.for_listener(address);
+        let mut counters = Counters::default();
+        let admission = counters.get(address);
         let prepare = |targets: Vec<TcpTargetConfig>| {
             let admission = admission.clone();
             async move {
@@ -1394,14 +1368,7 @@ mod tests {
                 alpn_tls_config: tls_config.clone(),
                 no_alpn_tls_config: tls_config.clone(),
             },
-            target_data: Arc::new(TargetData {
-                tcp_nodelay: true,
-                tcp_keepalive: None,
-                action_data: TargetActionData::Raw {
-                    location_data: vec![],
-                    next_address_index: AtomicUsize::new(0),
-                },
-            }),
+            target_data: security_tests::raw_target("127.0.0.1:9".parse().unwrap()),
         });
         let error = handle_terminate_with_parsed(server, &peer, fragmented, target, tls_config)
             .await

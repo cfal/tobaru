@@ -1,5 +1,6 @@
 use super::super::test_support::{expect_create_data, harness, Tls};
 use super::*;
+use std::task::Poll;
 use tokio::io::AsyncReadExt;
 
 async fn channel(
@@ -373,27 +374,6 @@ async fn ready_after_retirement_or_session_close_cannot_handoff() {
         assert!(caller.await.unwrap().is_err());
         assert_released(&peer);
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn accept_errors_retry_with_backoff_until_recovery() {
-    let start = Instant::now();
-    let mut attempts = 0;
-    let accepted = accept_retry(
-        || {
-            attempts += 1;
-            std::future::ready(match attempts {
-                1 => Err(io::Error::from_raw_os_error(24)),
-                2 => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
-                _ => Ok(42),
-            })
-        },
-        "0.0.0.0:7443".parse().unwrap(),
-    )
-    .await;
-    assert_eq!(accepted, 42);
-    assert_eq!(attempts, 3);
-    assert_eq!(start.elapsed(), Duration::from_secs(2));
 }
 
 #[tokio::test(start_paused = true)]

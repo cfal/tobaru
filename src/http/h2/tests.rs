@@ -63,12 +63,31 @@ pub(crate) async fn configured_frontend(
     Task<()>,
     Task<std::io::Result<()>>,
 ) {
-    let (client, proxy) = UnixStream::pair().unwrap();
-    let target = Arc::new(TargetData {
+    shared_frontend(http_target(http)).await
+}
+
+/// Tells whether the proxy reset the stream, as it does with a request that gets no answer.
+pub(crate) fn is_proxy_reset(error: &h2::Error) -> bool {
+    error.is_reset() && error.is_remote() && error.reason() == Some(h2::Reason::INTERNAL_ERROR)
+}
+
+pub(crate) fn http_target(http: HttpTargetData) -> Arc<TargetData> {
+    Arc::new(TargetData {
         tcp_nodelay: true,
         tcp_keepalive: None,
         action_data: TargetActionData::Http(Box::new(http)),
-    });
+    })
+}
+
+/// Connects a new client to a target that other clients may share.
+pub(crate) async fn shared_frontend(
+    target: Arc<TargetData>,
+) -> (
+    h2::client::SendRequest<Bytes>,
+    Task<()>,
+    Task<std::io::Result<()>>,
+) {
+    let (client, proxy) = UnixStream::pair().unwrap();
     let server = Task(tokio::spawn(handle(
         Box::new(proxy),
         "127.0.0.1:1".parse().unwrap(),

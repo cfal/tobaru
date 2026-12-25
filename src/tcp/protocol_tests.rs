@@ -285,7 +285,7 @@ async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
             TcpKeepaliveOption::default(),
             vec![config],
             std::num::NonZeroUsize::new(256),
-            Arc::new(Admission::default()),
+            Arc::new(Counter::default()),
             &crate::tunnel::Registry::default(),
         )
         .await;
