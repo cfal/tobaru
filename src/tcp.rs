@@ -10,11 +10,12 @@ use tokio::time::{timeout, Duration};
 
 use crate::backend::{connect_named, Backend, BackendFailure, BackendOptions};
 use crate::config::{
-    parse_fingerprints, AlpnValue, HttpProtocol, IpMask, IpMaskSelection, RawTcpActionConfig,
-    TcpAction, TcpKeepaliveOption, TcpTargetConfig,
+    parse_fingerprints, AlpnValue, IpMask, IpMaskSelection, RawTcpActionConfig, TcpAction,
+    TcpKeepaliveOption, TcpTargetConfig,
 };
 use crate::firewall::{configure_iptables, Protocol};
 use crate::http::target::HttpTarget;
+use crate::http::Transport;
 use crate::net::accept_retry;
 use crate::net::copy::copy_bidirectional;
 use crate::net::counter::Counter;
@@ -341,7 +342,7 @@ pub async fn prepare_tcp_server(
             tokio::spawn(async move {
                 let _permit = permit;
                 let result = if let Some(target) = ip_targets.direct_target() {
-                    run_stream_action(Box::new(stream), &addr, target, None).await
+                    run_stream_action(Box::new(stream), &addr, target, None, Transport::Plain).await
                 } else {
                     process_tls_stream(stream, &addr, ip, ip_targets, &routes).await
                 };
@@ -498,7 +499,14 @@ async fn run_buffered_fallback(
 ) -> std::io::Result<()> {
     let buf = reader.into_replay();
     let initial_data = if buf.is_empty() { None } else { Some(buf) };
-    run_stream_action(Box::new(stream), addr, target_data, initial_data).await
+    run_stream_action(
+        Box::new(stream),
+        addr,
+        target_data,
+        initial_data,
+        Transport::Plain,
+    )
+    .await
 }
 
 async fn process_tls_stream(
@@ -598,13 +606,12 @@ async fn process_tls_stream_with_timeout(
                     log::info!("{addr} TLS handshake failed: {}", log_detail(&error));
                     reported(error)
                 })?;
-        return run_stream_action_with_protocol(
+        return run_stream_action(
             tls_stream.io,
             addr,
             target_data,
             None,
-            tls_stream.negotiated_alpn,
-            true,
+            Transport::Tls(tls_stream.negotiated_alpn.as_deref()),
         )
         .await;
     }
@@ -631,22 +638,11 @@ async fn process_tls_stream_with_timeout(
 }
 
 async fn run_stream_action(
-    source_stream: Box<dyn AsyncStream>,
-    addr: &std::net::SocketAddr,
-    target_data: Arc<Target>,
-    initial_data: Option<Vec<u8>>,
-) -> std::io::Result<()> {
-    run_stream_action_with_protocol(source_stream, addr, target_data, initial_data, None, false)
-        .await
-}
-
-async fn run_stream_action_with_protocol(
     mut source_stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
     target_data: Arc<Target>,
-    mut initial_data: Option<Vec<u8>>,
-    alpn: Option<Vec<u8>>,
-    tls: bool,
+    initial_data: Option<Vec<u8>>,
+    transport: Transport<'_>,
 ) -> std::io::Result<()> {
     match target_data.as_ref() {
         Target::Raw { destinations } => {
@@ -664,55 +660,7 @@ async fn run_stream_action_with_protocol(
             relay(source_stream, target_stream, initial_data).await
         }
         Target::Http(http) => {
-            let protocol = if tls {
-                if alpn.as_deref() == Some(b"h2") {
-                    HttpProtocol::Http2
-                } else {
-                    HttpProtocol::Http1
-                }
-            } else if http.http_protocols.http1 && http.http_protocols.http2 {
-                let seconds = http
-                    .http_timeouts
-                    .request_header_timeout_secs
-                    .resolve(Some(http.http2.header_timeout_secs));
-                let detected = crate::http::detect::protocol(
-                    &mut source_stream,
-                    &mut initial_data,
-                    seconds.map(|seconds| Duration::from_secs(seconds.get())),
-                )
-                .await;
-                match detected {
-                    Err(error)
-                        if initial_data.as_ref().is_none_or(Vec::is_empty) && idle_end(&error) =>
-                    {
-                        debug!("{addr} idle HTTP connection ended");
-                        return Err(reported(error));
-                    }
-                    Err(error) => {
-                        crate::http::log_incomplete_request(addr, &error);
-                        return Err(reported(error));
-                    }
-                    Ok(protocol) => protocol,
-                }
-            } else if http.http_protocols.http2 {
-                HttpProtocol::Http2
-            } else {
-                HttpProtocol::Http1
-            };
-            let allowed = match protocol {
-                HttpProtocol::Http1 => http.http_protocols.http1,
-                HttpProtocol::Http2 => http.http_protocols.http2,
-            };
-            if !allowed {
-                return Err(std::io::Error::other(
-                    "Negotiated HTTP protocol is disabled",
-                ));
-            }
-            if protocol == HttpProtocol::Http2 {
-                return crate::http::h2::handle(source_stream, *addr, http.clone(), initial_data)
-                    .await;
-            }
-            crate::http::handle_http_stream(http, source_stream, addr, initial_data, tls).await
+            crate::http::handle(source_stream, http, addr, initial_data, transport).await
         }
     }
 }

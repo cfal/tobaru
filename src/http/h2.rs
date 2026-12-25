@@ -152,7 +152,7 @@ fn h2_error(error: h2::Error) -> std::io::Error {
     }
 }
 
-pub(crate) async fn handle(
+pub(super) async fn handle(
     stream: Box<dyn AsyncStream>,
     addr: std::net::SocketAddr,
     target: Arc<HttpTarget>,

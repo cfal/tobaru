@@ -3,7 +3,7 @@ use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(crate) async fn protocol(
+pub(super) async fn protocol(
     stream: &mut (impl AsyncRead + Unpin + ?Sized),
     initial: &mut Option<Vec<u8>>,
     deadline: impl Into<Option<Duration>>,

@@ -338,7 +338,7 @@ impl Client {
     async fn connect(protocol: Protocol, target: Arc<Target>) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         let proxy = Task(tokio::spawn(async move {
-            run_stream_action(Box::new(server), &PEER, target, None).await
+            run_stream_action(Box::new(server), &PEER, target, None, Transport::Plain).await
         }));
         let stream = match protocol {
             Protocol::Raw => Stream::Raw(client),

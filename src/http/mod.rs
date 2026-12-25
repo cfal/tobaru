@@ -3,7 +3,7 @@ mod body;
 mod body_io;
 mod bridge;
 mod chunk_transfer;
-pub(crate) mod detect;
+mod detect;
 pub(crate) mod h2;
 mod header_map;
 mod http_parser;
@@ -33,15 +33,16 @@ use radix_trie::Trie;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::config::HttpTimeouts;
+use crate::config::{HttpProtocol, HttpTimeouts};
 use crate::http::target::{Action, HttpTarget, Route};
 use crate::net::copy::copy_bidirectional;
+use crate::net::failure::{idle_end, reported};
 use crate::net::stream::{AsyncStream, ResponseStream};
 use crate::net::with_timeout;
 use header_map::HeaderMap;
 use routing::find_matching_action;
 
-pub(crate) fn log_incomplete_request(addr: &std::net::SocketAddr, error: &std::io::Error) {
+fn log_incomplete_request(addr: &std::net::SocketAddr, error: &std::io::Error) {
     Access::default().finish(addr, false, Some(error));
 }
 
@@ -193,7 +194,65 @@ impl<'a> Session<'a> {
     }
 }
 
-pub async fn handle_http_stream(
+#[derive(Clone, Copy)]
+pub(crate) enum Transport<'a> {
+    Plain,
+    Tls(Option<&'a [u8]>),
+}
+
+pub(crate) async fn handle(
+    mut stream: Box<dyn AsyncStream>,
+    http: &std::sync::Arc<HttpTarget>,
+    addr: &std::net::SocketAddr,
+    mut initial: Option<Vec<u8>>,
+    transport: Transport<'_>,
+) -> std::io::Result<()> {
+    let protocols = http.http_protocols;
+    let protocol = match transport {
+        Transport::Tls(Some(b"h2")) => HttpProtocol::Http2,
+        Transport::Tls(_) => HttpProtocol::Http1,
+        Transport::Plain if protocols.http1 && protocols.http2 => {
+            let seconds = http
+                .http_timeouts
+                .request_header_timeout_secs
+                .resolve(Some(http.http2.header_timeout_secs));
+            let timeout = seconds.map(|seconds| std::time::Duration::from_secs(seconds.get()));
+            match detect::protocol(&mut stream, &mut initial, timeout).await {
+                Ok(protocol) => protocol,
+                Err(error) => {
+                    if initial.as_ref().is_none_or(Vec::is_empty) && idle_end(&error) {
+                        log::debug!("{addr} idle HTTP connection ended");
+                    } else {
+                        log_incomplete_request(addr, &error);
+                    }
+                    return Err(reported(error));
+                }
+            }
+        }
+        Transport::Plain if protocols.http2 => HttpProtocol::Http2,
+        Transport::Plain => HttpProtocol::Http1,
+    };
+    match protocol {
+        HttpProtocol::Http2 if protocols.http2 => {
+            h2::handle(stream, *addr, http.clone(), initial).await
+        }
+        HttpProtocol::Http1 if protocols.http1 => {
+            handle_http_stream(
+                http,
+                stream,
+                addr,
+                initial,
+                matches!(transport, Transport::Tls(_)),
+            )
+            .await
+        }
+        _ => Err(std::io::Error::other(
+            "Negotiated HTTP protocol is disabled",
+        )),
+    }
+}
+
+async fn handle_http_stream(
     http: &HttpTarget,
     stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
@@ -225,13 +284,13 @@ pub async fn handle_http_stream(
             session.stream.started = false;
             let data = match session.read_request(iteration > 1).await {
                 Ok(data) => data,
-                Err(error) if !session.access.received && crate::net::failure::idle_end(&error) => {
+                Err(error) if !session.access.received && idle_end(&error) => {
                     log::debug!("[http] {addr} idle connection ended");
                     break;
                 }
                 Err(error) => {
                     session.access.finish(addr, false, Some(&error));
-                    return Err(crate::net::failure::reported(error));
+                    return Err(reported(error));
                 }
             };
             let result = async {
@@ -247,7 +306,7 @@ pub async fn handle_http_stream(
             session
                 .access
                 .finish(addr, session.stream.started, result.as_ref().err());
-            match result.map_err(crate::net::failure::reported)? {
+            match result.map_err(reported)? {
                 Outcome::Continue => {}
                 Outcome::Close => break,
                 Outcome::Tunnel(mut target, target_reader) => {

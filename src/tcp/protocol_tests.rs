@@ -56,6 +56,7 @@ async fn h1_dispatch_replays_read_ahead_and_preserves_extension_methods() {
                     &PEER,
                     target(HttpProtocols::BOTH),
                     initial,
+                    Transport::Plain,
                 ));
                 client
                     .write_all(&request.as_bytes()[buffered..])
@@ -79,32 +80,29 @@ async fn h1_dispatch_replays_read_ahead_and_preserves_extension_methods() {
 #[tokio::test]
 async fn h2_dispatch_replays_preface_and_settings_read_ahead() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        for (protocols, tls, alpn) in [
-            (HttpProtocols::BOTH, false, None),
+        for (protocols, transport) in [
+            (HttpProtocols::BOTH, Transport::Plain),
             (
                 HttpProtocols {
                     http1: false,
                     http2: true,
                     explicit: true,
                 },
-                false,
-                None,
+                Transport::Plain,
             ),
-            (HttpProtocols::BOTH, true, Some(b"h2".to_vec())),
+            (HttpProtocols::BOTH, Transport::Tls(Some(b"h2"))),
         ] {
             for buffered in [0, 1, 3, 4, 24, 33] {
                 let (client, mut server) = UnixStream::pair().unwrap();
-                let alpn = alpn.clone();
                 let owner = tokio::spawn(async move {
                     let mut initial = vec![0; buffered];
                     server.read_exact(&mut initial).await.unwrap();
-                    run_stream_action_with_protocol(
+                    run_stream_action(
                         Box::new(server),
                         &PEER,
                         target(protocols),
                         Some(initial),
-                        alpn,
-                        tls,
+                        transport,
                     )
                     .await
                 });
@@ -144,19 +142,14 @@ async fn h2_dispatch_replays_preface_and_settings_read_ahead() {
 #[tokio::test]
 async fn tls_h1_and_no_alpn_never_sniff_the_reserved_method() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        for alpn in [
-            None,
-            Some(b"http/1.1".to_vec()),
-            Some(b"legacy-http".to_vec()),
-        ] {
+        for alpn in [None, Some(&b"http/1.1"[..]), Some(&b"legacy-http"[..])] {
             let (mut client, server) = UnixStream::pair().unwrap();
-            let owner = tokio::spawn(run_stream_action_with_protocol(
+            let owner = tokio::spawn(run_stream_action(
                 Box::new(server),
                 &PEER,
                 target(HttpProtocols::BOTH),
                 None,
-                alpn,
-                true,
+                Transport::Tls(alpn),
             ));
             client
                 .write_all(b"PRI / HTTP/1.1\r\nHost: example\r\n\r\n")
@@ -185,49 +178,44 @@ async fn disabled_protocols_and_invalid_h2_prefaces_never_fall_back() {
             http2: true,
             explicit: true,
         };
-        for (protocols, tls, alpn, request) in [
-            (h1, false, None, &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..]),
+        for (protocols, transport, request) in [
+            (
+                h1,
+                Transport::Plain,
+                &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            ),
             (
                 h2,
-                false,
-                None,
+                Transport::Plain,
                 &b"GET / HTTP/1.1\r\nHost: example\r\n\r\n"[..],
             ),
             (
                 HttpProtocols::BOTH,
-                false,
-                None,
+                Transport::Plain,
                 &b"PRI / HTTP/1.1\r\nHost: example\r\n\r\n"[..],
             ),
             (
                 HttpProtocols::BOTH,
-                true,
-                Some(b"http/1.1".to_vec()),
+                Transport::Tls(Some(b"http/1.1")),
                 &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
             ),
             (
                 HttpProtocols::BOTH,
-                true,
-                Some(b"h2".to_vec()),
+                Transport::Tls(Some(b"h2")),
                 &b"GET / HTTP/1.1\r\nHost: example\r\n\r\n"[..],
             ),
-            (h1, true, Some(b"h2".to_vec()), &b""[..]),
-            (h2, true, Some(b"http/1.1".to_vec()), &b""[..]),
-            (h2, true, None, &b""[..]),
+            (h1, Transport::Tls(Some(b"h2")), &b""[..]),
+            (h2, Transport::Tls(Some(b"http/1.1")), &b""[..]),
+            (h2, Transport::Tls(None), &b""[..]),
         ] {
             let (mut client, server) = UnixStream::pair().unwrap();
             client.write_all(request).await.unwrap();
             client.shutdown().await.unwrap();
-            assert!(run_stream_action_with_protocol(
-                Box::new(server),
-                &PEER,
-                target(protocols),
-                None,
-                alpn,
-                tls,
-            )
-            .await
-            .is_err());
+            assert!(
+                run_stream_action(Box::new(server), &PEER, target(protocols), None, transport)
+                    .await
+                    .is_err()
+            );
         }
     })
     .await
@@ -246,7 +234,7 @@ async fn detection_uses_the_request_header_timeout_override() {
         .http_timeouts
         .request_header_timeout_secs = NoneOrOne::One(std::num::NonZeroU64::new(1).unwrap());
     let start = tokio::time::Instant::now();
-    let error = run_stream_action(Box::new(server), &PEER, target, None)
+    let error = run_stream_action(Box::new(server), &PEER, target, None, Transport::Plain)
         .await
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);

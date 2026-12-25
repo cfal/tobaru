@@ -662,7 +662,14 @@ async fn exchange(
     let proxy = async {
         match route {
             RoutingMode::Direct => {
-                run_stream_action(Box::new(server), &peer, raw_target(address), None).await
+                run_stream_action(
+                    Box::new(server),
+                    &peer,
+                    raw_target(address),
+                    None,
+                    Transport::Plain,
+                )
+                .await
             }
             RoutingMode::Inspected | RoutingMode::Passthrough => {
                 let mut routes = RoutingTable::default();
