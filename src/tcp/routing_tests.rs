@@ -379,7 +379,11 @@ fn absent_sni_and_alpn_are_not_matched_by_any() {
 #[test]
 fn dot_shorthand_and_multiple_patterns_use_the_best_matching_pattern() {
     let mut routes = RoutingTable::default();
-    let dotted = add_tls(&mut routes, tls_target(0, &["all"], &[]), &[".example.com"]);
+    let dotted = add_tls(
+        &mut routes,
+        tls_target(0, &["all"], &[]),
+        &[".example.com", "other.net"],
+    );
     let multiple = add_tls(
         &mut routes,
         tls_target(1, &["all"], &[]),
@@ -388,6 +392,7 @@ fn dot_shorthand_and_multiple_patterns_use_the_best_matching_pattern() {
     for (name, expected) in [
         ("example.com", &dotted),
         ("other.example.com", &dotted),
+        ("other.net", &dotted),
         ("api.example.com", &multiple),
         ("v1.api.example.com", &multiple),
     ] {
@@ -395,6 +400,132 @@ fn dot_shorthand_and_multiple_patterns_use_the_best_matching_pattern() {
             &select(&routes, "192.0.2.1", Some(name), &[]).unwrap(),
             expected
         ));
+    }
+}
+
+#[test]
+fn dot_shorthand_cases_match_base_and_subdomains() {
+    type Hosts<'a> = &'a [(&'a str, Option<usize>)];
+    type Cases<'a> = &'a [(&'a [&'a str], Hosts<'a>)];
+    // Deserializes patterns like configuration loading; SniValue normalization removes trailing dots before insert_tls.
+    let cases: Cases<'_> = &[
+        (
+            &[".example.com"],
+            &[
+                ("example.com", Some(0)),
+                ("foo.example.com", Some(0)),
+                ("bar.example.com", Some(0)),
+                ("a.b.c.example.com", Some(0)),
+                ("other.com", None),
+                ("com", None),
+                ("foo.exampleX.com", None),
+            ],
+        ),
+        (
+            &[".example.com", "api.example.com"],
+            &[
+                ("api.example.com", Some(1)),
+                ("example.com", Some(0)),
+                ("www.example.com", Some(0)),
+            ],
+        ),
+        (
+            &[".example.com", "*.api.example.com"],
+            &[
+                ("v1.api.example.com", Some(1)),
+                ("example.com", Some(0)),
+                ("foo.example.com", Some(0)),
+            ],
+        ),
+        (
+            &[".example.com."],
+            &[("example.com", Some(0)), ("foo.example.com", Some(0))],
+        ),
+        (
+            &[".Example.Com"],
+            &[
+                ("example.com", Some(0)),
+                ("EXAMPLE.COM", Some(0)),
+                ("foo.example.com", Some(0)),
+                ("FOO.EXAMPLE.COM", Some(0)),
+            ],
+        ),
+        (
+            &[".Example.Com.", "localhost"],
+            &[
+                ("example.com", Some(0)),
+                ("sub.example.com", Some(0)),
+                ("LOCALHOST.", Some(1)),
+                ("other", None),
+            ],
+        ),
+    ];
+    for &(patterns, hosts) in cases {
+        let mut routes = RoutingTable::default();
+        let mut targets = Vec::new();
+        for (order, pattern) in patterns.iter().enumerate() {
+            targets.push(add_tls(
+                &mut routes,
+                tls_target(order, &["all"], &[]),
+                &[*pattern],
+            ));
+        }
+        for &(name, expected) in hosts {
+            let selected = select(&routes, "192.0.2.1", Some(name), &[]).and_then(|selected| {
+                targets
+                    .iter()
+                    .position(|target| Arc::ptr_eq(target, &selected))
+            });
+            assert_eq!(selected, expected, "{patterns:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn overlapping_sni_targets_keep_all_slot_candidates() {
+    const H2: &[&str] = &["h2"];
+    const BOTH: &[&str] = &["h2", "http/1.1"];
+    for (targets, expected) in [
+        (
+            &[
+                ("example.com", H2),
+                ("*.example.com", H2),
+                (".example.com", BOTH),
+            ][..],
+            [0, 2, 1, 2],
+        ),
+        (
+            &[
+                (".example.com", H2),
+                ("example.com", BOTH),
+                ("*.example.com", BOTH),
+            ],
+            [0, 1, 0, 2],
+        ),
+        (
+            &[(".example.com", H2), (".example.com", BOTH)],
+            [0, 1, 0, 1],
+        ),
+    ] {
+        let mut routes = RoutingTable::default();
+        let mut data = Vec::new();
+        for (order, (pattern, protocols)) in targets.iter().enumerate() {
+            let target = tls_target(order, &["all"], protocols);
+            data.push(add_tls(&mut routes, target, &[*pattern]));
+        }
+        let requests = [
+            ("example.com", "h2"),
+            ("example.com", "http/1.1"),
+            ("foo.example.com", "h2"),
+            ("foo.example.com", "http/1.1"),
+        ];
+        for ((name, protocol), expected) in requests.into_iter().zip(expected) {
+            let selected = select(&routes, "192.0.2.1", Some(name), &[protocol]);
+            let selected = data
+                .iter()
+                .position(|target| selected.as_ref().is_some_and(|s| Arc::ptr_eq(target, s)));
+            assert_eq!(selected, Some(expected), "{targets:?} {name} {protocol}");
+        }
     }
 }
 
