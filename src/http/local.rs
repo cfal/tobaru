@@ -7,11 +7,9 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::body::drain_request;
 use super::header_map::HeaderMap;
-use super::header_tuple::HeaderTuple;
 use super::{string_util, Outcome, Request, Session};
 use crate::tcp::TargetHttpActionData;
 use crate::tokio_util::with_timeout;
-use crate::util::{allocate_vec, write_all};
 
 impl Session<'_> {
     pub(super) async fn serve_message(&mut self, request: Request<'_>) -> io::Result<Outcome> {
@@ -29,7 +27,9 @@ impl Session<'_> {
 
         if request.data.headers().expect_100()? {
             self.access.outcome = "serve message: expectation failed".into();
-            write_all(&mut self.stream, b"HTTP/1.1 417 Expectation Failed\r\n\r\n").await?;
+            self.stream
+                .write_all(b"HTTP/1.1 417 Expectation Failed\r\n\r\n")
+                .await?;
         } else {
             with_timeout(
                 self.timeouts.local_body_timeout_secs,
@@ -45,7 +45,7 @@ impl Session<'_> {
             response.push_str("\r\n");
             response_headers.append_headers_to_string(&mut response);
             if let Some(name) = response_id_header_name {
-                (name, &request.id).append_header_to_string(&mut response);
+                append_header(name, &request.id, &mut response);
             }
             let body_allowed = !matches!(status_code, 204 | 205 | 304);
             if body_allowed {
@@ -54,12 +54,12 @@ impl Session<'_> {
                 response.push_str("content-length: 0\r\n");
             }
             response.push_str("connection: close\r\n\r\n");
-            write_all(&mut self.stream, response.as_bytes()).await?;
+            self.stream.write_all(response.as_bytes()).await?;
             if request.verb != "HEAD" && body_allowed {
                 if !content.is_empty() {
                     write_chunk(&mut self.stream, content.as_bytes()).await?;
                 }
-                write_all(&mut self.stream, b"0\r\n\r\n").await?;
+                self.stream.write_all(b"0\r\n\r\n").await?;
             }
         }
         Ok(Outcome::Close)
@@ -88,16 +88,16 @@ impl Session<'_> {
                 "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n",
             );
             if let Some(name) = response_id_header_name {
-                (name, &request.id).append_header_to_string(&mut response);
+                append_header(name, &request.id, &mut response);
             }
             response.push_str("\r\n");
-            write_all(&mut self.stream, response.as_bytes()).await?;
+            self.stream.write_all(response.as_bytes()).await?;
             return Ok(Outcome::Close);
         }
         let file_path = static_file_path(path, &request.path, request.base_path)?;
         if request.data.headers().expect_100()? {
             self.access.outcome = "serve file: expectation failed".into();
-            write_all(&mut self.stream, b"HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+            self.stream.write_all(b"HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
             return Ok(Outcome::Close);
         }
         self.reader = Some(
@@ -147,7 +147,7 @@ impl Session<'_> {
 
         let mime_type = MimeGuess::from_path(&canonical_path).first_or_octet_stream();
         let mut file = File::open(canonical_path).await?;
-        let mut buffer = allocate_vec(4096);
+        let mut buffer = vec![0; 4096];
         let mut response = String::from("HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\n");
         if !response_headers
             .keys()
@@ -157,11 +157,11 @@ impl Session<'_> {
         }
         response_headers.append_headers_to_string(&mut response);
         if let Some(name) = response_id_header_name {
-            (name, &request.id).append_header_to_string(&mut response);
+            append_header(name, &request.id, &mut response);
         }
         response.push_str(connection_header(close));
         response.push_str("\r\n");
-        write_all(&mut self.stream, response.as_bytes()).await?;
+        self.stream.write_all(response.as_bytes()).await?;
         if request.verb == "GET" {
             loop {
                 let length = file.read(&mut buffer).await?;
@@ -177,6 +177,13 @@ impl Session<'_> {
     }
 }
 
+fn append_header(name: &str, value: &str, response: &mut String) {
+    response.push_str(name);
+    response.push_str(": ");
+    response.push_str(value);
+    response.push_str("\r\n");
+}
+
 fn connection_header(close: bool) -> &'static str {
     if close {
         "connection: close\r\n"
@@ -189,7 +196,7 @@ async fn write_not_found<W: AsyncWrite + Unpin>(
     stream: &mut W,
     close: bool,
     id_header: Option<&String>,
-    request_id: &String,
+    request_id: &str,
     content: Option<&str>,
     head: bool,
 ) -> io::Result<()> {
@@ -200,20 +207,22 @@ async fn write_not_found<W: AsyncWrite + Unpin>(
     }
     response.push_str(connection_header(close));
     if let Some(name) = id_header {
-        (name, request_id).append_header_to_string(&mut response);
+        append_header(name, request_id, &mut response);
     }
     response.push_str("\r\n");
-    write_all(stream, response.as_bytes()).await?;
+    stream.write_all(response.as_bytes()).await?;
     if !head {
-        write_all(stream, body).await?;
+        stream.write_all(body).await?;
     }
     Ok(())
 }
 
 async fn write_chunk<W: AsyncWrite + Unpin>(stream: &mut W, bytes: &[u8]) -> io::Result<()> {
-    write_all(stream, format!("{:X}\r\n", bytes.len()).as_bytes()).await?;
-    write_all(stream, bytes).await?;
-    write_all(stream, b"\r\n").await
+    stream
+        .write_all(format!("{:X}\r\n", bytes.len()).as_bytes())
+        .await?;
+    stream.write_all(bytes).await?;
+    stream.write_all(b"\r\n").await
 }
 
 pub(super) fn static_file_path(root: &str, target: &str, base_path: &str) -> io::Result<PathBuf> {

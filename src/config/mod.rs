@@ -1687,7 +1687,6 @@ pub async fn load_url(config_url: &str) -> std::io::Result<ServerConfig> {
 
             let tcp_target_config = TcpTargetConfig {
                 allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
-                //forward_locations: NoneOrSome::None,
                 server_tls: None,
                 tcp_nodelay: true,
                 tcp_keepalive: TcpKeepaliveOption::default(),

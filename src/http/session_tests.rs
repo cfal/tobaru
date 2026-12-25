@@ -509,11 +509,13 @@ async fn directory_get_head_missing_and_query_behavior() {
         let files = Files::new();
         std::fs::write(files.0.join("index.html"), "index").unwrap();
         for (method, path, status, expected) in [("GET", "/", "200", "5\r\nindex\r\n0\r\n\r\n"), ("HEAD", "/", "200", ""), ("GET", "/index.html?x=1", "200", "5\r\nindex\r\n0\r\n\r\n"), ("POST", "/", "501", "")] {
-            let default = action(json!({"type": "serve-directory", "path": files.0, "response_headers": {"x-file": "yes"}}));
+            let default = action(json!({"type": "serve-directory", "path": files.0, "response_headers": {"x-file": "yes"}, "response_id_header_name": "x-id"}));
             let (mut client, task) = session(default, Trie::new(), None);
             client.write_all(format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             let response = head(&mut client).await;
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+            let ids = values(&response, "x-id");
+            assert!(matches!(ids[..], [id] if id.len() > 2 && id.ends_with("#1")), "{ids:?}");
             if status == "200" {
                 assert_eq!(values(&response, "x-file"), ["yes"]);
                 assert_eq!(values(&response, "content-type"), ["text/html"]);

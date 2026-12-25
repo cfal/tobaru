@@ -4,7 +4,6 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use futures::join;
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use radix_trie::Trie;
@@ -799,7 +798,7 @@ async fn write_replay(
     target_stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     data: Vec<u8>,
 ) -> std::io::Result<usize> {
-    crate::util::write_all(target_stream, &data).await?;
+    tokio::io::AsyncWriteExt::write_all(target_stream, &data).await?;
     Ok(data.len())
 }
 
@@ -1081,7 +1080,8 @@ async fn run_stream_action_with_protocol(
 
             debug!("Shutdown: {} to {}", addr, target_location.location,);
 
-            let (_, _) = join!(source_stream.try_shutdown(), target_stream.try_shutdown());
+            let (_, _) =
+                tokio::join!(biased; source_stream.try_shutdown(), target_stream.try_shutdown());
 
             debug!("Done: {} to {}", addr, target_location.location,);
 

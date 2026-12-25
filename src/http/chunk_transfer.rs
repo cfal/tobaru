@@ -2,10 +2,9 @@
 use std::collections::HashMap;
 
 use memchr::{memchr, memmem};
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::syntax::{is_field_value, is_token_byte, parse_field};
-use crate::util::write_all;
 
 // 8 byte length + \r\n = 10 bytes. max chunk size is 0xffffffff which is over 4gb.
 // We need to support semi-colon delimited chunk extensions, expect at most 64 bytes.
@@ -197,7 +196,8 @@ impl ChunkTransfer {
                             let size_header_len = crlf_index + 2;
 
                             if let Some(ref mut forward_stream) = maybe_forward_stream {
-                                write_all(forward_stream, &self.read_size_buf[0..size_header_len])
+                                forward_stream
+                                    .write_all(&self.read_size_buf[0..size_header_len])
                                     .await?;
                             }
 
@@ -264,7 +264,7 @@ impl ChunkTransfer {
                         }
                     }
                     if let Some(ref mut forward_stream) = maybe_forward_stream {
-                        write_all(forward_stream, &unused[0..forward_len]).await?;
+                        forward_stream.write_all(&unused[0..forward_len]).await?;
                     }
 
                     let new_remaining_len = remaining_len - forward_len;
@@ -347,11 +347,9 @@ impl ChunkTransfer {
                                 self.state = ChunkTransferState::Done;
                             }
                             if let Some(ref mut forward_stream) = maybe_forward_stream {
-                                write_all(
-                                    forward_stream,
-                                    &self.trailer_header_buf[..trailer_line_len],
-                                )
-                                .await?;
+                                forward_stream
+                                    .write_all(&self.trailer_header_buf[..trailer_line_len])
+                                    .await?;
                             }
                         }
                         None => {

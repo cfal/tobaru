@@ -6,7 +6,6 @@ mod chunk_transfer;
 pub(crate) mod detect;
 pub(crate) mod h2;
 mod header_map;
-mod header_tuple;
 mod http_parser;
 mod line_reader;
 mod local;
@@ -283,8 +282,8 @@ pub async fn handle_http_stream_with_tls(
                         .take()
                         .expect("upgrade must retain its reader");
                     tokio::try_join!(
-                        crate::util::write_all(&mut session.stream, target_reader.unparsed_data()),
-                        crate::util::write_all(&mut target, reader.unparsed_data()),
+                        session.stream.write_all(target_reader.unparsed_data()),
+                        target.write_all(reader.unparsed_data()),
                     )?;
                     return copy_bidirectional(
                         &mut session.stream,
@@ -292,8 +291,7 @@ pub async fn handle_http_stream_with_tls(
                         true,
                         !reader.unparsed_data().is_empty(),
                     )
-                    .await
-                    .map(|_| ());
+                    .await;
                 }
             }
         }

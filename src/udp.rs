@@ -5,7 +5,6 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use futures::join;
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
 use parking_lot::Mutex;
@@ -461,11 +460,30 @@ async fn run_forward_tasks(
     let forward_socket = UdpSocket::bind(bind_address).await.map(Arc::new)?;
     forward_socket.connect(forward_addr).await?;
 
-    join!(
+    forward_on_socket(
+        client_address,
+        server_socket,
+        forward_socket,
+        last_active,
+        rx,
+    )
+    .await;
+    Ok(())
+}
+
+async fn forward_on_socket(
+    client_address: SocketAddr,
+    server_socket: Arc<UdpSocket>,
+    forward_socket: Arc<UdpSocket>,
+    last_active: Arc<Mutex<Instant>>,
+    rx: Receiver<Box<[u8]>>,
+) {
+    // Polls the sender first so a queued datagram is retried before the receiver sleeps on a refusal.
+    tokio::join!(
+        biased;
         run_forward_to_target_task(rx, forward_socket.clone(), last_active.clone()),
         run_forward_from_target_task(forward_socket, server_socket, client_address, last_active)
     );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -962,6 +980,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let received = tokio::select! {
+            _ = real_timeout() => panic!("test timed out"),
             result = client.recv(&mut buf) => result,
             joined = &mut task.0 => panic!("reader task ended before relaying: {:?}", joined),
         };
@@ -972,6 +991,65 @@ mod tests {
             "paused clock advanced by {:?}, expected at least {RECV_ERROR_PAUSE:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn queued_datagram_is_sent_before_receiver_pauses_on_refusal() {
+        let target_port = closed_low_port().await;
+        let target_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target_port));
+        let forward_socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        forward_socket.connect(target_addr).await.unwrap();
+
+        let server_socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client_address = client.local_addr().unwrap();
+        let (tx, rx) = channel(4);
+        let mut forward = std::pin::pin!(forward_on_socket(
+            client_address,
+            server_socket,
+            forward_socket.clone(),
+            Arc::new(Mutex::new(Instant::now())),
+            rx,
+        ));
+
+        assert!(futures::poll!(forward.as_mut()).is_pending());
+        forward_socket.send(b"induce").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            forward_socket.ready(Interest::ERROR),
+        )
+        .await
+        .expect("ICMP refusal did not arrive")
+        .unwrap();
+
+        let backend = bind_specific_loopback(target_port).await;
+        tx.try_send(b"request".to_vec().into_boxed_slice()).unwrap();
+
+        // No timer runs, so the paused clock only moves if the receiver sleeps on the refusal.
+        tokio::time::pause();
+        let start = Instant::now();
+        tokio::select! {
+            _ = real_timeout() => panic!("test timed out"),
+            _ = async {
+                assert!(futures::poll!(forward.as_mut()).is_pending());
+
+                let mut request = [0u8; 64];
+                let (n, peer) = tokio::select! {
+                    _ = forward.as_mut() => panic!("forward tasks ended"),
+                    result = backend.recv_from(&mut request) => result.unwrap(),
+                };
+                assert_eq!(&request[..n], b"request");
+                backend.send_to(b"reply", peer).await.unwrap();
+
+                let mut reply = [0u8; 64];
+                let n = tokio::select! {
+                    _ = forward.as_mut() => panic!("forward tasks ended"),
+                    result = client.recv(&mut reply) => result.unwrap(),
+                };
+                assert_eq!(&reply[..n], b"reply");
+            } => {}
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -1218,6 +1296,16 @@ mod tests {
             }
         }
         panic!("no low UDP port available");
+    }
+
+    // Drops the sender on a real thread to signal timeout without a Tokio timer.
+    fn real_timeout() -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            drop(tx);
+        });
+        rx
     }
 
     async fn closed_low_port() -> u16 {

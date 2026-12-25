@@ -1,8 +1,6 @@
 use memchr::memchr;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::util::allocate_vec;
-
 const BUFFER_SIZE: usize = 32768;
 
 pub struct LineReader {
@@ -14,7 +12,7 @@ pub struct LineReader {
 impl LineReader {
     pub fn new() -> Self {
         Self {
-            buf: allocate_vec(BUFFER_SIZE).into_boxed_slice(),
+            buf: vec![0; BUFFER_SIZE].into_boxed_slice(),
             start_offset: 0usize,
             end_offset: 0usize,
         }
