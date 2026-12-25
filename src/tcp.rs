@@ -42,7 +42,7 @@ const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Target {
-    Raw { backends: Destinations<Backend> },
+    Raw { destinations: Destinations<Backend> },
     Http(Arc<HttpTarget>),
 }
 
@@ -171,7 +171,7 @@ pub async fn prepare_tcp_server(
 
         let target_data = Arc::new(match action {
             TcpAction::Raw(RawTcpActionConfig { locations }) => Target::Raw {
-                backends: Backend::prepare_all(locations, None, options, tunnels)?,
+                destinations: Backend::prepare_all(locations, None, options, tunnels)?,
             },
             TcpAction::Http(config) => Target::Http(Arc::new(HttpTarget::prepare(
                 *config,
@@ -649,9 +649,9 @@ async fn run_stream_action_with_protocol(
     tls: bool,
 ) -> std::io::Result<()> {
     match target_data.as_ref() {
-        Target::Raw { backends } => {
-            let target_location = backends.next();
-            let target_stream = match connect_named(addr, target_location).await {
+        Target::Raw { destinations } => {
+            let backend = destinations.next();
+            let target_stream = match connect_named(addr, backend).await {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = source_stream.try_shutdown().await;
@@ -659,7 +659,7 @@ async fn run_stream_action_with_protocol(
                 }
             };
 
-            debug!("Copying: {} to {}", addr, target_location,);
+            debug!("Copying: {} to {}", addr, backend,);
 
             relay(source_stream, target_stream, initial_data).await
         }

@@ -55,10 +55,10 @@ impl<'a> Session<'a> {
             }
         }
         self.close_target().await;
-        let Action::Forward { backends, .. } = action else {
+        let Action::Forward { destinations, .. } = action else {
             unreachable!("forward action required")
         };
-        let stream = connect_named(self.addr, backends.next()).await?;
+        let stream = connect_named(self.addr, destinations.next()).await?;
         Ok(CachedTarget {
             action,
             stream,

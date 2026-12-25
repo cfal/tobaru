@@ -34,7 +34,7 @@ pub(super) fn backend(address: SocketAddr) -> crate::backend::Backend {
 
 pub(super) fn raw_target(address: SocketAddr) -> Arc<Target> {
     Arc::new(Target::Raw {
-        backends: Destinations::new(vec![backend(address)]).unwrap(),
+        destinations: Destinations::new(vec![backend(address)]).unwrap(),
     })
 }
 

@@ -263,12 +263,12 @@ async fn label(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Res
 
 /// Returns a raw route to the destinations.
 fn target(destinations: &[Site; 2]) -> Arc<Target> {
-    let backends = destinations
+    let destinations = destinations
         .iter()
         .map(|site| security_tests::backend(site.address))
         .collect::<Vec<_>>();
     Arc::new(Target::Raw {
-        backends: Destinations::new(backends).unwrap(),
+        destinations: Destinations::new(destinations).unwrap(),
     })
 }
 

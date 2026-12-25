@@ -123,7 +123,7 @@ pub(crate) enum Action {
     Forward {
         id: usize,
         upstream_protocol: crate::config::HttpProtocol,
-        backends: Destinations<Backend>,
+        destinations: Destinations<Backend>,
         // replacement paths are best effort - it's entirely possible that absolute paths are specified
         // in the returned content and it would break.
         replacement_path: Option<String>,
@@ -180,7 +180,7 @@ impl Action {
                     NEXT_ACTION.fetch_add(1, Ordering::Relaxed)
                 },
                 upstream_protocol,
-                backends: Backend::prepare_all(
+                destinations: Backend::prepare_all(
                     locations,
                     Some(upstream_protocol),
                     options,

@@ -177,9 +177,9 @@ fn backend_server_name(
 /// Wraps a stream with a TLS connector if present.
 async fn maybe_wrap_tls<S: AsyncStream + 'static>(
     stream: S,
-    target_location: &Backend,
+    backend: &Backend,
 ) -> std::io::Result<EstablishedStream> {
-    if let Some((connector, server_name)) = &target_location.tls_connector {
+    if let Some((connector, server_name)) = &backend.tls_connector {
         let tls_stream = connector
             .connect_with(server_name.clone(), stream, |server_conn| {
                 server_conn.set_buffer_limit(Some(32768));
@@ -231,24 +231,24 @@ impl std::error::Error for BackendFailure {}
 
 pub(crate) async fn connect_named(
     addr: &std::net::SocketAddr,
-    target_location: &Backend,
+    backend: &Backend,
 ) -> std::io::Result<Box<dyn AsyncStream>> {
-    Ok(connect(addr, target_location)
+    Ok(connect(addr, backend)
         .await
-        .map_err(|error| BackendFailure::at(target_location, error))?
+        .map_err(|error| BackendFailure::at(backend, error))?
         .io)
 }
 
 pub(crate) async fn connect(
     addr: &std::net::SocketAddr,
-    target_location: &Backend,
+    backend: &Backend,
 ) -> std::io::Result<EstablishedStream> {
-    match &target_location.destination {
+    match &backend.destination {
         Destination::Tunnel { binding, .. } => {
             let deadline = tokio::time::Instant::now() + binding.setup_timeout();
             tokio::time::timeout_at(deadline, async {
                 let stream = binding.open(deadline).await?;
-                maybe_wrap_tls(stream, target_location).await
+                maybe_wrap_tls(stream, backend).await
             })
             .await
             .map_err(|_| {
@@ -261,12 +261,12 @@ pub(crate) async fn connect(
         Destination::Address(NetLocation { address, port }) => {
             let target_addr = resolve_host((address.as_str(), *port)).await?;
             let tcp_stream = TcpStream::connect(target_addr).await?;
-            if target_location.options.tcp_nodelay {
+            if backend.options.tcp_nodelay {
                 if let Err(e) = tcp_stream.set_nodelay(true) {
                     error!("Failed to set tcp_nodelay on target stream: {}", e);
                 }
             }
-            if let Some(keepalive_config) = target_location.options.tcp_keepalive {
+            if let Some(keepalive_config) = backend.options.tcp_keepalive {
                 if let Err(e) = crate::net::socket::set_tcp_keepalive(
                     &tcp_stream,
                     Duration::from_secs(keepalive_config.idle_secs),
@@ -281,7 +281,7 @@ pub(crate) async fn connect(
                 tcp_stream.local_addr()
             );
 
-            maybe_wrap_tls(tcp_stream, target_location).await
+            maybe_wrap_tls(tcp_stream, backend).await
         }
         Destination::Path(path_buf) => {
             let unix_stream = UnixStream::connect(path_buf.as_path()).await?;
@@ -291,7 +291,7 @@ pub(crate) async fn connect(
                 unix_stream.local_addr()
             );
 
-            maybe_wrap_tls(unix_stream, target_location).await
+            maybe_wrap_tls(unix_stream, backend).await
         }
     }
 }
@@ -375,10 +375,10 @@ pub(crate) mod tests {
                         .unwrap();
                         let route = &http.path_configs.get("/route/").unwrap()[0];
                         for action in [&http.default_http_action, &route.http_action] {
-                            let Action::Forward { backends, .. } = action else {
+                            let Action::Forward { destinations, .. } = action else {
                                 unreachable!()
                             };
-                            check(backends.next());
+                            check(destinations.next());
                         }
                     }
                 }

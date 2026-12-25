@@ -148,7 +148,7 @@ pub(super) async fn forward(
     let method = request.method().clone();
     let Action::Forward {
         upstream_protocol,
-        backends,
+        destinations,
         ..
     } = plan.action
     else {
@@ -217,7 +217,7 @@ pub(super) async fn forward(
             .acquire_h1(&context.physical_backends)
             .ok_or_else(|| io::Error::other("max_backend_connections reached"))?;
         // The permit comes first: a refused request must not move on to the next destination.
-        let location = backends.next();
+        let location = destinations.next();
         let transport = progress(
             config.connect_timeout_secs.get(),
             crate::backend::connect(&context.addr, location),

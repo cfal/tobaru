@@ -202,7 +202,10 @@ impl Clients {
         context: &super::Context,
         connecting: &mut Option<&'a Backend>,
     ) -> io::Result<OpenRequest> {
-        let Action::Forward { id, backends, .. } = action else {
+        let Action::Forward {
+            id, destinations, ..
+        } = action
+        else {
             unreachable!()
         };
         let config = context.config;
@@ -218,7 +221,7 @@ impl Clients {
                     Some(permits) => permits,
                     None => self.acquire(&context.physical_backends)?,
                 };
-                let location = backends.next();
+                let location = destinations.next();
                 // The outer deadline can cancel setup before the inner timeout fires.
                 *connecting = Some(location);
                 let connect = async {
