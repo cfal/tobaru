@@ -196,11 +196,7 @@ async fn raw_frontend(
 
 async fn raw_target(http: HttpTargetData) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
     let (client, proxy) = UnixStream::pair().unwrap();
-    let target = Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(http)),
-    });
+    let target = Arc::new(http);
     let task = Task(tokio::spawn(handle(
         Box::new(proxy),
         "127.0.0.1:1".parse().unwrap(),
@@ -1638,11 +1634,7 @@ async fn abort_before_first_poll_logs_the_accepted_request_once() {
         peer.headers(1, &fields, true).await;
         let mut connection = h2::server::handshake(server).await.unwrap();
         let (request, response) = connection.accept().await.unwrap().unwrap();
-        let target = Arc::new(TargetData {
-            tcp_nodelay: true,
-            tcp_keepalive: None,
-            action_data: TargetActionData::Http(Box::new(page_target())),
-        });
+        let target = Arc::new(page_target());
         let lines = Arc::new(AtomicUsize::new(0));
         let count = lines.clone();
         let previous = log::max_level();

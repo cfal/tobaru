@@ -1,4 +1,4 @@
-//! Async stream trait and response stream wrapper.
+//! Defines async streams, established streams with negotiated ALPN and response tracking.
 
 use async_trait::async_trait;
 use socket2::SockRef;

@@ -297,7 +297,12 @@ response_header_patch:
             request_header_patch,
             response_header_patch,
             ..
-        } = config.try_into().unwrap()
+        } = TargetHttpActionData::prepare(
+            config,
+            crate::backend::tests::TEST_OPTIONS,
+            &crate::tunnel::Registry::default(),
+        )
+        .unwrap()
         else {
             panic!("expected forwarding action");
         };
@@ -331,7 +336,12 @@ response_header_patch:
                 request_header_patch,
                 response_header_patch,
                 ..
-            } = config.try_into().unwrap()
+            } = TargetHttpActionData::prepare(
+                config,
+                crate::backend::tests::TEST_OPTIONS,
+                &crate::tunnel::Registry::default(),
+            )
+            .unwrap()
             else {
                 panic!("expected forwarding action");
             };

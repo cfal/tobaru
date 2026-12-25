@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::NoneOrOne;
+use crate::config::{HttpProtocols, NoneOrOne};
 use crate::test_util::pair;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,22 +8,12 @@ use tokio::net::UnixStream;
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
 pub(super) fn target(protocols: HttpProtocols) -> Arc<TargetData> {
-    let config: HttpTcpActionConfig = serde_json::from_value(json!({
-        "default_http_action": {"type":"serve-message", "status_code":200, "content":"selected"}
-    }))
-    .unwrap();
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(HttpTargetData {
-            http_protocols: protocols,
-            h2_admission: crate::http::h2::Admission::new(*config.http2, None),
-            http2: *config.http2,
-            http_timeouts: config.http_timeouts,
-            path_configs: Trie::new(),
-            default_http_action: config.default_http_action.try_into().unwrap(),
-        })),
-    })
+    let action = crate::http::h2::tests::action(json!({
+        "type":"serve-message", "status_code":200, "content":"selected"
+    }));
+    let mut http = crate::http::h2::tests::runtime(action, Default::default(), None);
+    http.http_protocols = protocols;
+    Arc::new(TargetData::Http(Arc::new(http)))
 }
 
 #[tokio::test]
@@ -248,11 +238,13 @@ async fn disabled_protocols_and_invalid_h2_prefaces_never_fall_back() {
 async fn detection_uses_the_request_header_timeout_override() {
     let (_client, server) = UnixStream::pair().unwrap();
     let mut target = target(HttpProtocols::BOTH);
-    let TargetActionData::Http(http) = &mut Arc::get_mut(&mut target).unwrap().action_data else {
+    let TargetData::Http(http) = Arc::get_mut(&mut target).unwrap() else {
         unreachable!()
     };
-    http.http_timeouts.request_header_timeout_secs =
-        NoneOrOne::One(std::num::NonZeroU64::new(1).unwrap());
+    Arc::get_mut(http)
+        .unwrap()
+        .http_timeouts
+        .request_header_timeout_secs = NoneOrOne::One(std::num::NonZeroU64::new(1).unwrap());
     let start = tokio::time::Instant::now();
     let error = run_stream_action(Box::new(server), &PEER, target, None)
         .await

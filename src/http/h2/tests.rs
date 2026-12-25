@@ -15,14 +15,17 @@ mod wire;
 
 pub(crate) fn action(value: Value) -> TargetHttpActionData {
     let config: HttpPathAction = serde_json::from_value(value).unwrap();
-    config.try_into().unwrap()
+    TargetHttpActionData::prepare(
+        config,
+        crate::backend::tests::TEST_OPTIONS,
+        &crate::tunnel::Registry::default(),
+    )
+    .unwrap()
 }
 
 pub(crate) fn testing_context() -> Context {
     Context {
         addr: "127.0.0.1:1".parse().unwrap(),
-        nodelay: true,
-        keepalive: None,
         config: Http2Config::default(),
         timeouts: HttpTimeouts::default(),
         clients: Clients::default(),
@@ -63,7 +66,7 @@ pub(crate) async fn configured_frontend(
     Task<()>,
     Task<std::io::Result<()>>,
 ) {
-    shared_frontend(http_target(http)).await
+    shared_frontend(Arc::new(http)).await
 }
 
 /// Tells whether the proxy reset the stream, as it does with a request that gets no answer.
@@ -71,17 +74,9 @@ pub(crate) fn is_proxy_reset(error: &h2::Error) -> bool {
     error.is_reset() && error.is_remote() && error.reason() == Some(h2::Reason::INTERNAL_ERROR)
 }
 
-pub(crate) fn http_target(http: HttpTargetData) -> Arc<TargetData> {
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(http)),
-    })
-}
-
 /// Connects a new client to a target that other clients may share.
 pub(crate) async fn shared_frontend(
-    target: Arc<TargetData>,
+    target: Arc<HttpTargetData>,
 ) -> (
     h2::client::SendRequest<Bytes>,
     Task<()>,
@@ -466,7 +461,7 @@ async fn h1_to_h2_streams_and_reuses_backend() {
     let (mut client, server) = UnixStream::pair().unwrap();
     let _session = Task(tokio::spawn(async move {
         let http = runtime(action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})), Http2Config::default(), None);
-        crate::http::handle_http_stream(true, None, &http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None, false).await.unwrap();
+        crate::http::handle_http_stream(&http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None, false).await.unwrap();
     }));
     for close in [false, true] {
         client.write_all(format!("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {}\r\n\r\n", if close { "close" } else { "keep-alive" }).as_bytes()).await.unwrap();
@@ -1016,12 +1011,17 @@ async fn directory_not_found_preflight_validates_id_headers() {
         "",
     ] {
         for content in [Some("Not Found"), Some(""), None] {
-            let directory = TargetHttpActionData::ServeDirectory {
-                path: ".".into(),
-                not_found_content: content.map(str::to_owned),
-                response_headers: Default::default(),
-                response_id_header_name: Some(name.into()),
+            let mut directory = action(json!({
+                "type": "serve-directory", "path": ".", "not_found_content": content,
+            }));
+            let TargetHttpActionData::ServeDirectory {
+                response_id_header_name,
+                ..
+            } = &mut directory
+            else {
+                unreachable!()
             };
+            *response_id_header_name = Some(name.into());
             let http = runtime(directory, Http2Config::default(), None);
             assert_eq!(
                 validate_config(&http).is_err(),
@@ -1043,7 +1043,7 @@ async fn directory_not_found_preflight_counts_generated_headers() {
                 "response_id_header_name":"x".repeat(name_len),
                 "response_headers":{"x-file-only":"f".repeat(950)}
             }));
-            let mut http = runtime(TargetHttpActionData::CloseConnection, config, None);
+            let mut http = runtime(action(json!("close")), config, None);
             if routed {
                 http.path_configs.insert(
                     "/files".into(),
@@ -1190,11 +1190,7 @@ async fn retired_generation_does_not_wait_for_h2_preface() {
         Http2Config::default(),
         Some(retired),
     );
-    let target = Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(http)),
-    });
+    let target = Arc::new(http);
     let (_peer, io) = UnixStream::pair().unwrap();
     let mut server = Task(tokio::spawn(handle(
         Box::new(io),

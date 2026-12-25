@@ -1,11 +1,12 @@
 //! Holds prepared HTTP targets, routes and actions.
 
-use crate::backend::TargetLocationData;
+use crate::backend::{BackendOptions, TargetLocationData};
 use crate::config::{
     HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocols, HttpServeMessageConfig,
-    HttpTimeouts, HttpValueMatch,
+    HttpTcpActionConfig, HttpTimeouts, HttpValueMatch, ServerTlsConfig,
 };
 use crate::net::destinations::Destinations;
+use log::warn;
 use radix_trie::Trie;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +18,84 @@ pub(crate) struct HttpTargetData {
     pub(crate) path_configs: Trie<String, Vec<TargetHttpPathData>>,
     pub(crate) default_http_action: TargetHttpActionData,
     pub(crate) http_timeouts: HttpTimeouts,
+}
+
+impl HttpTargetData {
+    pub(crate) fn prepare(
+        config: HttpTcpActionConfig,
+        server_tls: Option<&mut ServerTlsConfig>,
+        server_address: std::net::SocketAddr,
+        options: BackendOptions,
+        tunnels: &crate::tunnel::Registry,
+        retired: tokio::sync::watch::Receiver<()>,
+    ) -> std::io::Result<Self> {
+        let HttpTcpActionConfig {
+            http_protocols,
+            http2,
+            http_timeouts,
+            http_paths,
+            default_http_action,
+        } = config;
+        let http_protocols = HttpProtocols::resolve(http_protocols, server_tls)?;
+        let http2 = *http2;
+        http2.validate()?;
+        let disabled: Vec<_> = [
+            (
+                "request_header_timeout_secs",
+                http_timeouts
+                    .request_header_timeout_secs
+                    .resolve(Some(http2.header_timeout_secs)),
+            ),
+            (
+                "keepalive_idle_timeout_secs",
+                http_timeouts.keepalive_idle_timeout_secs,
+            ),
+            (
+                "local_body_timeout_secs",
+                if http_protocols.http1 {
+                    http_timeouts.local_body_timeout_secs
+                } else {
+                    Some(http2.body_progress_timeout_secs)
+                },
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, timeout)| timeout.is_none().then_some(name))
+        .collect();
+        if !disabled.is_empty() {
+            warn!(
+                "HTTP target on {} has disabled http_timeouts: {}",
+                server_address,
+                disabled.join(", ")
+            );
+        }
+        let prepare = |action| TargetHttpActionData::prepare(action, options, tunnels);
+        let mut path_configs = Trie::new();
+        for (path, path_config_vec) in http_paths {
+            let path_data_vec = path_config_vec
+                .into_iter()
+                .map(|path_config| {
+                    Ok(TargetHttpPathData {
+                        required_request_headers: path_config.required_request_headers,
+                        http_action: prepare(path_config.http_action)?,
+                    })
+                })
+                .collect::<std::io::Result<_>>()?;
+            path_configs.insert(path, path_data_vec);
+        }
+        let target = Self {
+            http_protocols,
+            http2,
+            h2_admission: super::h2::Admission::new(http2, Some(retired)),
+            path_configs,
+            default_http_action: prepare(default_http_action)?,
+            http_timeouts,
+        };
+        if http_protocols.http2 {
+            super::h2::validate_config(&target)?;
+        }
+        Ok(target)
+    }
 }
 
 pub(crate) struct TargetHttpPathData {
@@ -56,24 +135,11 @@ pub(crate) enum TargetHttpActionData {
 }
 
 impl TargetHttpActionData {
-    pub(crate) fn prepare(
-        action: HttpPathAction,
+    pub(super) fn prepare(
+        http_path_action: HttpPathAction,
+        options: BackendOptions,
         tunnels: &crate::tunnel::Registry,
     ) -> std::io::Result<Self> {
-        let mut prepared = Self::try_from(action)?;
-        if let Self::Forward { location_data, .. } = &mut prepared {
-            for location in location_data {
-                location.bind(tunnels)?;
-            }
-        }
-        Ok(prepared)
-    }
-}
-
-impl TryFrom<HttpPathAction> for TargetHttpActionData {
-    type Error = std::io::Error;
-
-    fn try_from(http_path_action: HttpPathAction) -> std::io::Result<Self> {
         Ok(match http_path_action {
             HttpPathAction::CloseConnection => TargetHttpActionData::CloseConnection,
             HttpPathAction::ServeMessage(HttpServeMessageConfig {
@@ -114,11 +180,12 @@ impl TryFrom<HttpPathAction> for TargetHttpActionData {
                     NEXT_ACTION.fetch_add(1, Ordering::Relaxed)
                 },
                 upstream_protocol,
-                location_data: locations
-                    .into_iter()
-                    .map(|location| TargetLocationData::for_http(location, upstream_protocol))
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .and_then(Destinations::new)?,
+                location_data: TargetLocationData::prepare_all(
+                    locations,
+                    Some(upstream_protocol),
+                    options,
+                    tunnels,
+                )?,
                 replacement_path,
                 request_header_patch,
                 response_header_patch,
@@ -149,7 +216,11 @@ mod tests {
                         response_headers: Default::default(),
                         response_id_header_name: Some(name.into()),
                     });
-                let result = TargetHttpActionData::try_from(config);
+                let result = TargetHttpActionData::prepare(
+                    config,
+                    crate::backend::tests::TEST_OPTIONS,
+                    &crate::tunnel::Registry::default(),
+                );
                 if name.eq_ignore_ascii_case("content-type") {
                     assert!(result
                         .err()

@@ -116,8 +116,6 @@ fn session(
             http_timeouts: crate::config::HttpTimeouts::default(),
         };
         super::handle_http_stream(
-            true,
-            None,
             &http,
             Box::new(proxy),
             &"127.0.0.1:12345".parse().unwrap(),
@@ -729,7 +727,7 @@ async fn static_paths_decode_filenames_but_reject_parent_segments() {
 #[tokio::test]
 async fn close_action_and_local_expect_rejection() {
     checked(async {
-        let (mut client, task) = session(TargetHttpActionData::CloseConnection, Trie::new(), None);
+        let (mut client, task) = session(action(json!("close")), Trie::new(), None);
         client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
         assert!(rest(&mut client).await.is_empty());
         task.finish().await;
@@ -1466,7 +1464,7 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
                 tls: false,
                 stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
                 cached_target: Some(super::CachedTarget { action: &default, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
-                addr: &address, tcp_nodelay: true, tcp_keepalive: None, timeouts: crate::config::HttpTimeouts::default(),
+                addr: &address, timeouts: crate::config::HttpTimeouts::default(),
             };
             let data = session.read_request(false).await?;
             let request = super::Request::new(data, "test#1".into(), &paths, &default)?;
@@ -1683,7 +1681,7 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
                         let http = crate::http::target::HttpTargetData { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
-                        super::handle_http_stream(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
+                        super::handle_http_stream(&http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
                         Box::new(connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap())
@@ -1800,7 +1798,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
                     let mut http = shutdown_target(root, addr, stall_addr);
                     http.path_configs
                         .insert("/partial".into(), vec![route(forward(partial_addr))]);
-                    super::handle_http_stream(true, None, &http, stream, &peer, None, tls).await
+                    super::handle_http_stream(&http, stream, &peer, None, tls).await
                 }));
                 let client = client.unwrap();
                 let mut client: Box<dyn AsyncStream> = if tls {

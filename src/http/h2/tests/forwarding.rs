@@ -15,8 +15,6 @@ pub(crate) fn h1_frontend(http: HttpTargetData) -> (UnixStream, Task<std::io::Re
     let (client, server) = UnixStream::pair().unwrap();
     let task = Task(tokio::spawn(async move {
         crate::http::handle_http_stream(
-            true,
-            None,
             &http,
             Box::new(server),
             &"127.0.0.1:1".parse().unwrap(),

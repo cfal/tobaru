@@ -80,9 +80,14 @@ include the client address before the method, and unanswered requests include
 the reason. Ordinary connection closes no longer produce
 `ERROR ... finished with error` lines.
 
-Some messages now come from another module, which every line shows and
-`RUST_LOG` can filter by. Messages about iptables moved from
-`tobaru::iptables_util` to `tobaru::firewall`.
+If you filter logs with `RUST_LOG`, update your filters for these messages.
+
+| Message | Previous module | New module |
+| --- | --- | --- |
+| iptables messages | `tobaru::iptables_util` | `tobaru::firewall` |
+| `Failed to set tcp_nodelay on target stream: ...` | `tobaru::tcp` | `tobaru::backend` |
+| `Failed to set tcp_keepalive on target stream: ...` | `tobaru::tcp` | `tobaru::backend` |
+| `HTTP target on ... has disabled http_timeouts: ...` | `tobaru::tcp` | `tobaru::http::target` |
 
 ## HTTP/2 interoperability
 

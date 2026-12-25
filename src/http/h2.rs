@@ -18,7 +18,6 @@ use super::{
 use crate::config::Http2Config;
 use crate::http::target::{HttpTargetData, TargetHttpActionData};
 use crate::net::stream::AsyncStream;
-use crate::tcp::{TargetActionData, TargetData};
 use body::{H2Body, H2Response};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
@@ -156,27 +155,19 @@ fn h2_error(error: h2::Error) -> std::io::Error {
 pub(crate) async fn handle(
     stream: Box<dyn AsyncStream>,
     addr: std::net::SocketAddr,
-    target: Arc<TargetData>,
+    target: Arc<HttpTargetData>,
     initial: Option<Vec<u8>>,
 ) -> std::io::Result<()> {
-    let TargetActionData::Http(http) = &target.action_data else {
-        unreachable!()
-    };
-    let _connection = http
+    let _connection = target
         .h2_admission
         .connections
         .clone()
         .try_acquire_owned()
         .map_err(|_| std::io::Error::other("max_connections reached"))?;
-    let config = http.http2;
-    let context = Arc::new(Context::new(
-        addr,
-        target.tcp_nodelay,
-        target.tcp_keepalive,
-        http,
-    ));
-    let mut reload = http.h2_admission.reload.clone();
-    let header_seconds = http
+    let config = target.http2;
+    let context = Arc::new(Context::new(addr, &target));
+    let mut reload = target.h2_admission.reload.clone();
+    let header_seconds = target
         .http_timeouts
         .request_header_timeout_secs
         .resolve(Some(config.header_timeout_secs));
@@ -225,7 +216,7 @@ pub(crate) async fn handle(
     let answered = Arc::new(AtomicBool::new(false));
     let mut admitted = 0;
     let limit = config.max_concurrent_streams.get();
-    let idle_timeout = http.http_timeouts.keepalive_idle_timeout_secs;
+    let idle_timeout = target.http_timeouts.keepalive_idle_timeout_secs;
     let idle_wait = || {
         crate::net::with_timeout(
             idle_timeout,
@@ -299,7 +290,7 @@ fn spawn_stream(
     request: Request<h2::RecvStream>,
     response: h2::server::SendResponse<Bytes>,
     context: Arc<Context>,
-    target: Arc<TargetData>,
+    target: Arc<HttpTargetData>,
     answered: Arc<AtomicBool>,
 ) {
     let mut access = Access::default();
@@ -339,7 +330,7 @@ async fn serve_stream(
     request: Request<h2::RecvStream>,
     mut stream_log: StreamLog,
     context: Arc<Context>,
-    target: Arc<TargetData>,
+    target: Arc<HttpTargetData>,
 ) {
     let stream_id = request.body().stream_id();
     let (parts, body) = request.into_parts();
@@ -355,13 +346,10 @@ async fn serve_stream(
     let mut body = H2Body::new(body);
     let access = &mut stream_log.access;
     let operation = async {
-        let TargetActionData::Http(http) = &target.action_data else {
-            unreachable!()
-        };
         let path = request.uri().path_and_query().unwrap().as_str().to_owned();
         let (base, action) = routing::find_matching_headers(
-            &http.path_configs,
-            &http.default_http_action,
+            &target.path_configs,
+            &target.default_http_action,
             &path,
             |name| {
                 routing::single_required_header(

@@ -25,7 +25,7 @@ pub(crate) fn log_detail(value: impl std::fmt::Display) -> String {
 
 // Preserves the result for callers without logging an already reported request again.
 #[derive(Debug)]
-pub(crate) struct Reported(io::Error);
+struct Reported(io::Error);
 
 impl std::fmt::Display for Reported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,4 +36,8 @@ impl std::error::Error for Reported {}
 
 pub(crate) fn reported(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), Reported(error))
+}
+
+pub(crate) fn is_reported(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<Reported>())
 }

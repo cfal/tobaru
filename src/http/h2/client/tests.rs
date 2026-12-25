@@ -1,5 +1,5 @@
 use super::super::tests::{
-    action, collect, configured_frontend, h2_backend, head, http_target, is_proxy_reset, runtime,
+    action, collect, configured_frontend, h2_backend, head, is_proxy_reset, runtime,
     shared_frontend, testing_context,
 };
 use super::super::Context;
@@ -390,7 +390,7 @@ async fn a_request_to_an_h1_backend_refused_by_the_physical_limit_keeps_the_turn
             .acquire_owned()
             .await
             .unwrap();
-        let target = http_target(http);
+        let target = Arc::new(http);
         let (mut client, _driver, _proxy) = shared_frontend(target.clone()).await;
         let (response, _) = client.send_request(upstream_request(), true).unwrap();
         assert!(is_proxy_reset(&response.await.unwrap_err()));

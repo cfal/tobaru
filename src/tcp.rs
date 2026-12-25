@@ -5,23 +5,21 @@ use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use log::{debug, error, warn};
-use radix_trie::Trie;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
 
-use crate::backend::{setup_target_stream, BackendFailure, TargetLocationData};
+use crate::backend::{setup_target_stream, BackendFailure, BackendOptions, TargetLocationData};
 use crate::config::{
-    parse_fingerprints, AlpnValue, HttpProtocol, HttpProtocols, HttpTcpActionConfig, IpMask,
-    IpMaskSelection, RawTcpActionConfig, TcpAction, TcpKeepaliveConfig, TcpKeepaliveOption,
-    TcpTargetConfig,
+    parse_fingerprints, AlpnValue, HttpProtocol, IpMask, IpMaskSelection, RawTcpActionConfig,
+    TcpAction, TcpKeepaliveOption, TcpTargetConfig,
 };
 use crate::firewall::{configure_iptables, Protocol};
-use crate::http::target::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
+use crate::http::target::HttpTargetData;
 use crate::net::accept_retry;
 use crate::net::copy::copy_bidirectional;
 use crate::net::counter::Counter;
 use crate::net::destinations::Destinations;
-use crate::net::failure::{idle_end, log_detail, reported, Reported, LOG_DETAIL_LIMIT};
+use crate::net::failure::{idle_end, is_reported, log_detail, reported, LOG_DETAIL_LIMIT};
 use crate::net::stream::{AsyncStream, EstablishedStream};
 use crate::tls::files::{tls_error, tls_pair_error};
 use crate::tls::{create_server_config, load_certs, load_private_key};
@@ -43,17 +41,11 @@ mod security_tests;
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct TargetData {
-    pub tcp_nodelay: bool,
-    pub tcp_keepalive: Option<TcpKeepaliveConfig>,
-    pub action_data: TargetActionData,
-}
-
-pub enum TargetActionData {
+enum TargetData {
     Raw {
         location_data: Destinations<TargetLocationData>,
     },
-    Http(Box<HttpTargetData>),
+    Http(Arc<HttpTargetData>),
 }
 
 enum TlsMode {
@@ -159,11 +151,10 @@ pub async fn prepare_tcp_server(
     let mut iptable_masks = vec![];
 
     for (config_order, target_config) in target_configs.into_iter().enumerate() {
+        let options = BackendOptions::from(&target_config);
         let TcpTargetConfig {
             allowlist,
             mut server_tls,
-            tcp_nodelay,
-            tcp_keepalive: target_tcp_keepalive,
             action,
             ..
         } = target_config;
@@ -180,98 +171,18 @@ pub async fn prepare_tcp_server(
                 .map_err(std::io::Error::other)?;
         }
 
-        let action_data = match action {
-            TcpAction::Raw(RawTcpActionConfig { locations }) => TargetActionData::Raw {
-                location_data: locations
-                    .into_iter()
-                    .map(|location| TargetLocationData::prepare(location, tunnels))
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .and_then(Destinations::new)?,
+        let target_data = Arc::new(match action {
+            TcpAction::Raw(RawTcpActionConfig { locations }) => TargetData::Raw {
+                location_data: TargetLocationData::prepare_all(locations, None, options, tunnels)?,
             },
-            TcpAction::Http(config) => {
-                let HttpTcpActionConfig {
-                    http_protocols,
-                    http2,
-                    http_timeouts,
-                    http_paths,
-                    default_http_action,
-                } = *config;
-                let http_protocols = HttpProtocols::resolve(http_protocols, server_tls.as_mut())?;
-                let http2 = *http2;
-                http2.validate()?;
-                let disabled: Vec<_> = [
-                    (
-                        "request_header_timeout_secs",
-                        http_timeouts
-                            .request_header_timeout_secs
-                            .resolve(Some(http2.header_timeout_secs)),
-                    ),
-                    (
-                        "keepalive_idle_timeout_secs",
-                        http_timeouts.keepalive_idle_timeout_secs,
-                    ),
-                    (
-                        "local_body_timeout_secs",
-                        if http_protocols.http1 {
-                            http_timeouts.local_body_timeout_secs
-                        } else {
-                            Some(http2.body_progress_timeout_secs)
-                        },
-                    ),
-                ]
-                .into_iter()
-                .filter_map(|(name, timeout)| timeout.is_none().then_some(name))
-                .collect();
-                if !disabled.is_empty() {
-                    warn!(
-                        "HTTP target on {} has disabled http_timeouts: {}",
-                        server_address,
-                        disabled.join(", ")
-                    );
-                }
-                let mut path_configs = Trie::new();
-                for (path, path_config_vec) in http_paths {
-                    let path_data_vec = path_config_vec
-                        .into_iter()
-                        .map(|path_config| {
-                            Ok(TargetHttpPathData {
-                                required_request_headers: path_config.required_request_headers,
-                                http_action: TargetHttpActionData::prepare(
-                                    path_config.http_action,
-                                    tunnels,
-                                )?,
-                            })
-                        })
-                        .collect::<std::io::Result<_>>()?;
-                    path_configs.insert(path, path_data_vec);
-                }
-                TargetActionData::Http(Box::new(HttpTargetData {
-                    http_protocols,
-                    http2,
-                    h2_admission: crate::http::h2::Admission::new(http2, Some(retired.clone())),
-                    path_configs,
-                    default_http_action: TargetHttpActionData::prepare(
-                        default_http_action,
-                        tunnels,
-                    )?,
-                    http_timeouts,
-                }))
-            }
-        };
-
-        if let TargetActionData::Http(http) = &action_data {
-            if http.http_protocols.http2 {
-                crate::http::h2::validate_config(http)?;
-            }
-        }
-
-        // Create target_data (needed for both TLS and non-TLS targets)
-        // Resolve keepalive config for target-side connections
-        let resolved_keepalive = target_tcp_keepalive.resolve_for_target();
-        let target_data = Arc::new(TargetData {
-            tcp_nodelay,
-            tcp_keepalive: resolved_keepalive,
-            action_data,
+            TcpAction::Http(config) => TargetData::Http(Arc::new(HttpTargetData::prepare(
+                *config,
+                server_tls.as_mut(),
+                server_address,
+                options,
+                tunnels,
+                retired.clone(),
+            )?)),
         });
 
         match server_tls {
@@ -439,7 +350,7 @@ pub async fn prepare_tcp_server(
                 if let Err(e) = result {
                     if let Some(backend) = BackendFailure::get(&e) {
                         warn!("{addr} {backend}");
-                    } else if !e.get_ref().is_some_and(|error| error.is::<Reported>()) {
+                    } else if !is_reported(&e) {
                         log::info!("{addr} connection ended: {}", log_detail(&e));
                     }
                 } else {
@@ -739,17 +650,10 @@ async fn run_stream_action_with_protocol(
     alpn: Option<Vec<u8>>,
     tls: bool,
 ) -> std::io::Result<()> {
-    match &target_data.action_data {
-        TargetActionData::Raw { location_data } => {
+    match target_data.as_ref() {
+        TargetData::Raw { location_data } => {
             let target_location = location_data.next();
-            let target_stream = match setup_target_stream(
-                addr,
-                target_location,
-                target_data.tcp_nodelay,
-                target_data.tcp_keepalive,
-            )
-            .await
-            {
+            let target_stream = match setup_target_stream(addr, target_location).await {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = source_stream.try_shutdown().await;
@@ -757,11 +661,11 @@ async fn run_stream_action_with_protocol(
                 }
             };
 
-            debug!("Copying: {} to {}", addr, target_location.location,);
+            debug!("Copying: {} to {}", addr, target_location,);
 
             relay(source_stream, target_stream, initial_data).await
         }
-        TargetActionData::Http(http) => {
+        TargetData::Http(http) => {
             let protocol = if tls {
                 if alpn.as_deref() == Some(b"h2") {
                     HttpProtocol::Http2
@@ -807,19 +711,10 @@ async fn run_stream_action_with_protocol(
                 ));
             }
             if protocol == HttpProtocol::Http2 {
-                return crate::http::h2::handle(source_stream, *addr, target_data, initial_data)
+                return crate::http::h2::handle(source_stream, *addr, http.clone(), initial_data)
                     .await;
             }
-            crate::http::handle_http_stream(
-                target_data.tcp_nodelay,
-                target_data.tcp_keepalive,
-                http,
-                source_stream,
-                addr,
-                initial_data,
-                tls,
-            )
-            .await
+            crate::http::handle_http_stream(http, source_stream, addr, initial_data, tls).await
         }
     }
 }
@@ -891,10 +786,15 @@ mod tests {
                         serde_json::json!({"address":"backend:443","client_tls":tls}),
                     )
                     .unwrap();
-                    let error = TargetLocationData::try_from(location)
-                        .err()
-                        .expect("accepted")
-                        .to_string();
+                    let error = TargetLocationData::prepare(
+                        location,
+                        None,
+                        crate::backend::tests::TEST_OPTIONS,
+                        &crate::tunnel::Registry::default(),
+                    )
+                    .err()
+                    .expect("accepted")
+                    .to_string();
                     assert!(
                         error.contains(&format!("client_tls.{setting}"))
                             && error.contains(path)

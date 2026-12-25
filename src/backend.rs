@@ -1,8 +1,10 @@
 //! Prepares backend destinations and connects to them over TCP, Unix sockets or tunnels.
 
 use crate::config::{
-    parse_fingerprints, Location, NetLocation, NoneOrOne, TcpKeepaliveConfig, TcpTargetLocation,
+    parse_fingerprints, HttpProtocol, Location, NetLocation, NoneOrOne, OneOrSome,
+    TcpKeepaliveConfig, TcpTargetConfig, TcpTargetLocation,
 };
+use crate::net::destinations::Destinations;
 use crate::net::failure::log_detail;
 use crate::net::resolve_host;
 use crate::net::stream::{AsyncStream, EstablishedStream};
@@ -15,53 +17,66 @@ use std::sync::Arc;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::time::Duration;
 
+#[derive(Clone, Copy)]
+pub(crate) struct BackendOptions {
+    tcp_nodelay: bool,
+    tcp_keepalive: Option<TcpKeepaliveConfig>,
+}
+
+impl From<&TcpTargetConfig> for BackendOptions {
+    fn from(target: &TcpTargetConfig) -> Self {
+        Self {
+            tcp_nodelay: target.tcp_nodelay,
+            tcp_keepalive: target.tcp_keepalive.resolve_for_target(),
+        }
+    }
+}
+
+enum Destination {
+    Address(NetLocation),
+    Path(std::path::PathBuf),
+    Tunnel {
+        name: String,
+        binding: crate::tunnel::Binding,
+    },
+}
+
 pub(crate) struct TargetLocationData {
-    pub(crate) location: Location,
-    pub(crate) tls_connector: Option<(tokio_rustls::TlsConnector, ServerName<'static>)>,
-    pub(crate) tunnel: Option<crate::tunnel::Binding>,
+    destination: Destination,
+    options: BackendOptions,
+    tls_connector: Option<(tokio_rustls::TlsConnector, ServerName<'static>)>,
+}
+
+impl std::fmt::Display for TargetLocationData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.destination {
+            Destination::Address(address) => address.fmt(f),
+            Destination::Path(path) => path.display().fmt(f),
+            Destination::Tunnel { name, .. } => f.write_str(name),
+        }
+    }
 }
 
 impl TargetLocationData {
-    pub(crate) fn prepare(
-        location: TcpTargetLocation,
+    pub(crate) fn prepare_all(
+        locations: OneOrSome<TcpTargetLocation>,
+        protocol: Option<HttpProtocol>,
+        options: BackendOptions,
         tunnels: &crate::tunnel::Registry,
-    ) -> std::io::Result<Self> {
-        let mut target = Self::try_from(location)?;
-        target.bind(tunnels)?;
-        Ok(target)
+    ) -> io::Result<Destinations<Self>> {
+        let entries = locations
+            .into_iter()
+            .map(|location| Self::prepare(location, protocol, options, tunnels))
+            .collect::<io::Result<Vec<_>>>()?;
+        Destinations::new(entries)
     }
 
-    pub(crate) fn bind(&mut self, tunnels: &crate::tunnel::Registry) -> std::io::Result<()> {
-        if let Location::Tunnel(reference) = &self.location {
-            self.tunnel = Some(tunnels.bind(reference)?);
-        }
-        Ok(())
-    }
-    pub(crate) fn for_http(
-        location: TcpTargetLocation,
-        protocol: crate::config::HttpProtocol,
-    ) -> std::io::Result<Self> {
-        let mut target = Self::try_from(location)?;
-        if protocol == crate::config::HttpProtocol::Http2 {
-            if let Some((connector, _)) = &mut target.tls_connector {
-                let mut config = connector.config().as_ref().clone();
-                if !config.alpn_protocols.is_empty() && config.alpn_protocols != [b"h2".to_vec()] {
-                    return Err(std::io::Error::other(
-                        "HTTP/2 backend requires ALPN h2 only",
-                    ));
-                }
-                config.alpn_protocols = vec![b"h2".to_vec()];
-                *connector = Arc::new(config).into();
-            }
-        }
-        Ok(target)
-    }
-}
-
-impl TryFrom<TcpTargetLocation> for TargetLocationData {
-    type Error = std::io::Error;
-
-    fn try_from(tcp_target_location: TcpTargetLocation) -> std::io::Result<Self> {
+    pub(crate) fn prepare(
+        tcp_target_location: TcpTargetLocation,
+        protocol: Option<HttpProtocol>,
+        options: BackendOptions,
+        tunnels: &crate::tunnel::Registry,
+    ) -> io::Result<Self> {
         let (location, client_tls) = tcp_target_location.into_components();
 
         let client_cert = if client_tls.has_client_cert() {
@@ -89,29 +104,46 @@ impl TryFrom<TcpTargetLocation> for TargetLocationData {
         // Only disable SNI when explicitly set to None (via YAML null)
         let enable_sni = !matches!(client_tls.sni_hostname(), NoneOrOne::None);
 
-        Ok(Self {
-            tunnel: None,
-            tls_connector: if client_tls.is_enabled() {
-                Some((
-                    crate::tls::create_client_config_with_cert(
-                        client_tls.should_verify(),
-                        client_cert,
-                        alpn_protocols,
-                        enable_sni,
-                        server_fingerprints,
-                    )
-                    .map_err(|e| match (client_tls.cert(), client_tls.key()) {
-                        (Some(cert), Some(key)) => tls_pair_error("client_tls", cert, key)(e),
-                        _ => e,
-                    })?
-                    .into(),
-                    backend_server_name(&location, client_tls.sni_hostname())?,
-                ))
-            } else {
-                None
+        let tls_connector = if client_tls.is_enabled() {
+            let mut config = crate::tls::create_client_config_with_cert(
+                client_tls.should_verify(),
+                client_cert,
+                alpn_protocols,
+                enable_sni,
+                server_fingerprints,
+            )
+            .map_err(|e| match (client_tls.cert(), client_tls.key()) {
+                (Some(cert), Some(key)) => tls_pair_error("client_tls", cert, key)(e),
+                _ => e,
+            })?;
+            let name = backend_server_name(&location, client_tls.sni_hostname())?;
+            if protocol == Some(HttpProtocol::Http2) {
+                if !config.alpn_protocols.is_empty() && config.alpn_protocols != [b"h2".to_vec()] {
+                    return Err(io::Error::other("HTTP/2 backend requires ALPN h2 only"));
+                }
+                Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec()];
+            }
+            Some((config.into(), name))
+        } else {
+            None
+        };
+        let destination = match location {
+            Location::Address(address) => Destination::Address(address),
+            Location::Path(path) => Destination::Path(path),
+            Location::Tunnel(ref reference) => Destination::Tunnel {
+                name: location.to_string(),
+                binding: tunnels.bind(reference)?,
             },
-            location,
+        };
+        Ok(Self {
+            destination,
+            options,
+            tls_connector,
         })
+    }
+
+    pub(crate) fn uses_tls(&self) -> bool {
+        self.tls_connector.is_some()
     }
 }
 
@@ -168,7 +200,7 @@ async fn maybe_wrap_tls<S: AsyncStream + 'static>(
 
 #[derive(Debug)]
 pub(crate) struct BackendFailure {
-    pub(crate) location: String,
+    location: String,
     cause: io::Error,
 }
 
@@ -177,7 +209,7 @@ impl BackendFailure {
         io::Error::new(
             cause.kind(),
             Self {
-                location: target.location.to_string(),
+                location: target.to_string(),
                 cause,
             },
         )
@@ -200,29 +232,19 @@ impl std::error::Error for BackendFailure {}
 pub(crate) async fn setup_target_stream(
     addr: &std::net::SocketAddr,
     target_location: &TargetLocationData,
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
 ) -> std::io::Result<Box<dyn AsyncStream>> {
-    Ok(
-        setup_http_target_stream(addr, target_location, tcp_nodelay, tcp_keepalive)
-            .await
-            .map_err(|error| BackendFailure::at(target_location, error))?
-            .io,
-    )
+    Ok(setup_http_target_stream(addr, target_location)
+        .await
+        .map_err(|error| BackendFailure::at(target_location, error))?
+        .io)
 }
 
 pub(crate) async fn setup_http_target_stream(
     addr: &std::net::SocketAddr,
     target_location: &TargetLocationData,
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
 ) -> std::io::Result<EstablishedStream> {
-    match target_location.location {
-        Location::Tunnel(_) => {
-            let binding = target_location
-                .tunnel
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("Unprepared tunnel destination"))?;
+    match &target_location.destination {
+        Destination::Tunnel { binding, .. } => {
             let deadline = tokio::time::Instant::now() + binding.setup_timeout();
             tokio::time::timeout_at(deadline, async {
                 let stream = binding.open(deadline).await?;
@@ -236,15 +258,15 @@ pub(crate) async fn setup_http_target_stream(
                 )
             })?
         }
-        Location::Address(NetLocation { ref address, port }) => {
-            let target_addr = resolve_host((address.as_str(), port)).await?;
+        Destination::Address(NetLocation { address, port }) => {
+            let target_addr = resolve_host((address.as_str(), *port)).await?;
             let tcp_stream = TcpStream::connect(target_addr).await?;
-            if tcp_nodelay {
+            if target_location.options.tcp_nodelay {
                 if let Err(e) = tcp_stream.set_nodelay(true) {
                     error!("Failed to set tcp_nodelay on target stream: {}", e);
                 }
             }
-            if let Some(keepalive_config) = tcp_keepalive {
+            if let Some(keepalive_config) = target_location.options.tcp_keepalive {
                 if let Err(e) = crate::net::socket::set_tcp_keepalive(
                     &tcp_stream,
                     Duration::from_secs(keepalive_config.idle_secs),
@@ -261,7 +283,7 @@ pub(crate) async fn setup_http_target_stream(
 
             maybe_wrap_tls(tcp_stream, target_location).await
         }
-        Location::Path(ref path_buf) => {
+        Destination::Path(path_buf) => {
             let unix_stream = UnixStream::connect(path_buf.as_path()).await?;
             debug!(
                 "Connected to unix domain socket: {} using local addr {:?}",
@@ -275,20 +297,107 @@ pub(crate) async fn setup_http_target_stream(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::config::HttpProtocol;
     use crate::test_util::identity;
     use crate::tls::{create_server_config, load_private_key};
     use std::net::{IpAddr, Ipv6Addr};
     use tokio::time::timeout;
+
+    pub(crate) const TEST_OPTIONS: BackendOptions = BackendOptions {
+        tcp_nodelay: true,
+        tcp_keepalive: None,
+    };
+
+    #[test]
+    fn prepared_backends_use_the_target_socket_options() {
+        use crate::config::TcpAction;
+        use crate::http::target::{HttpTargetData, TargetHttpActionData};
+        use serde_json::json;
+
+        let tunnels = crate::tunnel::Registry::default();
+        let forward = json!({"type": "forward", "location": "127.0.0.1:80"});
+        for (settings, nodelay, keepalive) in [
+            (json!({}), true, Some((120, 30))),
+            (
+                json!({"tcp_nodelay": false, "tcp_keepalive": true}),
+                false,
+                Some((120, 30)),
+            ),
+            (
+                json!({"tcp_nodelay": true, "tcp_keepalive": false}),
+                true,
+                None,
+            ),
+            (
+                json!({"tcp_keepalive": {"idle_secs": 77, "interval_secs": 19}}),
+                true,
+                Some((77, 19)),
+            ),
+        ] {
+            let check = |backend: &TargetLocationData| {
+                assert_eq!(backend.options.tcp_nodelay, nodelay);
+                assert_eq!(
+                    backend
+                        .options
+                        .tcp_keepalive
+                        .map(|k| (k.idle_secs, k.interval_secs)),
+                    keepalive
+                );
+            };
+            for mut config in [
+                json!({"location": "127.0.0.1:80"}),
+                json!({"default_http_action": forward, "http_paths": {"/route/": {"http_action": forward}}}),
+            ] {
+                config["allowlist"] = json!("127.0.0.1/32");
+                config
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(settings.as_object().unwrap().clone());
+                let target: TcpTargetConfig = serde_json::from_value(config).unwrap();
+                let options = BackendOptions::from(&target);
+                match target.action {
+                    TcpAction::Raw(raw) => {
+                        let backends =
+                            TargetLocationData::prepare_all(raw.locations, None, options, &tunnels)
+                                .unwrap();
+                        check(backends.next());
+                    }
+                    TcpAction::Http(config) => {
+                        let (_generation, retired) = tokio::sync::watch::channel(());
+                        let http = HttpTargetData::prepare(
+                            *config,
+                            None,
+                            "127.0.0.1:0".parse().unwrap(),
+                            options,
+                            &tunnels,
+                            retired,
+                        )
+                        .unwrap();
+                        let route = &http.path_configs.get("/route/").unwrap()[0];
+                        for action in [&http.default_http_action, &route.http_action] {
+                            let TargetHttpActionData::Forward { location_data, .. } = action else {
+                                unreachable!()
+                            };
+                            check(location_data.next());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn preparation_does_not_substitute_backend_tls_identities() {
         use serde_json::json;
 
         let prepare = |cfg| {
-            TargetLocationData::try_from(serde_json::from_value::<TcpTargetLocation>(cfg).unwrap())
+            TargetLocationData::prepare(
+                serde_json::from_value::<TcpTargetLocation>(cfg).unwrap(),
+                None,
+                TEST_OPTIONS,
+                &crate::tunnel::Registry::default(),
+            )
         };
         for cfg in [
             json!({"address":"127.0.0.1:443","client_tls":{"sni_hostname":"backend.0xff"}}),
@@ -362,7 +471,13 @@ mod tests {
                 "address": address, "client_tls": {"sni_hostname": sni}
             }))
             .unwrap();
-            let mut target = TargetLocationData::for_http(location, HttpProtocol::Http2).unwrap();
+            let mut target = TargetLocationData::prepare(
+                location,
+                Some(HttpProtocol::Http2),
+                TEST_OPTIONS,
+                &crate::tunnel::Registry::default(),
+            )
+            .unwrap();
             let (connector, _) = target.tls_connector.as_mut().unwrap();
             let mut config = connector.config().as_ref().clone();
             let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(

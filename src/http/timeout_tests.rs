@@ -22,8 +22,6 @@ fn session<'a>(
         reader: Some(line_reader::LineReader::new()),
         cached_target: None,
         addr,
-        tcp_nodelay: true,
-        tcp_keepalive: None,
         timeouts,
     }
 }

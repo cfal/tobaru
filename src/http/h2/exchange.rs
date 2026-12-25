@@ -5,7 +5,7 @@ use super::{
     Clients,
 };
 use crate::backend::setup_http_target_stream;
-use crate::config::{Http2Config, HttpProtocol, HttpTimeouts, TcpKeepaliveConfig};
+use crate::config::{Http2Config, HttpProtocol, HttpTimeouts};
 use crate::http::target::TargetHttpActionData;
 use crate::http::{
     bridge,
@@ -28,8 +28,6 @@ use tokio::io::AsyncWriteExt;
 
 pub(crate) struct Context {
     pub addr: std::net::SocketAddr,
-    pub nodelay: bool,
-    pub keepalive: Option<TcpKeepaliveConfig>,
     pub config: Http2Config,
     pub timeouts: HttpTimeouts,
     pub clients: Clients,
@@ -38,16 +36,9 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    pub fn new(
-        addr: std::net::SocketAddr,
-        nodelay: bool,
-        keepalive: Option<TcpKeepaliveConfig>,
-        http: &crate::http::target::HttpTargetData,
-    ) -> Self {
+    pub fn new(addr: std::net::SocketAddr, http: &crate::http::target::HttpTargetData) -> Self {
         Self {
             addr,
-            nodelay,
-            keepalive,
             config: http.http2,
             timeouts: http.http_timeouts,
             clients: Clients::default(),
@@ -230,7 +221,7 @@ pub(super) async fn forward(
         let location = location_data.next();
         let transport = progress(
             config.connect_timeout_secs.get(),
-            setup_http_target_stream(&context.addr, location, context.nodelay, context.keepalive),
+            setup_http_target_stream(&context.addr, location),
         )
         .await
         .map_err(|error| crate::backend::BackendFailure::at(location, error))?;

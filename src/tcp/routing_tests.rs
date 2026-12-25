@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{NoneOrSome, SniValue};
+use crate::config::{HttpProtocols, NoneOrSome, SniValue};
 use crate::test_util::identity;
 use crate::tls::client_hello::ParsedClientHello;
 

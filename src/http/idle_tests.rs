@@ -1,5 +1,7 @@
+use super::h2::tests::action;
 use super::*;
 use crate::test_util::{ReadStep, ScriptedIo};
+use serde_json::json;
 
 fn session<'a>(
     action: &'a TargetHttpActionData,
@@ -22,15 +24,13 @@ fn session<'a>(
             reader: line_reader::LineReader::new(),
         }),
         addr: &ADDRESS,
-        tcp_nodelay: true,
-        tcp_keepalive: None,
         timeouts: HttpTimeouts::default(),
     }
 }
 
 #[tokio::test]
 async fn idle_event_wins_when_both_sides_are_ready() {
-    let action = TargetHttpActionData::CloseConnection;
+    let action = action(json!("close"));
     for event in [
         ReadStep::Data(b"unsolicited".to_vec()),
         ReadStep::Eof,
@@ -50,7 +50,7 @@ async fn idle_event_wins_when_both_sides_are_ready() {
 
 #[tokio::test]
 async fn a_quiet_backend_survives_frontend_progress() {
-    let action = TargetHttpActionData::CloseConnection;
+    let action = action(json!("close"));
     let frontend = ScriptedIo::new([ReadStep::Data(b"GET / HTTP/1.1\r\n\r\n".to_vec())]);
     let mut session = session(&action, frontend, ScriptedIo::new([ReadStep::Pending]));
     session.read_request(false).await.unwrap();
@@ -59,7 +59,7 @@ async fn a_quiet_backend_survives_frontend_progress() {
 
 #[tokio::test]
 async fn backend_retirement_keeps_a_partially_parsed_frontend_head_and_body() {
-    let action = TargetHttpActionData::CloseConnection;
+    let action = action(json!("close"));
     let frontend = ScriptedIo::new([
         ReadStep::Data(b"POST /second HTTP/1.1\r\nHost: a.".to_vec()),
         ReadStep::Pending,

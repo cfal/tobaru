@@ -225,16 +225,8 @@ impl Clients {
                 // The outer deadline can cancel setup before the inner timeout fires.
                 *connecting = Some(location);
                 let connect = async {
-                    let transport = setup_http_target_stream(
-                        &context.addr,
-                        location,
-                        context.nodelay,
-                        context.keepalive,
-                    )
-                    .await?;
-                    if location.tls_connector.is_some()
-                        && transport.negotiated_alpn.as_deref() != Some(b"h2")
-                    {
+                    let transport = setup_http_target_stream(&context.addr, location).await?;
+                    if location.uses_tls() && transport.negotiated_alpn.as_deref() != Some(b"h2") {
                         return Err(invalid("Backend did not negotiate h2"));
                     }
                     let io = TimedIo::new(

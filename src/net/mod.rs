@@ -1,4 +1,4 @@
-//! Shared socket, stream, copy and timing helpers for networking.
+//! Shares socket, stream, copy, timing and connection failure handling across protocols.
 
 pub(crate) mod copy;
 pub(crate) mod counter;

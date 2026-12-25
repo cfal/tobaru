@@ -1,6 +1,6 @@
 use super::*;
-use crate::config::{Http2Config, HttpProtocol, Location};
-use crate::http::h2::tests::{action, collect, h2_backend, http_target, is_proxy_reset, runtime};
+use crate::config::{Http2Config, HttpProtocol};
+use crate::http::h2::tests::{action, collect, h2_backend, is_proxy_reset, runtime};
 use crate::test_util::{checked, closed_port, listener, pair, Task};
 use bytes::Bytes;
 use serde_json::json;
@@ -265,18 +265,10 @@ async fn label(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Res
 fn target(destinations: &[Site; 2]) -> Arc<TargetData> {
     let location_data = destinations
         .iter()
-        .map(|site| TargetLocationData {
-            location: Location::Address(site.address.to_string().parse().unwrap()),
-            tls_connector: None,
-            tunnel: None,
-        })
+        .map(|site| security_tests::backend(site.address))
         .collect::<Vec<_>>();
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Raw {
-            location_data: Destinations::new(location_data).unwrap(),
-        },
+    Arc::new(TargetData::Raw {
+        location_data: Destinations::new(location_data).unwrap(),
     })
 }
 
@@ -451,7 +443,7 @@ async fn http(
     };
     let mut config = Http2Config::default();
     config.max_backend_connections = limit.unwrap_or(config.max_backend_connections);
-    let target = http_target(runtime(
+    let http = runtime(
         action(json!({
             "type": "forward",
             "locations": locations,
@@ -459,7 +451,8 @@ async fn http(
         })),
         config,
         None,
-    ));
+    );
+    let target = Arc::new(TargetData::Http(Arc::new(http)));
     let client = if client == HttpProtocol::Http1 {
         Protocol::Http1
     } else {

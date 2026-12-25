@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ip_network_table_deps_treebitmap::{address::Address, IpLookupTable};
 
-use super::{TargetActionData, TargetData, TlsTargetData};
+use super::{TargetData, TlsTargetData};
 use crate::config::{IpMask, NoneOrSome, SniValue};
 use crate::hostname::trie::DomainTrie;
 use crate::tls::client_hello::ParsedClientHello;
@@ -36,7 +36,7 @@ impl IpTargets {
 
     pub fn direct_target(&self) -> Option<Arc<TargetData>> {
         let candidate = self.non_tls.as_ref()?;
-        if matches!(candidate.target.action_data, TargetActionData::Raw { .. }) {
+        if matches!(candidate.target.as_ref(), TargetData::Raw { .. }) {
             if self
                 .tls_prefix_len
                 .is_none_or(|prefix_len| candidate.prefix_len > prefix_len)
@@ -124,7 +124,7 @@ impl RoutingTable {
                 if self.non_tls.exact_match(address, prefix_len).is_none() {
                     self.non_tls.insert(address, prefix_len, target.clone());
                 }
-                if matches!(target.action_data, TargetActionData::Raw { .. })
+                if matches!(target.as_ref(), TargetData::Raw { .. })
                     && self.raw.exact_match(address, prefix_len).is_none()
                 {
                     self.raw.insert(address, prefix_len, target.clone());

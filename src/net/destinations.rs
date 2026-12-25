@@ -29,15 +29,6 @@ impl<T> Destinations<T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a mut Destinations<T> {
-    type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter_mut()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

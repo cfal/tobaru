@@ -33,7 +33,7 @@ use radix_trie::Trie;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::config::{HttpTimeouts, TcpKeepaliveConfig};
+use crate::config::HttpTimeouts;
 use crate::http::target::{HttpTargetData, TargetHttpActionData, TargetHttpPathData};
 use crate::net::copy::copy_bidirectional;
 use crate::net::stream::{AsyncStream, ResponseStream};
@@ -59,8 +59,6 @@ struct Session<'a> {
     reader: Option<line_reader::LineReader>,
     cached_target: Option<CachedTarget<'a>>,
     addr: &'a std::net::SocketAddr,
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
     timeouts: HttpTimeouts,
 }
 
@@ -196,8 +194,6 @@ impl<'a> Session<'a> {
 }
 
 pub async fn handle_http_stream(
-    tcp_nodelay: bool,
-    tcp_keepalive: Option<TcpKeepaliveConfig>,
     http: &HttpTargetData,
     stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
@@ -206,7 +202,7 @@ pub async fn handle_http_stream(
 ) -> std::io::Result<()> {
     let mut session = Session {
         access: Access::default(),
-        h2: h2::Context::new(*addr, tcp_nodelay, tcp_keepalive, http),
+        h2: h2::Context::new(*addr, http),
         tls,
         stream: ResponseStream::new(stream),
         reader: Some(initial_data.map_or_else(
@@ -215,8 +211,6 @@ pub async fn handle_http_stream(
         )),
         cached_target: None,
         addr,
-        tcp_nodelay,
-        tcp_keepalive,
         timeouts: http.http_timeouts,
     };
     let stream_id = format!("{:x}", rand::rng().random::<u64>());

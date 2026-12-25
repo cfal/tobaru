@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::Location;
+use crate::config::{HttpProtocols, TcpTargetLocation};
 use crate::test_util::{closed_port, identity, listener, pair, ReadStep, ScriptedIo};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,18 +22,19 @@ async fn inspect(
     }
 }
 
+pub(super) fn backend(address: SocketAddr) -> crate::backend::TargetLocationData {
+    crate::backend::TargetLocationData::prepare(
+        TcpTargetLocation::OnlyAddress(address.to_string().parse().unwrap()),
+        None,
+        crate::backend::tests::TEST_OPTIONS,
+        &crate::tunnel::Registry::default(),
+    )
+    .unwrap()
+}
+
 pub(super) fn raw_target(address: SocketAddr) -> Arc<TargetData> {
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Raw {
-            location_data: Destinations::new(vec![TargetLocationData {
-                location: Location::Address(address.to_string().parse().unwrap()),
-                tls_connector: None,
-                tunnel: None,
-            }])
-            .unwrap(),
-        },
+    Arc::new(TargetData::Raw {
+        location_data: Destinations::new(vec![backend(address)]).unwrap(),
     })
 }
 
@@ -726,7 +727,9 @@ async fn exchange(route: Route, backend: Backend, hello: &[u8], extra: usize) ->
     let failure = result.as_ref().err().and_then(BackendFailure::get);
     let detail = format!("{route:?}, {backend:?}: {result:?}");
     assert!(
-        failure.is_none_or(|failure| failure.location == address.to_string()),
+        failure.is_none_or(|failure| failure
+            .to_string()
+            .starts_with(&format!("cannot reach {address}: "))),
         "{detail}"
     );
     // Only a refused backend is reported as a backend failure, which the accept loop warns about.

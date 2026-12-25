@@ -61,13 +61,7 @@ impl<'a> Session<'a> {
         let TargetHttpActionData::Forward { location_data, .. } = action else {
             unreachable!("forward action required")
         };
-        let stream = setup_target_stream(
-            self.addr,
-            location_data.next(),
-            self.tcp_nodelay,
-            self.tcp_keepalive,
-        )
-        .await?;
+        let stream = setup_target_stream(self.addr, location_data.next()).await?;
         Ok(CachedTarget {
             action,
             stream,
