@@ -256,7 +256,10 @@ pub(super) fn strip_hop_headers(headers: &mut HeaderMap, request: bool) -> io::R
     let mut nominated = Vec::new();
     for value in headers.get_all("connection") {
         for token in value.as_bytes().split(|byte| *byte == b',') {
-            nominated.push(HeaderName::from_bytes(token.trim_ascii()).map_err(io_error)?);
+            let token = token.trim_ascii();
+            if !token.is_empty() {
+                nominated.push(HeaderName::from_bytes(token).map_err(io_error)?);
+            }
         }
     }
     for name in nominated {
@@ -338,6 +341,10 @@ pub(super) fn validate_response(response: &mut Response<()>, limit: usize) -> io
         return Err(invalid("Unsupported response status"));
     }
     if let Some(length) = content_length(response.headers())? {
+        if status == StatusCode::NO_CONTENT && length == 0 {
+            response.headers_mut().remove("content-length");
+            return Ok(());
+        }
         if status.is_informational()
             || status == StatusCode::NO_CONTENT
             || status == StatusCode::RESET_CONTENT && length != 0
@@ -561,5 +568,113 @@ mod tests {
             default_headers: Default::default(),
         };
         assert!(patched(&mut fields, Some(&changes), None, true, 65536).is_err());
+    }
+
+    #[test]
+    fn content_length_rules_by_status() {
+        for (name, status, lengths, connection, expected) in [
+            ("103 with 0", 103, &["0"][..], None, None),
+            ("103 with 5", 103, &["5"], None, None),
+            ("204 with 0", 204, &["0"], None, Some(None)),
+            ("204 with 0 twice", 204, &["0", "0"], None, Some(None)),
+            ("204 with 5", 204, &["5"], None, None),
+            ("205 with 0", 205, &["0"], None, Some(Some("0"))),
+            ("205 with 5", 205, &["5"], None, None),
+            ("304 with 0", 304, &["0"], None, Some(Some("0"))),
+            ("304 with 5", 304, &["5"], None, Some(Some("5"))),
+            ("200 with 5 twice", 200, &["5", "5"], None, Some(Some("5"))),
+            (
+                "204 naming length in Connection",
+                204,
+                &["5"],
+                Some("content-length"),
+                Some(None),
+            ),
+            (
+                "204 naming length in Connection with comma",
+                204,
+                &["5"],
+                Some("content-length,"),
+                Some(None),
+            ),
+        ] {
+            let mut response = Response::builder().status(status).body(()).expect(name);
+            for value in lengths {
+                response
+                    .headers_mut()
+                    .append("content-length", HeaderValue::from_str(value).expect(name));
+            }
+            if let Some(connection) = connection {
+                response
+                    .headers_mut()
+                    .insert("connection", HeaderValue::from_str(connection).expect(name));
+                strip_hop_headers(response.headers_mut(), false)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+            if let Some(expected) = expected {
+                let validated = validate_response(&mut response, 65536);
+                assert!(validated.is_ok(), "{name}: {validated:?}");
+                let actual: Vec<_> = response
+                    .headers()
+                    .get_all("content-length")
+                    .iter()
+                    .map(|value| value.to_str().expect(name))
+                    .collect();
+                assert_eq!(actual, expected.into_iter().collect::<Vec<_>>(), "{name}");
+            } else {
+                let error = validate_response(&mut response, 65536).expect_err(name);
+                assert_eq!(
+                    error.to_string(),
+                    "Content-Length on body-forbidden response",
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn connection_elements_ignore_empty_but_refuse_non_tokens() {
+        for (name, values, expected_private) in [
+            ("trailing comma", &["close, x-private,"][..], Some(false)),
+            ("leading comma", &[", x-private"], Some(false)),
+            ("double comma", &["close,, x-private"], Some(false)),
+            ("blank element", &["close, \t, x-private"], Some(false)),
+            (
+                "empty then nominated value",
+                &["", "x-private"],
+                Some(false),
+            ),
+            ("empty and comma values", &["", ","], Some(true)),
+            ("invalid name after comma", &["x-private, bad:name"], None),
+            (
+                "invalid name after double comma",
+                &["close,, bad name"],
+                None,
+            ),
+        ] {
+            for request in [false, true] {
+                let label = format!("{name} (request={request})");
+                let mut fields = HeaderMap::new();
+                for value in values {
+                    fields.append("connection", HeaderValue::from_str(value).expect(&label));
+                }
+                fields.insert("x-private", HeaderValue::from_static("secret"));
+                fields.insert("x-keep", HeaderValue::from_static("yes"));
+                if let Some(private_kept) = expected_private {
+                    strip_hop_headers(&mut fields, request)
+                        .unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert!(!fields.contains_key("connection"), "{label}");
+                    assert_eq!(fields.contains_key("x-private"), private_kept, "{label}");
+                    assert_eq!(
+                        fields.get("x-keep"),
+                        Some(&HeaderValue::from_static("yes")),
+                        "{label}"
+                    );
+                } else {
+                    assert!(strip_hop_headers(&mut fields, request).is_err(), "{label}");
+                    assert!(fields.contains_key("connection"), "{label}");
+                }
+            }
+        }
     }
 }

@@ -23,9 +23,9 @@ struct Row {
 
 // Forwarding columns are H1→H1, H1→H2, H2→H1, H2→H2. Local columns are H1, H2.
 // `required_key` makes the route need that x-key; other requests get the default answer "miss".
-// Requests target /public/a.txt at example.test. The H1 prefix marks H1-only
-// input fields. The >> separator precedes the next response. A space after
-// the status code belongs to the wire when the reason is empty.
+// Requests target /public/a.txt at example.test. The H1 and H2 prefixes mark
+// parts for that protocol only. The >> separator precedes the next response.
+// A space after the status code belongs to the wire when the reason is empty.
 // The direct proxy retains the backend reason. The H1 bridge supplies the
 // standard reason, chunks live streams and closes dedicated backend sockets.
 // Hex escapes represent opaque bytes. Ascending bodies use i % 251, descending
@@ -157,8 +157,9 @@ fn rows(files: &Files) -> Vec<Row> {
             name: "POST with 100 and 103",
             action: json!({}),
             request: "POST | content-length: 2 | expect: 100-continue | in",
-            answer: "100 Continue >> 103 Early Hints | link: </a> >> 200 Test | content-length: 3 | out",
+            answer: "100 Continue >> 103 Early Hints | link: </a> | H1 connection: content-length | H1 content-length: 5 >> 200 Test | content-length: 3 | out",
             // The upload waits for 100. H2 interim heads have no reason phrase.
+            // Connection nominates content-length so bridges strip it before length checks.
             backend: &[
                 "POST /public/a.txt HTTP/1.1 | content-length: 2 | expect: 100-continue | host: example.test | in | open",
                 "POST http://example.test/public/a.txt | content-length: 2 | expect: 100-continue | host: example.test | in",
@@ -166,10 +167,29 @@ fn rows(files: &Files) -> Vec<Row> {
                 "POST http://example.test/public/a.txt | content-length: 2 | expect: 100-continue | host: example.test | in",
             ],
             client: &[
-                "HTTP/1.1 100 Continue >> HTTP/1.1 103 Early Hints | link: </a> >> HTTP/1.1 200 Test | content-length: 3 | out | open",
+                "HTTP/1.1 100 Continue >> HTTP/1.1 103 Early Hints | connection: content-length | content-length: 5 | link: </a> >> HTTP/1.1 200 Test | content-length: 3 | out | open",
                 "HTTP/1.1 100 Continue >> HTTP/1.1 103 Early Hints | link: </a> >> HTTP/1.1 200 OK | connection: keep-alive | transfer-encoding: chunked | out | open",
                 "100 >> 103 | link: </a> >> 200 | content-length: 3 | out",
                 "100 >> 103 | link: </a> >> 200 | content-length: 3 | out",
+            ],
+        },
+        Row {
+            name: "103 with zero content-length then 200",
+            action: json!({}),
+            request: "GET",
+            answer: "103 Early Hints | content-length: 0 >> 200 Test | content-length: 2 | ok",
+            // Only direct H1 forwards the zero length on an interim head.
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
+                "GET http://example.test/public/a.txt | host: example.test",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 103 Early Hints | content-length: 0 >> HTTP/1.1 200 Test | content-length: 2 | ok | open",
+                "closed",
+                "closed",
+                "closed",
             ],
         },
         Row {
@@ -268,6 +288,84 @@ fn rows(files: &Files) -> Vec<Row> {
             ],
         },
         Row {
+            name: "204 with zero content-length",
+            action: json!({}),
+            request: "GET",
+            answer: "204 Test | content-length: 0",
+            // Only direct H1 keeps the zero length on 204.
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
+                "GET http://example.test/public/a.txt | host: example.test",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 204 Test | content-length: 0 | open",
+                "HTTP/1.1 204 No Content | connection: keep-alive | open",
+                "204",
+                "204",
+            ],
+        },
+        Row {
+            name: "204 with length nominated in Connection",
+            action: json!({}),
+            request: "GET",
+            answer: "204 Test | content-length: 5 | H1 connection: content-length,",
+            // Connection strips the nominated length before validation; H2
+            // backends send no Connection field, so their length stays refused.
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
+                "GET http://example.test/public/a.txt | host: example.test",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 204 Test | connection: content-length, | content-length: 5 | open",
+                "closed",
+                "204",
+                "closed",
+            ],
+        },
+        Row {
+            name: "204 with non-zero content-length",
+            action: json!({}),
+            request: "GET",
+            answer: "204 Test | content-length: 5",
+            // Only direct H1 keeps a non-zero length on 204.
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
+                "GET http://example.test/public/a.txt | host: example.test",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 204 Test | content-length: 5 | open",
+                "closed",
+                "closed",
+                "closed",
+            ],
+        },
+        Row {
+            name: "Connection with an empty element",
+            action: json!({}),
+            request: "GET | H1 connection: close,",
+            answer: "200 Test | content-length: 2 | H1 connection: close, | ok",
+            // Only direct H1 retains Connection fields. Its close token still
+            // closes both sockets even though the trailing comma is ignored.
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | connection: close, | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 200 Test | connection: close | content-length: 2 | ok | closed",
+                "HTTP/1.1 200 OK | connection: close | transfer-encoding: chunked | ok | closed",
+                "200 | content-length: 2 | ok",
+                "200 | content-length: 2 | ok",
+            ],
+        },
+        Row {
             name: "205 Reset Content",
             action: json!({}),
             request: "GET",
@@ -284,6 +382,26 @@ fn rows(files: &Files) -> Vec<Row> {
                 "HTTP/1.1 205 Reset Content | connection: keep-alive | content-length: 0 | open",
                 "205 | content-length: 0",
                 "205 | content-length: 0",
+            ],
+        },
+        Row {
+            name: "205 with non-zero content-length",
+            action: json!({}),
+            request: "GET",
+            answer: "205 Test | content-length: 5 | H2 12345 | eof",
+            // H2 backends send five DATA bytes so our own check sees the length;
+            // direct H1 forwards the head, then fails on the missing body at EOF.
+            backend: &[
+                "GET /public/a.txt HTTP/1.1 | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+                "GET http://example.test/public/a.txt | host: example.test",
+            ],
+            client: &[
+                "HTTP/1.1 205 Test | content-length: 5 | closed",
+                "closed",
+                "closed",
+                "closed",
             ],
         },
         Row {
@@ -561,7 +679,11 @@ fn input(text: &str, h2: bool) -> Message {
         let field = match part.strip_prefix("H1 ") {
             Some(_) if h2 => continue,
             Some(field) => field,
-            None => part,
+            None => match part.strip_prefix("H2 ") {
+                Some(_) if !h2 => continue,
+                Some(field) => field,
+                None => part,
+            },
         };
         if let Some((name, value)) = field.split_once(": ") {
             let (map, name) = match name.strip_prefix("trailer ") {
@@ -816,13 +938,19 @@ async fn backend(
         .map(|head| input(head, upstream_h2))
         .collect();
     let final_reply = script.pop().unwrap();
+    // Interim responses after a 100 go out while the client sends the body. Otherwise
+    // everything goes out at once, because the proxy closes after one that it refuses.
+    let continues = script
+        .first()
+        .is_some_and(|head| head.line.starts_with("100 "));
+    let late = script.split_off(if continues { script.len() } else { 0 });
     if upstream_h2 {
         let (address, _, task) = h2_backend(move |request, mut reply| {
             let observed = observed.clone();
-            let interim = script.clone();
+            let (early, late) = (script.clone(), late.clone());
             let mut response = final_reply.clone();
             async move {
-                for mut head in interim {
+                for mut head in early {
                     reply.send_informational(head.response()).unwrap();
                 }
                 let (parts, body) = request.into_parts();
@@ -835,6 +963,9 @@ async fn backend(
                         trailers,
                     })
                     .unwrap();
+                for mut head in late {
+                    reply.send_informational(head.response()).unwrap();
+                }
                 let end = response.body.is_empty() && response.trailers.is_empty();
                 let stream = reply.send_response(response.response(), end).unwrap();
                 if !end {
@@ -863,8 +994,14 @@ async fn backend(
             observed
                 .send(read(&mut socket, raw, false, false).await)
                 .unwrap();
-            socket.write_all(b"HTTP/1.1 ").await.unwrap();
-            socket.write_all(&final_reply.wire(false)).await.unwrap();
+            let mut reply = Vec::new();
+            for head in &late {
+                reply.extend_from_slice(b"HTTP/1.1 ");
+                reply.extend(head.wire(true));
+            }
+            reply.extend_from_slice(b"HTTP/1.1 ");
+            reply.extend(final_reply.wire(false));
+            socket.write_all(&reply).await.unwrap();
             if answer.ends_with(" | eof") {
                 socket.shutdown().await.unwrap();
                 if !dedicated {
@@ -949,8 +1086,17 @@ async fn h2_request(mut sender: h2::client::SendRequest<Bytes>, mut request: Mes
         let (request, stream) = upload.take().unwrap();
         request.send(stream);
     }
+    // Only the proxy's own INTERNAL_ERROR reset counts as a refusal. Local
+    // protocol errors, GOAWAY and I/O errors must fail with the error shown.
+    let is_proxy_reset = |error: &h2::Error| {
+        error.is_reset() && error.is_remote() && error.reason() == Some(h2::Reason::INTERNAL_ERROR)
+    };
     while let Some(info) = poll_fn(|cx| response.poll_informational(cx)).await {
-        let info = info.unwrap();
+        let info = match info {
+            Ok(info) => info,
+            Err(error) if is_proxy_reset(&error) => return reply,
+            Err(error) => panic!("informational response error: {error}"),
+        };
         let mut text = info.status().as_u16().to_string();
         append_fields(&mut text, info.headers(), "");
         reply.interim.push(text);
@@ -959,7 +1105,12 @@ async fn h2_request(mut sender: h2::client::SendRequest<Bytes>, mut request: Mes
             request.send(stream);
         }
     }
-    let (parts, body) = response.await.unwrap().into_parts();
+    let response = match response.await {
+        Ok(response) => response,
+        Err(error) if is_proxy_reset(&error) => return reply,
+        Err(error) => panic!("response error: {error}"),
+    };
+    let (parts, body) = response.into_parts();
     let (body, trailers) = collect(body).await;
     reply.message = Some(Message {
         line: parts.status.as_u16().to_string(),
