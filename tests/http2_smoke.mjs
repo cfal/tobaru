@@ -7,7 +7,7 @@ import { connect as tlsConnect } from 'node:tls';
 import { once } from 'node:events';
 import { mkdirSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { buffer, text } from 'node:stream/consumers';
+import { buffer } from 'node:stream/consumers';
 import { Smoke, startupRetry } from './smoke/lib.mjs';
 
 const smoke = new Smoke('tobaru-h2-smoke-');
@@ -128,7 +128,7 @@ function h1Get(port, options = {}) {
       ALPNProtocols: ['http/1.1'], rejectUnauthorized: false, agent: false, signal, ...options,
     }, response => {
       const alpn = response.socket.alpnProtocol;
-      text(response).then(body => resolve({ response, alpn, body }), reject);
+      buffer(response).then(body => resolve({ response, alpn, body: body.toString() }), reject);
     });
     request.on('error', reject);
   });
@@ -167,7 +167,7 @@ function h1ToH2Upload(port, payload, chunked) {
 function clearH1Get(port, method = 'GET', path = '/') {
   return new Promise((resolve, reject) => {
     const request = http.request({ hostname: '127.0.0.1', port, method, path, agent: false, signal }, response => {
-      text(response).then(resolve, reject);
+      buffer(response).then(body => resolve(body.toString()), reject);
     });
     request.on('error', reject);
     request.end();
@@ -551,9 +551,9 @@ try {
         let extra = malformed ? 'Host: secret-header-value\r\n' : '';
         if (repeat) extra = 'X-Key: secret-header-value\r\nX-Key: secret-header-value\r\n';
         socket.write(`GET ${url} HTTP/1.1\r\nHost: example.test\r\n${extra}Connection: close\r\n\r\n`);
-        const reply = await text(socket);
-        if (name === 'ok' || name === 'partial') assert.match(reply, /HTTP\/1.1 200/);
-        else assert.equal(reply, '');
+        const reply = await buffer(socket);
+        if (name === 'ok' || name === 'partial') assert.match(reply.toString(), /HTTP\/1.1 200/);
+        else assert.equal(reply.length, 0);
       } else {
         const headers = malformed ? { ':authority': 'example.test', host: 'secret-header-value' } : {};
         if (repeat) headers['x-key'] = ['secret-header-value', 'secret-header-value'];

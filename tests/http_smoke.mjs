@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { buffer, text } from 'node:stream/consumers';
+import { buffer } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { binary, Smoke, startupRetry } from './smoke/lib.mjs';
 
@@ -243,7 +243,7 @@ exit 1
     const stream = session.request({ ':path': '/' });
     const [headers] = await once(stream, 'response', { signal });
     assert.equal(headers[':status'], 200);
-    assert.equal(await text(stream), content);
+    assert.equal((await buffer(stream)).toString(), content);
     assert(!session.closed && !session.destroyed);
     // Established HTTP/1 sessions intentionally keep their old configuration.
     agent.destroy();

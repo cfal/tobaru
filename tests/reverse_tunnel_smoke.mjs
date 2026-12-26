@@ -7,7 +7,7 @@ import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { text } from 'node:stream/consumers';
+import { buffer } from 'node:stream/consumers';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 import { binary, canRetryStartup, Smoke } from './smoke/lib.mjs';
@@ -41,7 +41,8 @@ async function eventually(operation, milliseconds = 15_000) {
 function request(port, url, agent = false) {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: '127.0.0.1', port, path: url, agent, signal, timeout: 2000 }, response => {
-      text(response).then(body => resolve({ status: response.statusCode, headers: response.headers, body }), reject);
+      buffer(response).then(body =>
+        resolve({ status: response.statusCode, headers: response.headers, body: body.toString() }), reject);
     });
     req.on('timeout', () => req.destroy(new Error('HTTP timeout')));
     req.on('error', reject);

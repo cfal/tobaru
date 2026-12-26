@@ -144,9 +144,9 @@ pub(crate) fn closed_port() -> (TcpSocket, SocketAddr) {
 
 pub(crate) async fn pair() -> (TcpStream, TcpStream, SocketAddr) {
     let (listener, address) = listener().await;
-    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-    let (server, peer) = accepted.unwrap();
-    (client.unwrap(), server, peer)
+    let (client, (server, peer)) =
+        tokio::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+    (client, server, peer)
 }
 
 pub(crate) enum ReadStep {

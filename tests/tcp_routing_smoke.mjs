@@ -233,8 +233,9 @@ try {
   const warning = `cannot reach ${deadAddress}:`;
   await smoke.wait(child, `six ${warning} warnings and SNI mismatch logs for unmatched.example and no-alpn.example`, logs =>
     logs.split(warning).length >= 7 && logs.includes('unmatched.example') && logs.includes('no-alpn.example'), 'logs');
-  // The colon excludes clients that reuse the port of the dead backend.
-  const failures = smoke.entries(child, `${deadAddress}:`);
+  // A client can reuse the port of the dead backend, so its own address does not count.
+  const failures = smoke.entries(child, deadAddress).filter(line =>
+    line.replace(/^(\[[^\]]+\] (?:\[http\] )?)127\.0\.0\.1:\d+ /, '$1').includes(deadAddress));
   assert.equal(failures.length, 6);
   for (const start of expected) {
     const lines = failures.filter(line => line.includes(`] ${start} ${warning}`));

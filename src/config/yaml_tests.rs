@@ -181,23 +181,24 @@ fn repeated_keys_are_rejected_in_yaml_and_json_at_every_depth() {
 
 #[test]
 fn every_tracked_example_parses() {
-    let mut parsed = 0;
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|extension| extension != "yml") {
-            continue;
-        }
-        let name = path.display().to_string();
+    for name in [
+        "bookmarks.yml",
+        "first-config.yml",
+        "host_header_routing.yml",
+        "reverse_tunnel_client.yml",
+        "reverse_tunnel_public.yml",
+        "sni_passthrough.yml",
+        "wildcard_sni.yml",
+    ] {
+        let path = format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"));
         // The public tunnel example shows a placeholder where a fingerprint belongs.
         let text = std::fs::read_to_string(&path)
             .unwrap()
             .replace("<home-agent certificate SHA-256>", &"ab".repeat(32));
         let configs =
-            deserialize_configs(text, &name).unwrap_or_else(|error| panic!("{name}: {error}"));
+            deserialize_configs(text, name).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(!configs.is_empty(), "{name}");
-        parsed += 1;
     }
-    assert!(parsed > 0);
 }
 
 #[tokio::test]

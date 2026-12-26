@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { text } from 'node:stream/consumers';
+import { buffer } from 'node:stream/consumers';
 import { binary, Smoke } from './smoke/lib.mjs';
 
 const smoke = new Smoke('tobaru-static-cli-');
@@ -54,7 +54,8 @@ async function withServer(args, test) {
 function request(port, agent, method, path) {
   return new Promise((resolve, reject) => {
     const req = http.request({ hostname: '127.0.0.1', port, agent, method, path, signal }, response => {
-      text(response).then(body => resolve({ status: response.statusCode, headers: response.headers, body }), reject);
+      buffer(response).then(body =>
+        resolve({ status: response.statusCode, headers: response.headers, body: body.toString() }), reject);
     });
     req.on('error', reject);
     req.end();

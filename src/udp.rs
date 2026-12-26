@@ -949,26 +949,33 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn idle_cleanup_keeps_finished_association_until_queue_expiry() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let mut associations = empty_associations().await;
-            let client: SocketAddr = "127.0.0.1:4201".parse().unwrap();
-            let old = Instant::now();
-            let now = old + Duration::from_secs(500);
+            // The ended queue owns removal, whether or not the idle timeout has passed.
+            for idle in [Duration::ZERO, Duration::from_secs(500)] {
+                let mut associations = empty_associations().await;
+                let client: SocketAddr = "127.0.0.1:4201".parse().unwrap();
+                let last_active = Instant::now();
+                let ended_at = last_active + idle;
 
-            let task_id = insert_stub(&mut associations, client, old, async move { client });
-            while !associations.active[&client].join_handle.is_finished() {
-                tokio::task::yield_now().await;
+                let task_id = insert_stub(
+                    &mut associations,
+                    client,
+                    last_active,
+                    async move { client },
+                );
+                while !associations.active[&client].join_handle.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+
+                associations.record_end(ended_at, Ok((task_id, client)));
+                associations.cleanup(ended_at + Duration::from_millis(999));
+                assert_eq!(associations.active.len(), 1);
+                assert_eq!(associations.ended.len(), 1);
+
+                associations.cleanup(ended_at + Duration::from_secs(1));
+                assert!(associations.active.is_empty());
+                assert!(associations.ended.is_empty());
+                associations.tasks.shutdown().await;
             }
-
-            associations.record_end(now, Ok((task_id, client)));
-            // now is far past last_active + timeout_secs, but the ended queue owns removal.
-            associations.cleanup(now + Duration::from_millis(999));
-            assert_eq!(associations.active.len(), 1);
-            assert_eq!(associations.ended.len(), 1);
-
-            associations.cleanup(now + Duration::from_secs(1));
-            assert!(associations.active.is_empty());
-            assert!(associations.ended.is_empty());
-            associations.tasks.shutdown().await;
         })
         .await
         .expect("idle cleanup ended-association test timed out");
