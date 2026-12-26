@@ -1,5 +1,7 @@
 //! Serde wrappers for optional and one-or-more list values.
 
+use std::ops::{Deref, DerefMut};
+
 use serde::Deserialize;
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -61,15 +63,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NoneOrSome<T> {
 }
 
 impl<T> NoneOrSome<T> {
-    pub fn is_empty(&self) -> bool {
-        match self {
-            NoneOrSome::Unspecified => true,
-            NoneOrSome::None => true,
-            NoneOrSome::One(_) => false,
-            NoneOrSome::Some(v) => v.is_empty(),
-        }
-    }
-
     pub fn into_vec(self) -> Vec<T> {
         match self {
             NoneOrSome::Unspecified | NoneOrSome::None => vec![],
@@ -77,15 +70,16 @@ impl<T> NoneOrSome<T> {
             NoneOrSome::Some(v) => v,
         }
     }
+}
 
-    pub fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = &'a T> + Send + 'a>
-    where
-        T: Sync,
-    {
+impl<T> Deref for NoneOrSome<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
         match self {
-            NoneOrSome::Unspecified | NoneOrSome::None => Box::new(std::iter::empty()),
-            NoneOrSome::One(item) => Box::new(SingleItemIter(Some(item))),
-            NoneOrSome::Some(v) => Box::new(v.iter()),
+            NoneOrSome::Unspecified | NoneOrSome::None => &[],
+            NoneOrSome::One(item) => std::slice::from_ref(item),
+            NoneOrSome::Some(v) => v,
         }
     }
 }
@@ -124,45 +118,34 @@ impl<T> OneOrSome<T> {
             OneOrSome::Some(v) => v,
         }
     }
+}
 
-    pub fn into_iter(self) -> Box<dyn Iterator<Item = T> + Send>
-    where
-        T: Send + 'static,
-    {
-        match self {
-            OneOrSome::One(item) => Box::new(SingleItemIter(Some(item))),
-            OneOrSome::Some(v) => Box::new(v.into_iter()),
-        }
-    }
+impl<T> Deref for OneOrSome<T> {
+    type Target = [T];
 
-    pub fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = &'a T> + Send + 'a>
-    where
-        T: Sync,
-    {
+    fn deref(&self) -> &[T] {
         match self {
-            OneOrSome::One(item) => Box::new(SingleItemIter(Some(item))),
-            OneOrSome::Some(v) => Box::new(v.iter()),
-        }
-    }
-
-    pub fn iter_mut<'a>(&'a mut self) -> Box<dyn Iterator<Item = &'a mut T> + Send + 'a>
-    where
-        T: Send,
-    {
-        match self {
-            OneOrSome::One(item) => Box::new(SingleItemIter(Some(item))),
-            OneOrSome::Some(v) => Box::new(v.iter_mut()),
+            OneOrSome::One(item) => std::slice::from_ref(item),
+            OneOrSome::Some(v) => v,
         }
     }
 }
 
-struct SingleItemIter<T>(Option<T>);
+impl<T> DerefMut for OneOrSome<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            OneOrSome::One(item) => std::slice::from_mut(item),
+            OneOrSome::Some(v) => v,
+        }
+    }
+}
 
-impl<T> Iterator for SingleItemIter<T> {
+impl<T> IntoIterator for OneOrSome<T> {
     type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.take()
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
     }
 }
 
