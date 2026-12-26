@@ -2,55 +2,29 @@
 
 use std::collections::HashMap;
 
-struct DomainTrieNode<V> {
-    children: HashMap<String, DomainTrieNode<V>>,
+/// Label-level trie for matching hostnames against domain patterns.
+#[derive(Default)]
+pub struct DomainTrie<V> {
+    children: HashMap<String, Self>,
     wildcard_value: Option<V>,
     exact_value: Option<V>,
 }
 
-/// Derives Default manually to avoid requiring V: Default, since all fields
-/// default to empty/None regardless of V.
-impl<V> Default for DomainTrieNode<V> {
-    fn default() -> Self {
-        Self {
-            children: HashMap::new(),
-            wildcard_value: None,
-            exact_value: None,
-        }
-    }
-}
-
-/// Label-level trie for matching hostnames against domain patterns.
-pub struct DomainTrie<V> {
-    root: DomainTrieNode<V>,
-}
-
-impl<V> Default for DomainTrie<V> {
-    fn default() -> Self {
-        Self {
-            root: DomainTrieNode::default(),
-        }
-    }
-}
-
-impl<V> DomainTrie<V> {
+impl<V: Default> DomainTrie<V> {
     /// Returns a mutable reference to the value for a pattern, inserting
     /// `V::default()` if absent. Supports exact patterns, `*.` wildcards and
     /// `*`, but not `.`-shorthand patterns.
-    pub fn entry_or_default(&mut self, pattern: &str) -> &mut V
-    where
-        V: Default,
-    {
+    pub fn entry_or_default(&mut self, pattern: &str) -> &mut V {
         if let Some(suffix) = pattern.strip_prefix("*.") {
             let node = self.walk_to_node(suffix);
-            node.wildcard_value.get_or_insert_with(V::default)
+            node.wildcard_value.get_or_insert_default()
         } else if pattern == "*" {
-            self.root.wildcard_value.get_or_insert_with(V::default)
+            self.wildcard_value.get_or_insert_default()
         } else if pattern.starts_with('.') {
             panic!("entry_or_default does not support dot-shorthand patterns");
         } else {
             let node = self.walk_to_node(pattern);
-            node.exact_value.get_or_insert_with(V::default)
+            node.exact_value.get_or_insert_default()
         }
     }
 
@@ -58,9 +32,9 @@ impl<V> DomainTrie<V> {
     /// in reverse order (TLD first), and returns the final node.
     /// Labels are ASCII-lowercased so that lookup is case-insensitive.
     /// Strips a trailing dot (FQDN form) before splitting.
-    fn walk_to_node(&mut self, hostname: &str) -> &mut DomainTrieNode<V> {
+    fn walk_to_node(&mut self, hostname: &str) -> &mut Self {
         let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
-        let mut current = &mut self.root;
+        let mut current = self;
         for label in hostname.split('.').rev() {
             current = current
                 .children
@@ -82,8 +56,8 @@ impl<V> DomainTrie<V> {
 
         let lowered = hostname.to_ascii_lowercase();
         let label_count = lowered.split('.').count();
-        let mut current = &self.root;
-        if let Some(value) = &self.root.wildcard_value {
+        let mut current = self;
+        if let Some(value) = &self.wildcard_value {
             visit(0, value);
         }
 
