@@ -296,6 +296,15 @@ pub(crate) mod tests {
         tcp_keepalive: None,
     };
 
+    fn prepare(location: serde_json::Value, protocol: Option<HttpProtocol>) -> io::Result<Backend> {
+        Backend::prepare(
+            serde_json::from_value(location).unwrap(),
+            protocol,
+            TEST_OPTIONS,
+            &crate::tunnel::Registry::default(),
+        )
+    }
+
     #[test]
     fn client_tls_file_errors_name_the_setting_and_path() {
         let files = Files::new();
@@ -306,19 +315,8 @@ pub(crate) mod tests {
                 ("cert", serde_json::json!({"cert":path,"key":key})),
                 ("key", serde_json::json!({"cert":cert,"key":path})),
             ] {
-                let location = serde_json::from_value::<TcpTargetLocation>(
-                    serde_json::json!({"address":"backend:443","client_tls":tls}),
-                )
-                .unwrap();
-                let error = Backend::prepare(
-                    location,
-                    None,
-                    TEST_OPTIONS,
-                    &crate::tunnel::Registry::default(),
-                )
-                .err()
-                .expect("accepted")
-                .to_string();
+                let location = serde_json::json!({"address":"backend:443","client_tls":tls});
+                let error = prepare(location, None).err().expect("accepted").to_string();
                 assert!(
                     error.contains(&format!("client_tls.{setting}"))
                         && error.contains(path)
@@ -409,14 +407,7 @@ pub(crate) mod tests {
     fn preparation_does_not_substitute_backend_tls_identities() {
         use serde_json::json;
 
-        let prepare = |cfg| {
-            Backend::prepare(
-                serde_json::from_value::<TcpTargetLocation>(cfg).unwrap(),
-                None,
-                TEST_OPTIONS,
-                &crate::tunnel::Registry::default(),
-            )
-        };
+        let prepare = |location| prepare(location, None);
         for cfg in [
             json!({"address":"127.0.0.1:443","client_tls":{"sni_hostname":"backend.0xff"}}),
             json!({"address":"backend.0xff:443","client_tls":true}),
@@ -485,17 +476,10 @@ pub(crate) mod tests {
             ("other.example:443", None, false),
             ("other.example:443", Some("backend.example."), true),
         ] {
-            let location = serde_json::from_value(serde_json::json!({
+            let location = serde_json::json!({
                 "address": address, "client_tls": {"sni_hostname": sni}
-            }))
-            .unwrap();
-            let mut target = Backend::prepare(
-                location,
-                Some(HttpProtocol::Http2),
-                TEST_OPTIONS,
-                &crate::tunnel::Registry::default(),
-            )
-            .unwrap();
+            });
+            let mut target = prepare(location, Some(HttpProtocol::Http2)).unwrap();
             let (connector, _) = target.tls_connector.as_mut().unwrap();
             let mut config = connector.config().as_ref().clone();
             let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
