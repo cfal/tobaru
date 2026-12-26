@@ -47,7 +47,7 @@ pub(super) struct TlsTarget {
 }
 
 impl TlsTarget {
-    pub(super) fn prepare(
+    pub(super) async fn prepare(
         tls_config: &ServerTlsConfig,
         server_address: SocketAddr,
         config_order: usize,
@@ -73,7 +73,13 @@ impl TlsTarget {
                     server_address
                 );
             }
-            TlsMode::terminate(server_config(tls_config)?, &tls_config.alpn_protocols)
+            // Live connections share the runtime during a reload, so a stalled file system must
+            // not block it.
+            let config = tls_config.clone();
+            let config = tokio::task::spawn_blocking(move || server_config(&config))
+                .await
+                .map_err(io::Error::other)??;
+            TlsMode::terminate(config, &tls_config.alpn_protocols)
         };
 
         let mut ip_lookup_table = IpLookupTable::new();
@@ -207,8 +213,8 @@ mod tests {
     use crate::tcp::connection::security_tests;
     use crate::test_util::{Files, write_test_pems};
 
-    #[test]
-    fn prepared_tls_target_has_configured_handshake_timeout() {
+    #[tokio::test]
+    async fn prepared_tls_target_has_configured_handshake_timeout() {
         let files = Files::new();
         let (_, cert, key) = write_test_pems(&files);
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -229,6 +235,7 @@ mod tests {
                 &[],
                 security_tests::raw_target(address),
             )
+            .await
             .unwrap();
             assert_eq!(target.handshake_timeout_secs, expected);
         }

@@ -71,8 +71,8 @@ pub(super) fn deserialize_configs(
 }
 
 pub async fn load_runtime_config(
-    config_paths: Vec<String>,
-    config_urls: Vec<String>,
+    config_paths: &[String],
+    config_urls: &[String],
 ) -> std::io::Result<RuntimeConfig> {
     let mut groups: HashMap<String, Vec<IpMask>> = HashMap::new();
 
@@ -82,7 +82,7 @@ pub async fn load_runtime_config(
     let mut runtime = RuntimeConfig::default();
 
     for config_path in config_paths {
-        let config_str = tokio::fs::read_to_string(&config_path)
+        let config_str = tokio::fs::read_to_string(config_path)
             .await
             .map_err(|error| {
                 std::io::Error::new(
@@ -90,6 +90,7 @@ pub async fn load_runtime_config(
                     format!("cannot read config file {config_path}: {error}"),
                 )
             })?;
+        let config_path = config_path.clone();
         let configs =
             tokio::task::spawn_blocking(move || deserialize_configs(config_str, &config_path))
                 .await
@@ -159,7 +160,7 @@ pub async fn load_runtime_config(
     }
 
     for config_url in config_urls {
-        runtime.servers.push(load_url(&config_url).await?);
+        runtime.servers.push(load_url(config_url).await?);
     }
 
     Ok(runtime)

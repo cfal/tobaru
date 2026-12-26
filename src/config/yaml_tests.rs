@@ -202,7 +202,7 @@ fn every_tracked_example_parses() {
 
 #[tokio::test]
 async fn config_file_errors_name_the_file() {
-    let error = load_runtime_config(vec!["/does/not/exist.yml".into()], vec![])
+    let error = load_runtime_config(&["/does/not/exist.yml".into()], &[])
         .await
         .err()
         .expect("a missing config file was accepted");
@@ -475,7 +475,7 @@ async fn optional_tls_loads_as_a_tls_target_and_a_plain_one() {
     async fn load(files: &Files, text: &str) -> Vec<ServerConfig> {
         let path = files.0.join("config.yml");
         std::fs::write(&path, text).unwrap();
-        load_runtime_config(vec![path.to_str().unwrap().into()], vec![])
+        load_runtime_config(&[path.to_str().unwrap().into()], &[])
             .await
             .unwrap()
             .servers
