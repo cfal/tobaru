@@ -4,12 +4,11 @@ use crate::config::{HttpProtocols, IpMask, TcpTargetLocation};
 use crate::net::destinations::Destinations;
 use crate::tcp::tls::TlsTarget;
 use crate::test_util::{
-    ReadStep, ScriptedIo, client_hello, client_tls, closed_port, identity, listener, pair, records,
-    tls_identity,
+    Files, ReadStep, ScriptedIo, client_hello, client_tls, closed_port, listener, pair, records,
+    write_test_pems,
 };
-use crate::tls::create_server_config;
 use ip_network_table_deps_treebitmap::IpLookupTable;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -340,26 +339,22 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
     .unwrap();
 }
 
-fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTarget {
-    let identity = identity("localhost");
+async fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTarget {
+    let files = Files::new();
+    let (_, cert, key) = write_test_pems(&files);
     let fingerprints = if require_client_cert {
-        BTreeSet::from([vec![0; 32]])
+        vec!["00".repeat(32)]
     } else {
-        BTreeSet::new()
+        vec![]
     };
-    let config = create_server_config(
-        tls_identity(&identity),
-        fingerprints,
-        rustls::RootCertStore::empty(),
-    )
+    let config = serde_json::from_value(serde_json::json!({
+        "cert": cert, "key": key, "alpn_protocols": "h2",
+        "client_fingerprints": fingerprints, "handshake_timeout_secs": 1,
+    }))
     .unwrap();
-    let mut target = tls_target(address);
-    target.handshake_timeout_secs = std::num::NonZeroU64::new(1);
-    target.tls_mode = TlsMode::terminate(
-        config,
-        &serde_json::from_value(serde_json::json!(["h2"])).unwrap(),
-    );
-    target
+    TlsTarget::prepare(&config, address, 0, &[IpMask::all()], raw_target(address))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -374,7 +369,7 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
                 .unwrap();
             routes.insert_tls(
                 &Default::default(),
-                Arc::new(terminate_target(closed_address, require_client_cert)),
+                Arc::new(terminate_target(closed_address, require_client_cert).await),
             );
             let (client, server, peer) = pair().await;
             let proxy = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT);
@@ -416,7 +411,7 @@ async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
         routes
             .insert_non_tls(&[IpMask::all()], raw_target(raw_address))
             .unwrap();
-        let mut target = terminate_target(raw_address, false);
+        let mut target = terminate_target(raw_address, false).await;
         target.allow_no_alpn = !offers_alpn;
         routes.insert_tls(&Default::default(), Arc::new(target));
         let (mut client, server, peer) = pair().await;
