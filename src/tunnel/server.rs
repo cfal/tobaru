@@ -28,8 +28,7 @@ pub struct Server {
     pub tls: Arc<rustls::ServerConfig>,
     pub gate: Arc<Gate>,
     pub endpoint: Arc<Endpoint>,
-    pub peers: HashMap<String, Arc<Peer>>,
-    pub identities: HashMap<Vec<u8>, String>,
+    pub identities: HashMap<Vec<u8>, (String, Arc<Peer>)>,
     pub handshakes: Arc<Counter>,
     pub max_handshakes: usize,
 }
@@ -97,20 +96,19 @@ impl Server {
         .await?;
         drop(handshake);
         let fingerprint = tls::identity(stream.get_ref().1)?;
-        let identity = self.identities.get(&fingerprint).ok_or_else(unavailable)?;
+        let (name, known) = self.identities.get(&fingerprint).ok_or_else(unavailable)?;
         let first = before(deadline, protocol::read(&mut stream)).await?;
         match first {
-            Message::ControlHello { peer, services, .. } if peer == *identity => {
-                let peer = self.peers.get(&peer).ok_or_else(unavailable)?.clone();
-                Self::control(peer, fingerprint, services, stream, accepted).await
+            Message::ControlHello { peer, services, .. } if peer == *name => {
+                Self::control(known.clone(), fingerprint, services, stream, accepted).await
             }
             Message::DataHello {
                 peer,
                 session_id,
                 channel_id,
                 ..
-            } if peer == *identity => {
-                let peer = self.peers.get(&peer).ok_or_else(unavailable)?.clone();
+            } if peer == *name => {
+                let peer = known.clone();
                 let (session, credit, open) = {
                     let _gate = peer.gate.enter()?;
                     let session = peer.session(&session_id)?;

@@ -286,7 +286,7 @@ impl SessionState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{ends_at, expect_create_data, harness};
+    use super::super::test_support::{assert_released, ends_at, expect_create_data, harness};
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -357,10 +357,7 @@ mod tests {
         assert!(last.await.is_err());
         session.request_data(&peer).unwrap();
         assert!(messages.try_recv().is_err());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -382,11 +379,7 @@ mod tests {
         session.request_data(&peer).unwrap();
         assert!(messages.try_recv().is_err());
         assert!(session.state.lock().as_ref().unwrap().opens.is_empty());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.accepted.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
         assert!(!session.stop.is_cancelled());
     }
 
@@ -420,10 +413,7 @@ mod tests {
         assert_eq!(session.state.lock().as_ref().unwrap().credits.len(), 4);
         drop((callers, assigned));
         session.close();
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -449,10 +439,7 @@ mod tests {
         assert_eq!(peer.active.count(), 1);
         drop(assigned);
         assert!(caller.await.is_err());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -475,10 +462,7 @@ mod tests {
         let channel_id = expect_create_data(&mut messages);
         drop(session.attach(&channel_id, &[1]).unwrap());
         assert!(caller.await.is_err());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -553,9 +537,7 @@ mod tests {
         drop(first);
         session.request_data(&peer).unwrap();
         assert!(messages.try_recv().is_err());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -583,10 +565,7 @@ mod tests {
         drop(session.attach(&retry, &[1]).unwrap());
         assert_eq!(session.state.lock().as_ref().unwrap().failures, 0);
         assert!(caller.await.is_err());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -612,10 +591,7 @@ mod tests {
         let id = expect_create_data(&mut messages);
         drop(session.attach(&id, &[1]).unwrap());
         assert!(caller.await.is_err());
-        assert_eq!(peer.active.count(), 0);
-        assert_eq!(peer.pending.count(), 0);
-        assert_eq!(peer.physical.count(), 0);
-        assert_eq!(peer.endpoint.credits.count(), 0);
+        assert_released(&peer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -657,12 +633,8 @@ mod tests {
         assert!(second_caller.await.is_err());
         drop(controls);
         for peer in [&first, &second] {
-            assert_eq!(peer.active.count(), 0);
-            assert_eq!(peer.pending.count(), 0);
-            assert_eq!(peer.physical.count(), 0);
+            assert_released(peer);
         }
-        assert_eq!(endpoint.accepted.count(), 0);
-        assert_eq!(endpoint.credits.count(), 0);
         assert!(!first_session.stop.is_cancelled());
         assert!(!second_session.stop.is_cancelled());
     }

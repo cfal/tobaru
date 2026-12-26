@@ -1,5 +1,8 @@
-use super::super::test_support::{Tls, ends_at, expect_create_data, harness, settle};
+use super::super::test_support::{
+    Tls, assert_released, ends_at, expect_create_data, harness, settle,
+};
 use super::*;
+use crate::test_util::{listener, pair};
 use std::task::Poll;
 use tokio::io::AsyncReadExt;
 use tokio::time::{timeout, timeout_at};
@@ -26,22 +29,13 @@ async fn channel(
     )
 }
 
-fn assert_released(peer: &Peer) {
-    assert_eq!(peer.active.count(), 0);
-    assert_eq!(peer.pending.count(), 0);
-    assert_eq!(peer.physical.count(), 0);
-    assert_eq!(peer.endpoint.accepted.count(), 0);
-    assert_eq!(peer.endpoint.credits.count(), 0);
-}
-
 fn hub(peer: &Arc<Peer>, tls: &Tls) -> Arc<Server> {
     Arc::new(Server {
         address: "0.0.0.0:0".parse().unwrap(),
         tls: tls.server.clone(),
         gate: peer.gate.clone(),
         endpoint: peer.endpoint.clone(),
-        peers: HashMap::from([("home".into(), peer.clone())]),
-        identities: HashMap::from([(tls.fingerprint.clone(), "home".into())]),
+        identities: HashMap::from([(tls.fingerprint.clone(), ("home".into(), peer.clone()))]),
         handshakes: Arc::default(),
         max_handshakes: 16,
     })
@@ -433,7 +427,6 @@ async fn retirement_interrupts_accept_backoff() {
         tls: Tls::new().server,
         gate: gate.clone(),
         endpoint: Arc::new(Endpoint::new(Arc::default(), Arc::default(), 16)),
-        peers: HashMap::new(),
         identities: HashMap::new(),
         handshakes: Arc::default(),
         max_handshakes: 16,
@@ -586,11 +579,7 @@ async fn authenticated_attachment_cannot_commit_after_retirement_or_replacement(
         session.request_data(&peer).unwrap();
         let channel_id = expect_create_data(&mut messages);
         let server = hub(&peer, &tls);
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-            .await
-            .unwrap();
-        let (accepted, _) = listener.accept().await.unwrap();
+        let (tcp, accepted, _) = pair().await;
         let s = server.clone();
         let worker = tokio::spawn(async move {
             let permit = s.endpoint.accept().unwrap();
@@ -686,12 +675,7 @@ async fn authenticated_control_replacement_closes_old_demand_and_preserves_new_s
 
     let tls = Tls::new();
     let (peer, _, _) = harness(1);
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = (
-        std::net::Ipv4Addr::LOCALHOST,
-        listener.local_addr().unwrap().port(),
-    )
-        .into();
+    let (listener, address) = listener().await;
     let server = hub(&peer, &tls);
     let worker = tokio::spawn(async move { server.accept_connections(|| listener.accept()).await });
     let (mut old_control, old_id) = register(&tls, address).await;
@@ -757,15 +741,7 @@ async fn stalled_tls_uses_the_remaining_connection_deadline() {
     let tls = Tls::new();
     let (peer, _, _) = harness(1);
     let server = hub(&peer, &tls);
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let (mut tcp, accepted) = timeout(Duration::from_secs(5), async {
-        let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-            .await
-            .unwrap();
-        (tcp, listener.accept().await.unwrap().0)
-    })
-    .await
-    .unwrap();
+    let (mut tcp, accepted, _) = pair().await;
     let permit = server.endpoint.accept().unwrap();
     let handshake = server.handshakes.acquire(server.max_handshakes).unwrap();
     let s = server.clone();
@@ -801,15 +777,7 @@ async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
         let tls = Tls::new();
         let (peer, _, _) = harness(1);
         let server = hub(&peer, &tls);
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let (tcp, accepted) = timeout(Duration::from_secs(5), async {
-            let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-                .await
-                .unwrap();
-            (tcp, listener.accept().await.unwrap().0)
-        })
-        .await
-        .unwrap();
+        let (tcp, accepted, _) = pair().await;
         let permit = server.endpoint.accept().unwrap();
         let handshake = server.handshakes.acquire(server.max_handshakes).unwrap();
         let s = server.clone();
@@ -879,8 +847,7 @@ async fn admission_rejection_preserves_demand_and_recovers_after_capacity_is_rel
         } else {
             peer.endpoint.accept().unwrap()
         };
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = ("127.0.0.1", listener.local_addr().unwrap().port());
+        let (listener, address) = listener().await;
         let s = server.clone();
         let worker = tokio::spawn(async move { s.accept_connections(|| listener.accept()).await });
         let rejected = timeout(Duration::from_secs(2), async {

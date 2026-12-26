@@ -106,7 +106,6 @@ impl Store {
                     .get(format!("endpoint/{}/credits", server.address)),
                 server.max_connections,
             ));
-            let mut peers = HashMap::new();
             let mut identities = HashMap::new();
             for (name, policy) in &server.peers {
                 let key = format!("peer/{}/{name}", server.tunnel_server);
@@ -119,20 +118,18 @@ impl Store {
                     self.counters.get(format!("{key}/physical")),
                 ));
                 for pin in crate::config::process_fingerprints(&policy.client_fingerprints)? {
-                    identities.insert(pin, name.clone());
+                    identities.insert(pin, (name.clone(), peer.clone()));
                 }
                 prepared
                     .registry
                     .0
-                    .insert((server.tunnel_server.clone(), name.clone()), peer.clone());
-                peers.insert(name.clone(), peer);
+                    .insert((server.tunnel_server.clone(), name.clone()), peer);
             }
             let runtime = Arc::new(server::Server {
                 address: server.address,
                 tls: tls::server(server)?,
                 gate: gate.clone(),
                 endpoint,
-                peers,
                 identities,
                 handshakes: self
                     .counters
@@ -159,7 +156,7 @@ impl Store {
                 active: self.counters.get(format!("{key}/active")),
                 sockets: self.counters.get(format!("{key}/sockets")),
                 local_dials: self.counters.get(format!("{key}/local_dials")),
-                data_dial_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+                data_dial_slots: tokio::sync::Semaphore::new(4),
                 data_setup_jobs: self.counters.get(format!("{key}/jobs")),
             });
             prepared.tasks.push(Box::pin(runtime.run()));

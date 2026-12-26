@@ -1,21 +1,10 @@
 use super::*;
-use crate::test_util::{Files, identity};
-
-fn identity_files() -> Files {
-    let files = Files::new();
-    let identity = identity("localhost");
-    std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
-    std::fs::write(
-        files.0.join("key.pem"),
-        identity.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    files
-}
+use crate::test_util::{Files, write_test_pems};
 
 #[test]
 fn preparation_reuses_accounting_after_removal_and_lower_limits() {
-    let files = identity_files();
+    let files = Files::new();
+    write_test_pems(&files);
     let mut config =
         RuntimeConfig {
             tunnel_servers: vec![serde_json::from_value(serde_json::json!({

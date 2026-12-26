@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, timeout_at};
 
@@ -47,6 +47,15 @@ pub fn expect_create_data(messages: &mut mpsc::Receiver<Message>) -> Id {
         panic!("expected creation credit")
     };
     channel_id
+}
+
+#[track_caller]
+pub fn assert_released(peer: &Peer) {
+    assert_eq!(peer.active.count(), 0);
+    assert_eq!(peer.pending.count(), 0);
+    assert_eq!(peer.physical.count(), 0);
+    assert_eq!(peer.endpoint.accepted.count(), 0);
+    assert_eq!(peer.endpoint.credits.count(), 0);
 }
 
 pub fn harness(active: usize) -> (Arc<Peer>, Arc<Session>, mpsc::Receiver<Message>) {
@@ -106,27 +115,23 @@ impl Tls {
     // Needs a running clock or `settle`; paused time can expire before socket I/O completes.
     pub async fn pair(&self) -> (ServerIo, tokio_rustls::client::TlsStream<TcpStream>) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-            let address = ("127.0.0.1", listener.local_addr().unwrap().port());
-            let (server, client) = tokio::join!(
+            let (client, server, _) = crate::test_util::pair().await;
+            client.set_nodelay(true).unwrap();
+            server.set_nodelay(true).unwrap();
+            tokio::join!(
                 async {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    socket.set_nodelay(true).unwrap();
                     tokio_rustls::TlsAcceptor::from(self.server.clone())
-                        .accept(socket)
+                        .accept(server)
                         .await
                         .unwrap()
                 },
                 async {
-                    let socket = TcpStream::connect(address).await.unwrap();
-                    socket.set_nodelay(true).unwrap();
                     self.connector
-                        .connect("localhost".try_into().unwrap(), socket)
+                        .connect("localhost".try_into().unwrap(), client)
                         .await
                         .unwrap()
                 },
-            );
-            (server, client)
+            )
         })
         .await
         .expect("TLS pair setup timed out")
