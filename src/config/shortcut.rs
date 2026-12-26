@@ -9,14 +9,12 @@ use percent_encoding::percent_decode_str;
 use url::Url;
 
 use super::location::TcpTargetLocationConfig;
-use super::server::{
-    default_tcp_max_connections, default_udp_max_associations, default_udp_queue_capacity,
-};
+use super::server::default_udp_queue_capacity;
 use super::{
     ClientTlsConfig, HttpPathAction, HttpProtocols, HttpServeDirectoryConfig, HttpTcpActionConfig,
     HttpTimeouts, IpMask, IpMaskSelection, Location, OneOrSome, RawTcpActionConfig, ServerConfig,
     TargetConfigs, TcpAction, TcpKeepaliveOption, TcpTargetConfig, TcpTargetLocation,
-    UdpTargetConfig,
+    UdpTargetConfig, invalid_input,
 };
 
 pub async fn static_http_server(
@@ -31,10 +29,9 @@ pub async fn static_http_server(
         )
     })?;
     if !tokio::fs::metadata(&root).await?.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("HTTP serving root is not a directory: {directory:?}"),
-        ));
+        return Err(invalid_input(format!(
+            "HTTP serving root is not a directory: {directory:?}"
+        )));
     }
     log::info!("Serving directory: {}", root.display());
     if !address.ip().to_canonical().is_loopback() {
@@ -51,59 +48,56 @@ pub async fn static_http_server(
         )]),
         response_id_header_name: None,
     });
-    let target = TcpTargetConfig {
-        allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
-        server_tls: None,
-        tcp_nodelay: true,
-        tcp_keepalive: TcpKeepaliveOption::default(),
-        action: TcpAction::Http(Box::new(HttpTcpActionConfig {
+    Ok(tcp_server(
+        address,
+        TcpAction::Http(Box::new(HttpTcpActionConfig {
             http_protocols: HttpProtocols::BOTH,
             http2: Box::default(),
             http_timeouts: HttpTimeouts::default(),
             http_paths: HashMap::new(),
             default_http_action,
         })),
-    };
-    Ok(ServerConfig {
+    ))
+}
+
+/// Builds a TCP listener without firewall rules that sends all clients to one target.
+fn tcp_server(address: SocketAddr, action: TcpAction) -> ServerConfig {
+    ServerConfig {
         address,
         use_iptables: false,
         target_configs: TargetConfigs::Tcp {
-            tcp_max_connections: default_tcp_max_connections(),
+            tcp_max_connections: None,
             tcp_nodelay: true,
             tcp_keepalive: TcpKeepaliveOption::default(),
-            targets: Box::new(OneOrSome::One(target)),
+            targets: Box::new(OneOrSome::One(TcpTargetConfig {
+                allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
+                server_tls: None,
+                tcp_nodelay: true,
+                tcp_keepalive: TcpKeepaliveOption::default(),
+                action,
+            })),
         },
-    })
+    }
 }
 
 pub(super) async fn load_url(config_url: &str) -> std::io::Result<ServerConfig> {
-    let url = Url::parse(config_url).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Failed to parse url: {}", e),
-        )
-    })?;
+    let url =
+        Url::parse(config_url).map_err(|e| invalid_input(format!("Failed to parse url: {}", e)))?;
 
     // query_pairs decodes once, but replaces invalid UTF-8; reject it before parsing.
     if let Some(query) = url.query() {
         percent_decode_str(query)
             .decode_utf8()
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            .map_err(invalid_input)?;
     }
 
-    let host = url.host().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "No host specified in URL format",
-        )
-    })?;
+    let host = url
+        .host()
+        .ok_or_else(|| invalid_input("No host specified in URL format"))?;
 
-    let port = url.port().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "No port specified in URL format",
-        )
-    })?;
+    let port = url
+        .port()
+        .ok_or_else(|| invalid_input("No port specified in URL format"))?;
 
     let address = match host {
         url::Host::Ipv4(ip) => SocketAddr::new(ip.into(), port),
@@ -111,114 +105,70 @@ pub(super) async fn load_url(config_url: &str) -> std::io::Result<ServerConfig> 
         url::Host::Domain(host) => tokio::net::lookup_host((host, port))
             .await?
             .next()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Unable to resolve bind address",
-                )
-            })?,
+            .ok_or_else(|| invalid_input("Unable to resolve bind address"))?,
     };
 
     let config = match url.scheme() {
         "tcp" => {
             let mut locations = vec![];
 
-            for (query_key, query_value) in url.query_pairs().into_owned() {
-                match query_key.as_str() {
-                    "target" | "target-address" => {
-                        locations.push(TcpTargetLocation::Config(TcpTargetLocationConfig {
-                            location: Location::Address(query_value.parse()?),
-                            client_tls: ClientTlsConfig::default(),
-                        }));
-                    }
-                    "target-path" => {
-                        locations.push(TcpTargetLocation::Config(TcpTargetLocationConfig {
-                            location: Location::Path(PathBuf::from(query_value)),
-                            client_tls: ClientTlsConfig::default(),
-                        }));
-                    }
-                    unknown_key => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unknown TCP URL query key: {}", unknown_key),
-                        ));
-                    }
-                }
+            for (key, value) in url.query_pairs() {
+                let location = match &*key {
+                    "target" | "target-address" => Location::Address(value.parse()?),
+                    "target-path" => Location::Path(PathBuf::from(value.into_owned())),
+                    _ => return Err(invalid_input(format!("unknown TCP URL query key: {key}"))),
+                };
+                locations.push(TcpTargetLocation::Config(TcpTargetLocationConfig {
+                    location,
+                    client_tls: ClientTlsConfig::default(),
+                }));
             }
 
             if locations.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "No target locations specified in URL query",
-                ));
+                return Err(invalid_input("No target locations specified in URL query"));
             }
 
-            let tcp_target_config = TcpTargetConfig {
-                allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
-                server_tls: None,
-                tcp_nodelay: true,
-                tcp_keepalive: TcpKeepaliveOption::default(),
-                action: TcpAction::Raw(RawTcpActionConfig {
+            tcp_server(
+                address,
+                TcpAction::Raw(RawTcpActionConfig {
                     locations: OneOrSome::Some(locations),
                 }),
-            };
-
-            Ok(ServerConfig {
-                address,
-                use_iptables: false,
-                target_configs: TargetConfigs::Tcp {
-                    tcp_max_connections: default_tcp_max_connections(),
-                    tcp_nodelay: true,
-                    tcp_keepalive: TcpKeepaliveOption::default(),
-                    targets: Box::new(OneOrSome::One(tcp_target_config)),
-                },
-            })
+            )
         }
         "udp" => {
             let mut addresses = vec![];
 
-            for (query_key, query_value) in url.query_pairs().into_owned() {
-                match query_key.as_str() {
-                    "target" | "target-address" => {
-                        addresses.push(query_value.parse()?);
-                    }
-                    unknown_key => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unknown UDP URL query key: {}", unknown_key),
-                        ));
-                    }
+            for (key, value) in url.query_pairs() {
+                match &*key {
+                    "target" | "target-address" => addresses.push(value.parse()?),
+                    _ => return Err(invalid_input(format!("unknown UDP URL query key: {key}"))),
                 }
             }
 
             if addresses.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "No target addresses specified in URL query",
-                ));
+                return Err(invalid_input("No target addresses specified in URL query"));
             }
 
-            let udp_target_config = UdpTargetConfig {
-                addresses: OneOrSome::Some(addresses),
-                allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
-                association_timeout_secs: None,
-            };
-
-            Ok(ServerConfig {
+            ServerConfig {
                 address,
                 use_iptables: false,
                 target_configs: TargetConfigs::Udp {
-                    udp_max_associations: default_udp_max_associations(),
+                    udp_max_associations: None,
                     udp_queue_capacity: default_udp_queue_capacity(),
-                    targets: OneOrSome::One(udp_target_config),
+                    targets: OneOrSome::One(UdpTargetConfig {
+                        addresses: OneOrSome::Some(addresses),
+                        allowlist: OneOrSome::One(IpMaskSelection::Literal(IpMask::all())),
+                        association_timeout_secs: None,
+                    }),
                 },
-            })
+            }
         }
-        unknown_scheme => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Unknown URL scheme: {}", unknown_scheme),
-        )),
-    }?;
+        unknown_scheme => {
+            return Err(invalid_input(format!(
+                "Unknown URL scheme: {unknown_scheme}"
+            )));
+        }
+    };
     if !address.ip().to_canonical().is_loopback() {
         warn!(
             "URL shortcut on {} allows all source addresses with built-in firewall rules disabled",

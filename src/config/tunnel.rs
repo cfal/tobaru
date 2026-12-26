@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use serde::Deserialize;
 
-use super::{Location, NetLocation, TcpTargetLocation};
+use super::{Location, NetLocation, TcpTargetLocation, invalid_input};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +112,7 @@ fn require(condition: bool, message: &str) -> io::Result<()> {
     if condition {
         Ok(())
     } else {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+        Err(invalid_input(message))
     }
 }
 
@@ -194,12 +194,8 @@ impl TunnelClientConfig {
             "client_tls.server_fingerprints",
             &self.client_tls.server_fingerprints,
         )?;
-        rustls::pki_types::ServerName::try_from(self.server_name()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid tunnel server identity",
-            )
-        })?;
+        rustls::pki_types::ServerName::try_from(self.server_name())
+            .map_err(|_| invalid_input("Invalid tunnel server identity"))?;
         for (name, export) in &self.services {
             require(valid_name(name), "Invalid tunnel service name")?;
             let (location, tls) = export.location.clone().into_components();

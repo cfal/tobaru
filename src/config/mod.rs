@@ -44,6 +44,10 @@ fn default_true() -> bool {
     true
 }
 
+fn invalid_input(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+}
+
 #[derive(Debug, Clone)]
 enum Config {
     ServerConfig(ServerConfig),
@@ -64,7 +68,7 @@ impl<'de> serde::de::Deserialize<'de> for Config {
     where
         D: serde::de::Deserializer<'de>,
     {
-        let mut map = serde_json::Map::deserialize(deserializer)?;
+        let map = serde_json::Map::deserialize(deserializer)?;
 
         if ["group", "tunnel_server", "tunnel_client"]
             .iter()
@@ -76,46 +80,36 @@ impl<'de> serde::de::Deserialize<'de> for Config {
         }
         let context = keys::context(&map);
         keys::check(&map, &context).map_err(serde::de::Error::custom)?;
+        Self::from_map(map).map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))
+    }
+}
+
+impl Config {
+    fn from_map(
+        mut map: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if map.contains_key("tunnel_server") {
-            let config: tunnel::TunnelServerConfig =
-                serde_json::from_value(serde_json::Value::Object(map))
-                    .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
-            config
-                .validate()
-                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
+            let config: tunnel::TunnelServerConfig = serde_json::from_value(map.into())?;
+            config.validate()?;
             return Ok(Config::TunnelServer(config));
         }
         if map.contains_key("tunnel_client") {
-            let config: tunnel::TunnelClientConfig =
-                serde_json::from_value(serde_json::Value::Object(map))
-                    .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
-            config
-                .validate()
-                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
+            let config: tunnel::TunnelClientConfig = serde_json::from_value(map.into())?;
+            config.validate()?;
             return Ok(Config::TunnelClient(config));
         }
-
         if map.contains_key("group") {
-            let config = serde_json::from_value(serde_json::Value::Object(map))
-                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
-            Ok(Config::IpMaskGroup(config))
-        } else {
-            if !map.contains_key("transport") {
-                map.insert(
-                    "transport".to_string(),
-                    serde_json::Value::String("tcp".to_string()),
-                );
-            }
-            let deprecated = deprecation::deprecated_keys(&map);
-            let config = serde_json::from_value(serde_json::Value::Object(map))
-                .map_err(|error| serde::de::Error::custom(format!("{context}: {error}")))?;
-            for (old, new) in deprecated {
-                warn!(
-                    "{old} is deprecated and has been renamed to {new}. This will be removed in future versions."
-                );
-            }
-            Ok(Config::ServerConfig(config))
+            return Ok(Config::IpMaskGroup(serde_json::from_value(map.into())?));
         }
+        map.entry("transport").or_insert_with(|| "tcp".into());
+        let deprecated = deprecation::deprecated_keys(&map);
+        let config = serde_json::from_value(map.into())?;
+        for (old, new) in deprecated {
+            warn!(
+                "{old} is deprecated and has been renamed to {new}. This will be removed in future versions."
+            );
+        }
+        Ok(Config::ServerConfig(config))
     }
 }
 

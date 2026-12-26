@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use super::ClientTlsConfig;
+use super::{ClientTlsConfig, invalid_input};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetLocation {
@@ -15,10 +15,9 @@ impl std::str::FromStr for NetLocation {
 
     fn from_str(value: &str) -> std::io::Result<Self> {
         let invalid = || {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Invalid net address: {value}; expected host:port or [IPv6]:port"),
-            )
+            invalid_input(format!(
+                "Invalid net address: {value}; expected host:port or [IPv6]:port"
+            ))
         };
         let (host, port) = value.rsplit_once(':').ok_or_else(invalid)?;
         let address = if host.starts_with('[') && host.ends_with(']') {

@@ -259,25 +259,15 @@ impl<'de> Deserialize<'de> for HttpValueMatch {
                 Ok(HttpValueMatch::Single(value))
             }
 
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element()? {
-                    values.push(value);
-                }
-                Ok(HttpValueMatch::Multiple(values))
+                Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(HttpValueMatch::Multiple)
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(HttpValueMatch::Any)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
@@ -300,24 +290,20 @@ pub enum HttpPathAction {
 #[derive(Debug, Clone, Deserialize)]
 pub struct HttpServeMessageConfig {
     pub status_code: u16,
-    #[serde(default)]
     pub status_message: Option<String>,
     #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
-    #[serde(default)]
     pub response_id_header_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HttpServeDirectoryConfig {
     pub path: String,
-    #[serde(default)]
     pub not_found_content: Option<String>,
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
-    #[serde(default)]
     pub response_id_header_name: Option<String>,
 }
 
@@ -327,15 +313,10 @@ pub struct HttpForwardConfig {
     pub upstream_protocol: HttpProtocol,
     #[serde(alias = "location", alias = "addresses", alias = "address")]
     pub locations: OneOrSome<TcpTargetLocation>,
-    #[serde(default)]
     pub replacement_path: Option<String>,
-    #[serde(default)]
     pub request_header_patch: Option<Box<HttpHeaderPatch>>,
-    #[serde(default)]
     pub response_header_patch: Option<Box<HttpHeaderPatch>>,
-    #[serde(default)]
     pub request_id_header_name: Option<String>,
-    #[serde(default)]
     pub response_id_header_name: Option<String>,
 }
 
@@ -364,53 +345,37 @@ impl<'de> Deserialize<'de> for HttpPathAction {
                 }
             }
 
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
             where
                 M: serde::de::MapAccess<'de>,
             {
-                let mut json_map = serde_json::Map::new();
-                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
-                    json_map.insert(key, value);
-                }
-
-                let action_type = json_map
+                let map = serde_json::Map::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                let action_type = map
                     .get("type")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| serde::de::Error::missing_field("type"))?;
 
-                match action_type {
+                let action = match action_type {
                     "close" => Ok(HttpPathAction::CloseConnection),
                     "serve-message" => {
-                        let config = HttpServeMessageConfig::deserialize(
-                            serde_json::Value::Object(json_map),
-                        )
-                        .map_err(serde::de::Error::custom)?;
-                        let action = HttpPathAction::ServeMessage(config);
-                        action.validate().map_err(serde::de::Error::custom)?;
-                        Ok(action)
+                        serde_json::from_value(map.into()).map(HttpPathAction::ServeMessage)
                     }
                     "serve-directory" => {
-                        let config = HttpServeDirectoryConfig::deserialize(
-                            serde_json::Value::Object(json_map),
-                        )
-                        .map_err(serde::de::Error::custom)?;
-                        let action = HttpPathAction::ServeDirectory(config);
-                        action.validate().map_err(serde::de::Error::custom)?;
-                        Ok(action)
+                        serde_json::from_value(map.into()).map(HttpPathAction::ServeDirectory)
                     }
-                    "forward" => {
-                        let config =
-                            HttpForwardConfig::deserialize(serde_json::Value::Object(json_map))
-                                .map_err(serde::de::Error::custom)?;
-                        let action = HttpPathAction::Forward(config);
-                        action.validate().map_err(serde::de::Error::custom)?;
-                        Ok(action)
+                    "forward" => serde_json::from_value(map.into()).map(HttpPathAction::Forward),
+                    _ => {
+                        return Err(serde::de::Error::unknown_variant(
+                            action_type,
+                            &["close", "serve-message", "serve-directory", "forward"],
+                        ));
                     }
-                    _ => Err(serde::de::Error::unknown_variant(
-                        action_type,
-                        &["close", "serve-message", "serve-directory", "forward"],
-                    )),
                 }
+                .map_err(serde::de::Error::custom)?;
+                action.validate().map_err(serde::de::Error::custom)?;
+                Ok(action)
             }
         }
 

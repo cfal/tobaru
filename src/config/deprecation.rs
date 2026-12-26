@@ -2,11 +2,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-fn one_or_many(value: &Value) -> &[Value] {
-    value
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
-}
+use super::keys::one_or_many;
 
 pub(super) fn deprecated_keys(
     config: &Map<String, Value>,

@@ -207,7 +207,6 @@ where
 #[serde(tag = "transport", rename_all = "lowercase")]
 pub enum TargetConfigs {
     Tcp {
-        #[serde(default = "default_tcp_max_connections")]
         tcp_max_connections: Option<std::num::NonZeroUsize>,
         #[serde(default = "super::default_true")]
         tcp_nodelay: bool,
@@ -217,21 +216,12 @@ pub enum TargetConfigs {
         targets: Box<OneOrSome<TcpTargetConfig>>,
     },
     Udp {
-        #[serde(default = "default_udp_max_associations")]
         udp_max_associations: Option<std::num::NonZeroUsize>,
         #[serde(default = "default_udp_queue_capacity")]
         udp_queue_capacity: std::num::NonZeroU16,
         #[serde(alias = "target")]
         targets: OneOrSome<UdpTargetConfig>,
     },
-}
-
-pub(super) fn default_udp_max_associations() -> Option<std::num::NonZeroUsize> {
-    None
-}
-
-pub(super) fn default_tcp_max_connections() -> Option<std::num::NonZeroUsize> {
-    None
 }
 
 pub(super) fn default_udp_queue_capacity() -> std::num::NonZeroU16 {

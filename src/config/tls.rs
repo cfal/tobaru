@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-use super::{AlpnValue, NoneOrOne, NoneOrSome, RawTcpActionConfig, SniValue, TcpAction};
+use super::{
+    AlpnValue, NoneOrOne, NoneOrSome, RawTcpActionConfig, SniValue, TcpAction, invalid_input,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TlsMode {
@@ -47,9 +49,7 @@ pub struct ServerTlsConfig {
     pub alpn_protocols: NoneOrSome<AlpnValue>,
 
     // Required for terminate mode, ignored for passthrough mode
-    #[serde(default)]
     pub cert: Option<String>,
-    #[serde(default)]
     pub key: Option<String>,
 
     // When true, also accept non-TLS connections (only valid with terminate mode for backward compat)
@@ -87,24 +87,21 @@ impl ServerTlsConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         // Loading expands an optional target into two, so the flag needs no check here.
-
-        if self.is_passthrough() && self.handshake_timeout().is_some() {
-            return Err("handshake_timeout_secs requires TLS terminate mode".into());
-        }
-        if self.is_terminate() {
-            if self.cert.is_none() || self.key.is_none() {
-                return Err("cert and key are required for TLS terminate mode".to_string());
+        if self.is_passthrough() {
+            if self.handshake_timeout().is_some() {
+                return Err("handshake_timeout_secs requires TLS terminate mode".into());
             }
-        } else if self.is_passthrough()
-            && (!self.client_fingerprints.is_empty() || !self.client_ca_certs.is_empty())
-        {
-            // Client certificate validation requires decrypting the TLS tunnel.
-            // In TLS 1.3, client certificates are sent inside the encrypted channel,
-            // so passthrough mode cannot inspect them.
-            return Err(
-                "client_fingerprints and client_ca_certs are not valid for TLS passthrough mode"
-                    .to_string(),
-            );
+            if !self.client_fingerprints.is_empty() || !self.client_ca_certs.is_empty() {
+                // Client certificate validation requires decrypting the TLS tunnel.
+                // In TLS 1.3, client certificates are sent inside the encrypted channel,
+                // so passthrough mode cannot inspect them.
+                return Err(
+                    "client_fingerprints and client_ca_certs are not valid for TLS passthrough mode"
+                        .to_string(),
+                );
+            }
+        } else if self.cert.is_none() || self.key.is_none() {
+            return Err("cert and key are required for TLS terminate mode".to_string());
         }
         Ok(())
     }
@@ -331,7 +328,7 @@ impl ClientTlsConfig {
 pub(crate) fn parse_fingerprints(
     setting: &str,
     pins: &[String],
-) -> std::io::Result<std::collections::BTreeSet<Vec<u8>>> {
+) -> std::io::Result<BTreeSet<Vec<u8>>> {
     process_fingerprints(pins)
         .map_err(|error| std::io::Error::new(error.kind(), format!("{setting}: {error}")))
 }
@@ -341,29 +338,18 @@ pub fn process_fingerprints(client_fingerprints: &[String]) -> std::io::Result<B
 
     for fingerprint in client_fingerprints {
         // Accept the compact and colon/space-separated SHA256 forms.
-        let clean_fp = fingerprint.replace(":", "").replace(" ", "");
-
-        if clean_fp.len() != 64 || !clean_fp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Invalid SHA256 fingerprint: expected exactly 64 hexadecimal digits: {fingerprint}"
-                ),
-            ));
+        let digits = fingerprint.replace([':', ' '], "");
+        if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid_input(format!(
+                "Invalid SHA256 fingerprint: expected exactly 64 hexadecimal digits: {fingerprint}"
+            )));
         }
-
-        let bytes = (0..clean_fp.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&clean_fp[i..i + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Invalid client fingerprint, could not convert to hex: {fingerprint}"),
-                )
-            })?;
-
-        result.insert(bytes);
+        result.insert(
+            (0..64)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+                .collect(),
+        );
     }
 
     Ok(result)

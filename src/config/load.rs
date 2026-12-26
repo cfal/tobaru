@@ -8,6 +8,7 @@ use super::keys;
 use super::shortcut::load_url;
 use super::{
     Config, IpMask, IpMaskGroupConfig, IpMaskSelection, OneOrSome, RuntimeConfig, TargetConfigs,
+    invalid_input,
 };
 
 pub(super) fn deserialize_configs(
@@ -26,57 +27,47 @@ pub(super) fn deserialize_configs(
                 || (trimmed_str.starts_with('{') && trimmed_str.ends_with('}'))
             {
                 true
-            } else if trimmed_str.starts_with('-') {
-                // yaml item in array
-                false
             } else {
-                warn!("Could not detect config format, assuming YAML.");
+                if !trimmed_str.starts_with('-') {
+                    warn!("Could not detect config format, assuming YAML.");
+                }
                 false
             }
         }
     };
 
-    if is_json {
+    let value = if is_json {
         config_str = config_str
-            .split('\n')
+            .split_inclusive('\n')
             .map(|line| {
                 if line.trim_start().starts_with("//") {
-                    ""
+                    // Keeps the line break, so that errors name the right line.
+                    line.trim_start_matches(|c| c != '\n')
                 } else {
                     line
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
-    let value = if is_json {
+            .collect();
         if config_str.trim_start().starts_with('{') {
             config_str = format!("[{config_str}]");
         }
         keys::parse_json(&config_str).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("failed to parse config JSON file {filename}: {error}"),
-            )
+            invalid_input(format!(
+                "failed to parse config JSON file {filename}: {error}"
+            ))
         })?
     } else {
         keys::parse_yaml(&config_str).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("failed to parse config YAML file {filename}: {error}"),
-            )
+            invalid_input(format!(
+                "failed to parse config YAML file {filename}: {error}"
+            ))
         })?
     };
     if !is_json && value.is_null() {
         return Ok(Vec::new());
     }
-    serde_json::from_value(value).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid configuration in {filename}: {error}"),
-        )
-    })
+    serde_json::from_value(value)
+        .map_err(|error| invalid_input(format!("invalid configuration in {filename}: {error}")))
 }
 
 pub async fn load_runtime_config(
@@ -115,10 +106,10 @@ pub async fn load_runtime_config(
                     mut ip_masks,
                 }) => {
                     if group.parse::<IpMask>().is_ok() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("invalid IP group name, looks like an IP mask: {}", group),
-                        ));
+                        return Err(invalid_input(format!(
+                            "invalid IP group name, looks like an IP mask: {}",
+                            group
+                        )));
                     }
                     IpMaskSelection::replace_groups(&mut ip_masks, &groups)?;
                     let ip_masks = ip_masks
@@ -126,10 +117,7 @@ pub async fn load_runtime_config(
                         .map(IpMaskSelection::unwrap_literal)
                         .collect::<Vec<_>>();
                     if groups.insert(group.clone(), ip_masks).is_some() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("duplicate IP group name: {}", group),
-                        ));
+                        return Err(invalid_input(format!("duplicate IP group name: {}", group)));
                     }
                 }
             }
@@ -139,50 +127,30 @@ pub async fn load_runtime_config(
     // Expand targets with optional: true into two separate targets
     // and replace IP groups
     for server_config in runtime.servers.iter_mut() {
-        match server_config.target_configs {
-            TargetConfigs::Tcp {
-                ref mut targets, ..
-            } => {
-                // First, expand optional: true targets
+        match &mut server_config.target_configs {
+            TargetConfigs::Tcp { targets, .. } => {
                 let mut expanded_targets = Vec::new();
-                for target in targets.iter() {
-                    if let Some(ref server_tls) = target.server_tls {
-                        if server_tls.optional {
-                            warn!(
-                                "Auto-migrating 'optional: true' at {} - creating two explicit targets",
-                                server_config.address
-                            );
-
-                            // Create TLS target (without optional flag)
-                            let mut tls_target = target.clone();
-                            if let Some(ref mut tls_config) = tls_target.server_tls {
-                                tls_config.optional = false;
-                            }
-                            expanded_targets.push(tls_target);
-
-                            // Create non-TLS target
-                            let mut non_tls_target = target.clone();
-                            non_tls_target.server_tls = None;
-                            expanded_targets.push(non_tls_target);
-                        } else {
-                            expanded_targets.push(target.clone());
-                        }
-                    } else {
+                for mut target in std::mem::replace(&mut **targets, OneOrSome::Some(vec![])) {
+                    if let Some(server_tls) = &mut target.server_tls
+                        && server_tls.optional
+                    {
+                        warn!(
+                            "Auto-migrating 'optional: true' at {} - creating two explicit targets",
+                            server_config.address
+                        );
+                        server_tls.optional = false;
                         expanded_targets.push(target.clone());
+                        target.server_tls = None;
                     }
+                    expanded_targets.push(target);
                 }
-
-                // Replace targets with expanded version
                 **targets = OneOrSome::Some(expanded_targets);
 
-                // Then replace IP groups
                 for target in targets.iter_mut() {
                     IpMaskSelection::replace_groups(&mut target.allowlist, &groups)?;
                 }
             }
-            TargetConfigs::Udp {
-                ref mut targets, ..
-            } => {
+            TargetConfigs::Udp { targets, .. } => {
                 for target in targets.iter_mut() {
                     IpMaskSelection::replace_groups(&mut target.allowlist, &groups)?;
                 }
