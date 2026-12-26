@@ -56,9 +56,7 @@ async fn supervise_until<T>(
     loop {
         tokio::select! {
             biased;
-            finished = servers.join_next(), if !servers.is_empty() => {
-                finished.expect("nonempty listener set").map_err(io::Error::other)??;
-            }
+            Some(finished) = servers.join_next() => finished.map_err(io::Error::other)??,
             result = &mut work => return Ok(result),
         }
     }
@@ -152,10 +150,6 @@ fn firewall_addresses(configs: &[ServerConfig]) -> HashSet<SocketAddr> {
         .collect()
 }
 
-async fn clear_rules(addresses: &HashSet<SocketAddr>) -> io::Result<()> {
-    firewall::clear_matching_iptables(addresses).await
-}
-
 pub async fn run_standalone(config: ServerConfig, dry_run: bool) -> io::Result<()> {
     let tasks = prepare_servers(
         vec![config],
@@ -180,40 +174,44 @@ pub async fn run(
     urls: Vec<String>,
     quick: Option<QuickAction>,
 ) -> io::Result<()> {
-    if quick == Some(QuickAction::ClearIptablesAll) {
-        firewall::clear_all_iptables().await?;
-        info!("iptables cleared of all tobaru rules");
-        return Ok(());
+    match quick {
+        Some(QuickAction::ClearIptablesAll) => {
+            firewall::clear_all_iptables().await?;
+            info!("iptables cleared of all tobaru rules");
+            Ok(())
+        }
+        Some(QuickAction::ClearIptablesMatching) => {
+            let servers = load(&paths, &urls).await?.servers;
+            let addresses = servers.iter().map(|config| config.address).collect();
+            firewall::clear_matching_iptables(&addresses).await
+        }
+        Some(QuickAction::DryRun) => {
+            let config = load(&paths, &urls).await?;
+            prepare_runtime(config, &mut Counters::default(), &mut Default::default())?;
+            info!("Dry run complete");
+            Ok(())
+        }
+        None => serve(&paths, &urls).await,
     }
-    let watch = if quick.is_none() {
-        Some(watch_configs(&paths)?)
-    } else {
-        None
-    };
-    let configs = config::load_runtime_config(paths.clone(), urls.clone()).await?;
-    if configs.is_empty() {
+}
+
+async fn load(paths: &[String], urls: &[String]) -> io::Result<config::RuntimeConfig> {
+    let config = config::load_runtime_config(paths.to_vec(), urls.to_vec()).await?;
+    if config.is_empty() {
         return Err(io::Error::other("No server configs found"));
     }
-    if quick == Some(QuickAction::ClearIptablesMatching) {
-        let addresses = configs
-            .servers
-            .iter()
-            .map(|config| config.address)
-            .collect();
-        clear_rules(&addresses).await?;
-        return Ok(());
-    }
-    let mut firewall = firewall_addresses(&configs.servers);
+    Ok(config)
+}
+
+async fn serve(paths: &[String], urls: &[String]) -> io::Result<()> {
+    // Watches before the first load, so that no change in between is missed.
+    let (mut watcher, mut changes) = watch_configs(paths)?;
+    let config = load(paths, urls).await?;
+    let mut firewall = firewall_addresses(&config.servers);
     let mut counters = Counters::default();
     let mut tunnels = crate::tunnel::Store::default();
-    let (tasks, prepared_tunnels) = prepare_runtime(configs, &mut counters, &mut tunnels)?;
-    if quick == Some(QuickAction::DryRun) {
-        info!("Dry run complete");
-        return Ok(());
-    }
-    let (mut watcher, mut changes) =
-        watch.expect("normal startup installs config watches before loading");
-    clear_rules(&firewall).await?;
+    let (tasks, prepared_tunnels) = prepare_runtime(config, &mut counters, &mut tunnels)?;
+    firewall::clear_matching_iptables(&firewall).await?;
     let mut servers = JoinSet::new();
     let mut tunnel_generation = prepared_tunnels.start(&mut servers);
     let mut stops = start_servers(tasks, &mut servers);
@@ -228,14 +226,11 @@ pub async fn run(
         let replacement = supervise_until(&mut servers, async {
             sleep(Duration::from_secs(3)).await;
             while changes.try_recv().is_ok() {}
-            watcher.refresh(&paths)?;
-            let configs = config::load_runtime_config(paths.clone(), urls.clone()).await?;
-            if configs.is_empty() {
-                return Err(io::Error::other("No server configs found"));
-            }
-            let firewall = firewall_addresses(&configs.servers);
+            watcher.refresh(paths)?;
+            let config = load(paths, urls).await?;
+            let firewall = firewall_addresses(&config.servers);
             Ok::<_, io::Error>((
-                prepare_runtime(configs, &mut counters, &mut tunnels)?,
+                prepare_runtime(config, &mut counters, &mut tunnels)?,
                 firewall,
             ))
         })
@@ -250,7 +245,7 @@ pub async fn run(
         tunnel_generation.retire();
         stop_servers(stops, &mut servers).await?;
         let stale_rules = firewall.union(&new_firewall).copied().collect();
-        clear_rules(&stale_rules).await?;
+        firewall::clear_matching_iptables(&stale_rules).await?;
         firewall = new_firewall;
         tunnel_generation = prepared_tunnels.start(&mut servers);
         stops = start_servers(tasks, &mut servers);
