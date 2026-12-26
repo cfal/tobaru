@@ -1,19 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{timeout_at, Duration, Instant};
+use tokio::time::{Duration, Instant, timeout_at};
 
 use super::broker::{Endpoint, Peer, Session};
-use super::protocol::{Id, Message, ALPN};
+use super::protocol::{ALPN, Id, Message};
 use super::state::Gate;
 use super::stream::ServerIo;
-use crate::rustls_util::{
-    create_client_config_with_cert, create_server_config, load_certs, load_private_key,
-};
-use crate::test_util::identity;
+use crate::test_util::{fingerprint, identity, tls_identity};
+use crate::tls::{create_client_config, create_server_config};
 
 /// Waits up to five seconds of real time for sockets, while the paused clock stands still.
 pub async fn settle<T>(future: impl Future<Output = T>) -> Option<T> {
@@ -49,6 +47,15 @@ pub fn expect_create_data(messages: &mut mpsc::Receiver<Message>) -> Id {
         panic!("expected creation credit")
     };
     channel_id
+}
+
+#[track_caller]
+pub fn assert_released(peer: &Peer) {
+    assert_eq!(peer.active.count(), 0);
+    assert_eq!(peer.pending.count(), 0);
+    assert_eq!(peer.physical.count(), 0);
+    assert_eq!(peer.endpoint.accepted.count(), 0);
+    assert_eq!(peer.endpoint.credits.count(), 0);
 }
 
 pub fn harness(active: usize) -> (Arc<Peer>, Arc<Session>, mpsc::Receiver<Message>) {
@@ -87,33 +94,20 @@ pub struct Tls {
 impl Tls {
     pub fn new() -> Self {
         let identity = identity("localhost");
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der().as_ref())
-                .as_ref()
-                .to_vec();
-        let pin: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
-        let cert = identity.cert.pem().into_bytes();
-        let key = identity.signing_key.serialize_pem().into_bytes();
+        let fingerprint = fingerprint(identity.cert.der());
+        let pins = BTreeSet::from([fingerprint.clone()]);
+        let mut server = create_server_config(
+            tls_identity(&identity),
+            pins.clone(),
+            rustls::RootCertStore::empty(),
+        )
+        .unwrap();
+        server.alpn_protocols = vec![ALPN.to_vec()];
+        let mut client = create_client_config(false, Some(tls_identity(&identity)), pins).unwrap();
+        client.alpn_protocols = vec![ALPN.to_vec()];
         Self {
-            server: Arc::new(
-                create_server_config(
-                    load_certs(&cert).unwrap(),
-                    &load_private_key(&key).unwrap(),
-                    vec![ALPN.to_vec()],
-                    std::slice::from_ref(&pin),
-                    &[],
-                )
-                .unwrap(),
-            ),
-            connector: create_client_config_with_cert(
-                false,
-                Some((cert, key)),
-                vec![ALPN.to_vec()],
-                true,
-                vec![pin],
-            )
-            .unwrap()
-            .into(),
+            server: Arc::new(server),
+            connector: Arc::new(client).into(),
             fingerprint,
         }
     }
@@ -121,27 +115,23 @@ impl Tls {
     // Needs a running clock or `settle`; paused time can expire before socket I/O completes.
     pub async fn pair(&self) -> (ServerIo, tokio_rustls::client::TlsStream<TcpStream>) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-            let address = ("127.0.0.1", listener.local_addr().unwrap().port());
-            let (server, client) = tokio::join!(
+            let (client, server, _) = crate::test_util::pair().await;
+            client.set_nodelay(true).unwrap();
+            server.set_nodelay(true).unwrap();
+            tokio::join!(
                 async {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    socket.set_nodelay(true).unwrap();
                     tokio_rustls::TlsAcceptor::from(self.server.clone())
-                        .accept(socket)
+                        .accept(server)
                         .await
                         .unwrap()
                 },
                 async {
-                    let socket = TcpStream::connect(address).await.unwrap();
-                    socket.set_nodelay(true).unwrap();
                     self.connector
-                        .connect("localhost".try_into().unwrap(), socket)
+                        .connect("localhost".try_into().unwrap(), client)
                         .await
                         .unwrap()
                 },
-            );
-            (server, client)
+            )
         })
         .await
         .expect("TLS pair setup timed out")

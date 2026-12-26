@@ -1,22 +1,23 @@
 use super::h2_error;
 use super::io::{SectionLease, Sections, TimedIo};
+use crate::backend::Backend;
 use crate::http::message::{invalid, progress};
-use crate::tcp::{setup_http_target_stream, TargetHttpActionData, TargetLocationData};
+use crate::http::target::Forward;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 
-type Io = TimedIo<Box<dyn crate::async_stream::AsyncStream>>;
+type Io = TimedIo<Box<dyn crate::net::stream::AsyncStream>>;
 type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 struct Open {
@@ -176,40 +177,34 @@ impl Clients {
 
     pub(super) async fn open(
         &self,
-        action: &TargetHttpActionData,
+        action: &Forward,
         request: http::Request<()>,
         end: bool,
         context: &super::Context,
     ) -> io::Result<OpenRequest> {
         let mut connecting = None;
         let result = progress(
-            context.config.connect_timeout_secs.get(),
+            context.target.http2.connect_timeout_secs.get(),
             self.open_inner(action, request, end, context, &mut connecting),
         )
         .await;
         match (result, connecting) {
-            (Err(error), Some(target)) => Err(crate::tcp::BackendFailure::at(target, error)),
+            (Err(error), Some(target)) => Err(crate::backend::BackendFailure::at(target, error)),
             (result, _) => result,
         }
     }
 
     async fn open_inner<'a>(
         &self,
-        action: &'a TargetHttpActionData,
+        action: &'a Forward,
         request: http::Request<()>,
         end: bool,
         context: &super::Context,
-        connecting: &mut Option<&'a TargetLocationData>,
+        connecting: &mut Option<&'a Backend>,
     ) -> io::Result<OpenRequest> {
-        let TargetHttpActionData::Forward {
-            id, location_data, ..
-        } = action
-        else {
-            unreachable!()
-        };
-        let config = context.config;
+        let config = context.target.http2;
         let client = {
-            let (mut slot, mut permits) = self.slot(*id).await?;
+            let (mut slot, mut permits) = self.slot(action.id).await?;
             if let Some(client) = slot.take_if(|client| !client.healthy.load(Ordering::Acquire)) {
                 permits = Arc::into_inner(client).and_then(|client| client.close());
             }
@@ -218,110 +213,89 @@ impl Clients {
             } else {
                 let permits = match permits {
                     Some(permits) => permits,
-                    None => self.acquire(&context.physical_backends)?,
+                    None => self.acquire(&context.target.h2_admission.physical_backends)?,
                 };
-                let location = location_data.next();
-                // The outer deadline can cancel setup before the inner timeout fires.
+                let location = action.destinations.next();
                 *connecting = Some(location);
-                let connect = async {
-                    let transport = setup_http_target_stream(
-                        &context.addr,
-                        location,
-                        context.nodelay,
-                        context.keepalive,
-                    )
-                    .await?;
-                    if location.tls_connector.is_some()
-                        && transport.negotiated_alpn.as_deref() != Some(b"h2")
-                    {
-                        return Err(invalid("Backend did not negotiate h2"));
-                    }
-                    let io = TimedIo::new(
-                        transport.io,
-                        vec![],
-                        false,
-                        Duration::from_secs(config.header_timeout_secs.get()),
-                        config.max_header_list_size.get() as usize * 4,
-                        config.max_backend_connections.get(),
-                    );
-                    let watchdog = io.watchdog();
-                    let sections = io.sections();
-                    let (sender, connection) = h2::client::Builder::new()
-                        .enable_push(false)
-                        .max_header_list_size(config.max_header_list_size.get())
-                        .initial_window_size(65535)
-                        .initial_connection_window_size(1024 * 1024)
-                        .max_send_buffer_size(16384)
-                        .handshake(io)
-                        .await
-                        .map_err(h2_error)?;
-                    let healthy = Arc::new(AtomicBool::new(true));
-                    let mut drivers = self.drivers.lock();
-                    while drivers.try_join_next().is_some() {}
-                    let transport = Arc::new(Mutex::new(Some(Open {
-                        connection,
-                        permits,
-                    })));
-                    let guard = DriverGuard {
-                        transport: transport.clone(),
-                        healthy: healthy.clone(),
-                    };
-                    let driver = drivers.spawn(async move {
-                        let result = tokio::select! {
-                            result = std::future::poll_fn(|cx| match guard.transport.lock().as_mut() {
-                                Some(open) => std::pin::Pin::new(&mut open.connection).poll(cx),
-                                None => Poll::Ready(Ok(())),
-                            }) => result.map_err(h2_error),
-                            error = watchdog => Err(error),
-                        };
-                        if let (true, Err(error)) = (guard.transport.lock().is_some(), result) {
-                            log::debug!("[h2] backend connection: {error}");
-                        }
-                    });
-                    Ok(Arc::new(Client {
-                        sender,
-                        healthy,
-                        driver,
-                        transport,
-                        sections,
-                    }))
+                let transport = crate::backend::connect(&context.addr, location).await?;
+                if location.uses_tls() && transport.negotiated_alpn.as_deref() != Some(b"h2") {
+                    return Err(invalid("Backend did not negotiate h2"));
+                }
+                let io = TimedIo::new(
+                    transport.io,
+                    vec![],
+                    false,
+                    Duration::from_secs(config.header_timeout_secs.get()),
+                    config.max_header_list_size.get() as usize * 4,
+                    config.max_backend_connections.get(),
+                );
+                let watchdog = io.watchdog();
+                let sections = io.sections();
+                let (sender, connection) = h2::client::Builder::new()
+                    .enable_push(false)
+                    .max_header_list_size(config.max_header_list_size.get())
+                    .initial_window_size(65535)
+                    .initial_connection_window_size(1024 * 1024)
+                    .max_send_buffer_size(16384)
+                    .handshake(io)
+                    .await
+                    .map_err(h2_error)?;
+                let healthy = Arc::new(AtomicBool::new(true));
+                let transport = Arc::new(Mutex::new(Some(Open {
+                    connection,
+                    permits,
+                })));
+                let guard = DriverGuard {
+                    transport: transport.clone(),
+                    healthy: healthy.clone(),
                 };
-                let client = progress(config.connect_timeout_secs.get(), connect).await?;
+                let mut drivers = self.drivers.lock();
+                while drivers.try_join_next().is_some() {}
+                let driver = drivers.spawn(async move {
+                    let result = tokio::select! {
+                        result = std::future::poll_fn(|cx| match guard.transport.lock().as_mut() {
+                            Some(open) => std::pin::Pin::new(&mut open.connection).poll(cx),
+                            None => Poll::Ready(Ok(())),
+                        }) => result.map_err(h2_error),
+                        error = watchdog => Err(error),
+                    };
+                    if let (true, Err(error)) = (guard.transport.lock().is_some(), result) {
+                        log::debug!("[h2] backend connection: {error}");
+                    }
+                });
+                let client = Arc::new(Client {
+                    sender,
+                    healthy,
+                    driver,
+                    transport,
+                    sections,
+                });
                 *slot = Some(client.clone());
                 *connecting = None;
                 client
             }
         };
-        let mut sender = match progress(config.connect_timeout_secs.get(), async {
+        let unhealthy = || client.healthy.store(false, Ordering::Release);
+        let mut sender = progress(config.connect_timeout_secs.get(), async {
             client.sender.clone().ready().await.map_err(h2_error)
         })
         .await
-        {
-            Ok(sender) => sender,
-            Err(error) => {
-                client.healthy.store(false, Ordering::Release);
-                return Err(error);
-            }
-        };
+        .inspect_err(|_| unhealthy())?;
         // Register before the driver can observe a response on another runtime thread.
         let mut sections = client.sections.lock();
-        match sender.send_request(request, end) {
-            Ok((response, send)) => {
-                sections.insert(send.stream_id().as_u32(), 0);
-                let lease = SectionLease::new(client.sections.clone(), send.stream_id().as_u32());
-                drop(sections);
-                Ok(OpenRequest {
-                    response,
-                    send,
-                    _client: client,
-                    _sections: lease,
-                })
-            }
-            Err(error) => {
-                client.healthy.store(false, Ordering::Release);
-                Err(h2_error(error))
-            }
-        }
+        let (response, send) = sender
+            .send_request(request, end)
+            .inspect_err(|_| unhealthy())
+            .map_err(h2_error)?;
+        sections.insert(send.stream_id().as_u32(), 0);
+        let lease = SectionLease::new(client.sections.clone(), send.stream_id().as_u32());
+        drop(sections);
+        Ok(OpenRequest {
+            response,
+            send,
+            _client: client,
+            _sections: lease,
+        })
     }
 }
 

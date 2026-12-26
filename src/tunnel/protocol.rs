@@ -107,11 +107,7 @@ impl Message {
             }
             _ => true,
         };
-        if valid {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
+        if valid { Ok(()) } else { Err(invalid()) }
     }
 }
 
@@ -214,12 +210,14 @@ mod tests {
         }
         assert!(serde_json::from_str::<Id>(r#""ABC""#).is_err());
         for budget_ms in [0, MAX_BUDGET_MS + 1] {
-            assert!(Message::Open {
-                service: "web".into(),
-                budget_ms
-            }
-            .validate()
-            .is_err());
+            assert!(
+                Message::Open {
+                    service: "web".into(),
+                    budget_ms
+                }
+                .validate()
+                .is_err()
+            );
         }
         for budget_ms in [1, 30000, MAX_BUDGET_MS] {
             Message::Open {

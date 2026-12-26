@@ -21,8 +21,8 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
 
-use crate::config::{tunnel::TunnelReference, RuntimeConfig, TargetConfigs};
-use crate::counter::Counters;
+use crate::config::{RuntimeConfig, TargetConfigs, tunnel::TunnelReference};
+use crate::net::counter::Counters;
 use broker::{Endpoint, Peer};
 use state::Gate;
 
@@ -106,7 +106,6 @@ impl Store {
                     .get(format!("endpoint/{}/credits", server.address)),
                 server.max_connections,
             ));
-            let mut peers = HashMap::new();
             let mut identities = HashMap::new();
             for (name, policy) in &server.peers {
                 let key = format!("peer/{}/{name}", server.tunnel_server);
@@ -118,21 +117,19 @@ impl Store {
                     self.counters.get(format!("{key}/pending")),
                     self.counters.get(format!("{key}/physical")),
                 ));
-                for pin in crate::rustls_util::process_fingerprints(&policy.client_fingerprints)? {
-                    identities.insert(pin, name.clone());
+                for pin in crate::config::process_fingerprints(&policy.client_fingerprints)? {
+                    identities.insert(pin, (name.clone(), peer.clone()));
                 }
                 prepared
                     .registry
                     .0
-                    .insert((server.tunnel_server.clone(), name.clone()), peer.clone());
-                peers.insert(name.clone(), peer);
+                    .insert((server.tunnel_server.clone(), name.clone()), peer);
             }
             let runtime = Arc::new(server::Server {
                 address: server.address,
-                tls: tls::server(server)?,
+                tls: tls::server(&server.server_tls, identities.keys().cloned().collect())?,
                 gate: gate.clone(),
                 endpoint,
-                peers,
                 identities,
                 handshakes: self
                     .counters
@@ -159,7 +156,7 @@ impl Store {
                 active: self.counters.get(format!("{key}/active")),
                 sockets: self.counters.get(format!("{key}/sockets")),
                 local_dials: self.counters.get(format!("{key}/local_dials")),
-                data_dial_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+                data_dial_slots: tokio::sync::Semaphore::new(4),
                 data_setup_jobs: self.counters.get(format!("{key}/jobs")),
             });
             prepared.tasks.push(Box::pin(runtime.run()));

@@ -1,6 +1,6 @@
 use super::line_reader::LineReader;
 use super::message::{
-    self, invalid, io_error, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE,
+    self, BodyFrame, CHUNK_SIZE, ReceiveBody, Respond, SendBody, invalid, io_error,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
@@ -137,10 +137,10 @@ impl<R: AsyncRead + Unpin + Send> ReceiveBody for H1Body<R> {
         if self.done {
             return Ok(None);
         }
-        if !self.reader.unparsed_data().is_empty() {
-            if let Some(upload) = &self.upload {
-                upload.started();
-            }
+        if !self.reader.unparsed_data().is_empty()
+            && let Some(upload) = &self.upload
+        {
+            upload.started();
         }
         let mut io = super::upload::StartedRead {
             io: &mut self.io,

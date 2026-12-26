@@ -1,5 +1,5 @@
 use super::{string_util::log_path, syntax};
-use crate::tcp::BackendFailure;
+use crate::backend::BackendFailure;
 use log::Level;
 use std::{borrow::Cow, fmt, io, net::SocketAddr};
 
@@ -53,7 +53,7 @@ impl Access {
             self.write(addr, Level::Warn, format_args!("no answer: {backend}"));
             return;
         }
-        let reason = crate::tcp::log_detail(error);
+        let reason = crate::net::failure::log_detail(error);
         let state = if started {
             "response failed after start"
         } else {

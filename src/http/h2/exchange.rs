@@ -1,91 +1,66 @@
 use super::h2_error;
 use super::{
+    Clients,
     body::{H2Body, H2Send},
     deadline::HeaderDeadline,
-    Clients,
 };
-use crate::config::{Http2Config, HttpProtocol, HttpTimeouts, TcpKeepaliveConfig};
+use crate::config::{Http2Config, HttpProtocol};
+use crate::http::target::{Forward, HttpTarget};
 use crate::http::{
     bridge,
     header_map::rewrite_location,
     line_reader::LineReader,
-    message::{self, invalid, progress, ReceiveBody, Respond},
+    message::{self, ReceiveBody, Respond, invalid, progress},
     string_util,
     upload::Upload,
 };
-use crate::tcp::{setup_http_target_stream, TargetHttpActionData};
 use http::{Method, Request, Response};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
-use std::task::Poll;
 use tokio::io::AsyncWriteExt;
 
 pub(crate) struct Context {
     pub addr: std::net::SocketAddr,
-    pub nodelay: bool,
-    pub keepalive: Option<TcpKeepaliveConfig>,
-    pub config: Http2Config,
-    pub timeouts: HttpTimeouts,
+    pub target: Arc<HttpTarget>,
     pub clients: Clients,
-    pub backends: Arc<tokio::sync::Semaphore>,
-    pub physical_backends: Arc<tokio::sync::Semaphore>,
 }
 
 impl Context {
-    pub fn new(
-        addr: std::net::SocketAddr,
-        nodelay: bool,
-        keepalive: Option<TcpKeepaliveConfig>,
-        http: &crate::tcp::HttpTargetData,
-    ) -> Self {
+    pub fn new(addr: std::net::SocketAddr, target: Arc<HttpTarget>) -> Self {
         Self {
             addr,
-            nodelay,
-            keepalive,
-            config: http.http2,
-            timeouts: http.http_timeouts,
+            target,
             clients: Clients::default(),
-            backends: http.h2_admission.backends.clone(),
-            physical_backends: http.h2_admission.physical_backends.clone(),
         }
     }
 }
 
 pub(super) struct Plan<'a> {
-    pub action: &'a TargetHttpActionData,
+    pub action: &'a Forward,
     pub base_path: &'a str,
     pub request_id: &'a str,
 }
 
 impl Plan<'_> {
     fn prepare(&self, request: &mut Request<()>, limit: usize) -> io::Result<()> {
-        let TargetHttpActionData::Forward {
-            replacement_path,
-            request_header_patch,
-            request_id_header_name,
-            ..
-        } = self.action
-        else {
-            unreachable!()
-        };
         let path = request
             .uri()
             .path_and_query()
             .ok_or_else(|| invalid("Missing path"))?
             .as_str();
-        let path = replacement_path.as_ref().map_or_else(
+        let path = self.action.replacement_path.as_ref().map_or_else(
             || path.to_string(),
             |replacement| string_util::update_base_path(path, self.base_path, replacement),
         );
         message::patched(
             request.headers_mut(),
-            request_header_patch.as_deref(),
-            request_id_header_name
+            self.action.request_header_patch.as_deref(),
+            self.action
+                .request_id_header_name
                 .as_deref()
                 .map(|name| (name, self.request_id)),
             true,
@@ -96,25 +71,17 @@ impl Plan<'_> {
     }
 
     pub(super) fn response(&self, response: &mut Response<()>, limit: usize) -> io::Result<()> {
-        let TargetHttpActionData::Forward {
-            response_header_patch,
-            response_id_header_name,
-            replacement_path,
-            ..
-        } = self.action
-        else {
-            unreachable!()
-        };
         message::patched(
             response.headers_mut(),
-            response_header_patch.as_deref(),
-            response_id_header_name
+            self.action.response_header_patch.as_deref(),
+            self.action
+                .response_id_header_name
                 .as_deref()
                 .map(|name| (name, self.request_id)),
             false,
             limit,
         )?;
-        if let Some(prefix) = replacement_path {
+        if let Some(prefix) = &self.action.replacement_path {
             let replacement = response
                 .headers()
                 .get_all("location")
@@ -138,13 +105,14 @@ pub(super) async fn forward(
     output: &mut impl Respond,
     has_body: bool,
 ) -> io::Result<bool> {
-    let activity = message::Activity::new(context.config.body_progress_timeout_secs.get());
-    let _exchange = context
+    let target = &context.target;
+    let (config, timeouts) = (target.http2, target.http_timeouts);
+    let activity = message::Activity::new(config.body_progress_timeout_secs.get());
+    let _exchange = target
+        .h2_admission
         .backends
-        .clone()
-        .try_acquire_owned()
+        .try_acquire()
         .map_err(|_| io::Error::other("max_backend_connections reached"))?;
-    let config = context.config;
     let limit = config.max_header_list_size.get() as usize;
     plan.prepare(&mut request, limit)?;
     let expected = message::content_length(request.headers())?;
@@ -155,19 +123,11 @@ pub(super) async fn forward(
         message::set(request.headers_mut(), "content-length", &length.to_string())?;
     }
     let method = request.method().clone();
-    let TargetHttpActionData::Forward {
-        upstream_protocol,
-        location_data,
-        ..
-    } = plan.action
-    else {
-        unreachable!()
-    };
     let mut upload_state = Upload::new(message::expect_continue(request.headers())?);
     body.watch_upload(&mut upload_state);
     let upload_policy = message::BodyPolicy {
         activity: &activity,
-        upstream_seconds: context.timeouts.upstream_body_progress_timeout_secs,
+        upstream_seconds: timeouts.upstream_body_progress_timeout_secs,
         upload: Some(&upload_state),
     };
     let response_policy = message::BodyPolicy {
@@ -176,15 +136,12 @@ pub(super) async fn forward(
     };
     let deadline = || {
         HeaderDeadline::new(
-            context
-                .timeouts
-                .response_header_timeout_secs
-                .map(|n| n.get()),
+            timeouts.response_header_timeout_secs.map(|n| n.get()),
             has_body,
         )
     };
     let seconds = config.body_progress_timeout_secs.get();
-    if *upstream_protocol == HttpProtocol::Http2 {
+    if plan.action.upstream_protocol == HttpProtocol::Http2 {
         let open = context
             .clients
             .open(plan.action, request, !has_body, context)
@@ -192,7 +149,7 @@ pub(super) async fn forward(
         let mut send = H2Send::new(
             open.send,
             !has_body,
-            context.timeouts.upstream_body_progress_timeout_secs,
+            timeouts.upstream_body_progress_timeout_secs,
         );
         let deadline = deadline()?;
         let upload = async {
@@ -223,22 +180,22 @@ pub(super) async fn forward(
     } else {
         let _connection = context
             .clients
-            .acquire_h1(&context.physical_backends)
+            .acquire_h1(&target.h2_admission.physical_backends)
             .ok_or_else(|| io::Error::other("max_backend_connections reached"))?;
         // The permit comes first: a refused request must not move on to the next destination.
-        let location = location_data.next();
+        let location = plan.action.destinations.next();
         let transport = progress(
             config.connect_timeout_secs.get(),
-            setup_http_target_stream(&context.addr, location, context.nodelay, context.keepalive),
+            crate::backend::connect(&context.addr, location),
         )
         .await
-        .map_err(|error| crate::tcp::BackendFailure::at(location, error))?;
+        .map_err(|error| crate::backend::BackendFailure::at(location, error))?;
         if transport
             .negotiated_alpn
             .as_deref()
             .is_some_and(|alpn| alpn != b"http/1.1")
         {
-            return Err(crate::tcp::BackendFailure::at(
+            return Err(crate::backend::BackendFailure::at(
                 location,
                 invalid("H1 backend negotiated another protocol"),
             ));
@@ -252,7 +209,7 @@ pub(super) async fn forward(
         let mut send = bridge::H1Send::new(
             crate::http::body_io::UpstreamIo::new(
                 write,
-                context.timeouts.upstream_body_progress_timeout_secs,
+                timeouts.upstream_body_progress_timeout_secs,
             ),
             has_body,
         );
@@ -334,7 +291,7 @@ pub(super) async fn forward(
             if framing != bridge::Framing::Empty {
                 let read = crate::http::body_io::UpstreamIo::new(
                     read,
-                    context.timeouts.upstream_body_progress_timeout_secs,
+                    timeouts.upstream_body_progress_timeout_secs,
                 );
                 let mut source = bridge::H1Body::new(read, reader, framing, limit);
                 let policy = message::BodyPolicy {
@@ -365,11 +322,6 @@ async fn concurrent(
     }
 }
 
-enum Head {
-    Informational(Response<()>),
-    Final(Response<h2::RecvStream>),
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn response_h2(
     mut response: h2::client::ResponseFuture,
@@ -385,39 +337,22 @@ async fn response_h2(
     let response = deadline
         .wait(async {
             let mut informational = 0;
-            loop {
-                let event = poll_fn(|cx| {
-                    match response.poll_informational(cx) {
-                        Poll::Ready(Some(result)) => {
-                            return Poll::Ready(result.map(Head::Informational))
-                        }
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(None) => {}
-                    }
-                    Pin::new(&mut response)
-                        .poll(cx)
-                        .map(|result| result.map(Head::Final))
-                })
-                .await
-                .map_err(h2_error)?;
-                match event {
-                    Head::Informational(mut head) => {
-                        informational += 1;
-                        if informational > message::MAX_INFORMATIONAL_RESPONSES
-                            || head.status().as_u16() == 101
-                        {
-                            return Err(invalid("Invalid informational response sequence"));
-                        }
-                        message::validate_response(&mut head, limit)?;
-                        let status = head.status();
-                        policy.activity.wait(output.head(head, false)).await?;
-                        if status == http::StatusCode::CONTINUE {
-                            upload_state.started();
-                        }
-                    }
-                    Head::Final(head) => return Ok(head),
+            while let Some(head) = poll_fn(|cx| response.poll_informational(cx)).await {
+                let mut head = head.map_err(h2_error)?;
+                informational += 1;
+                if informational > message::MAX_INFORMATIONAL_RESPONSES
+                    || head.status().as_u16() == 101
+                {
+                    return Err(invalid("Invalid informational response sequence"));
+                }
+                message::validate_response(&mut head, limit)?;
+                let status = head.status();
+                policy.activity.wait(output.head(head, false)).await?;
+                if status == http::StatusCode::CONTINUE {
+                    upload_state.started();
                 }
             }
+            (&mut response).await.map_err(h2_error)
         })
         .await?;
     if !deadline.upload_complete() {

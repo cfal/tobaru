@@ -33,43 +33,21 @@ pub(super) fn path_prefix_matches(path: &str, prefix: &str) -> bool {
         })
 }
 
-fn replace_path_prefix(request_path: &str, base_path: &str, new_base_path: &str) -> String {
-    // if the request path is the base path, just return the new base path.
-    // it's possible that base path has a trailing slash (eg /a/), while the request path is
-    // /a, so check with starts_with.
-    if base_path.starts_with(request_path) {
-        if request_path.ends_with("/") && !new_base_path.ends_with("/") {
-            let mut new_path = String::with_capacity(new_base_path.len() + 1);
-            new_path.push_str(new_base_path);
-            new_path.push('/');
-            new_path
-        } else {
-            new_base_path.to_string()
-        }
+fn replace_path_prefix(path: &str, base_path: &str, new_base_path: &str) -> String {
+    // A base path matches with and without its trailing slash, so it can be longer than the path.
+    let rest = if !base_path.starts_with(path) {
+        &path[base_path.len()..]
+    } else if path.ends_with('/') {
+        "/"
     } else {
-        // if base path does not start with request_path, request_path must be longer.
-        let sub_path = &request_path[base_path.len()..];
-
-        let end_slash = new_base_path.ends_with("/");
-        let start_slash = sub_path.starts_with("/");
-
-        if end_slash && start_slash {
-            let mut new_path = String::with_capacity(new_base_path.len() + sub_path.len() - 1);
-            new_path.push_str(new_base_path);
-            new_path.push_str(&sub_path[1..]);
-            new_path
-        } else if !end_slash && !start_slash {
-            let mut new_path = String::with_capacity(new_base_path.len() + sub_path.len() + 1);
-            new_path.push_str(new_base_path);
-            new_path.push('/');
-            new_path.push_str(sub_path);
-            new_path
-        } else {
-            let mut new_path = String::with_capacity(new_base_path.len() + sub_path.len());
-            new_path.push_str(new_base_path);
-            new_path.push_str(sub_path);
-            new_path
-        }
+        return new_base_path.to_owned();
+    };
+    if new_base_path.ends_with('/') {
+        format!("{new_base_path}{}", rest.strip_prefix('/').unwrap_or(rest))
+    } else if rest.starts_with('/') {
+        format!("{new_base_path}{rest}")
+    } else {
+        format!("{new_base_path}/{rest}")
     }
 }
 
@@ -111,6 +89,7 @@ pub fn test_update_base_path_request_matches_base() {
     assert!(update_base_path("/a/", "/a", "/") == "/");
     assert!(update_base_path("/a/", "/a/", "/") == "/");
     assert!(update_base_path("/a", "/a/", "/") == "/");
+    assert!(update_base_path("*", "/", "/x") == "/x/");
 }
 
 #[test]

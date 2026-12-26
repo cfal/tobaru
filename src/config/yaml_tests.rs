@@ -1,6 +1,7 @@
+use super::load::deserialize_configs;
 use super::*;
 use crate::test_util::Files;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[test]
 fn yaml_scalar_types_and_json_value_conversion_remain_compatible() {
@@ -163,10 +164,16 @@ fn repeated_keys_are_rejected_in_yaml_and_json_at_every_depth() {
     ] {
         let error = yaml(yaml_text).expect("YAML with a repeated key was accepted");
         assert!(error.contains(&format!("duplicate key `{key}`")), "{error}");
-        assert!(error.contains("at line ") && error.contains(" column "), "{error}");
+        assert!(
+            error.contains("at line ") && error.contains(" column "),
+            "{error}"
+        );
         let error = json(json_text).expect("JSON with a repeated key was accepted");
         assert!(error.contains(&format!("duplicate key `{key}`")), "{error}");
-        assert!(error.contains("at line ") && error.contains(" column "), "{error}");
+        assert!(
+            error.contains("at line ") && error.contains(" column "),
+            "{error}"
+        );
     }
     let error = json("{\"address\": \"127.0.0.1:8080\", \"address\": \"127.0.0.1:8081\"}").unwrap();
     assert!(error.contains("duplicate key `address`"), "{error}");
@@ -174,38 +181,20 @@ fn repeated_keys_are_rejected_in_yaml_and_json_at_every_depth() {
 
 #[test]
 fn every_tracked_example_parses() {
-    for (name, text) in [
-        (
-            "bookmarks.yml",
-            include_str!("../../examples/bookmarks.yml"),
-        ),
-        (
-            "first-config.yml",
-            include_str!("../../examples/first-config.yml"),
-        ),
-        (
-            "host_header_routing.yml",
-            include_str!("../../examples/host_header_routing.yml"),
-        ),
-        (
-            "reverse_tunnel_client.yml",
-            include_str!("../../examples/reverse_tunnel_client.yml"),
-        ),
-        (
-            "reverse_tunnel_public.yml",
-            include_str!("../../examples/reverse_tunnel_public.yml"),
-        ),
-        (
-            "sni_passthrough.yml",
-            include_str!("../../examples/sni_passthrough.yml"),
-        ),
-        (
-            "wildcard_sni.yml",
-            include_str!("../../examples/wildcard_sni.yml"),
-        ),
+    for name in [
+        "bookmarks.yml",
+        "first-config.yml",
+        "host_header_routing.yml",
+        "reverse_tunnel_client.yml",
+        "reverse_tunnel_public.yml",
+        "sni_passthrough.yml",
+        "wildcard_sni.yml",
     ] {
+        let path = format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"));
         // The public tunnel example shows a placeholder where a fingerprint belongs.
-        let text = text.replace("<home-agent certificate SHA-256>", &"ab".repeat(32));
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("<home-agent certificate SHA-256>", &"ab".repeat(32));
         let configs =
             deserialize_configs(text, name).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(!configs.is_empty(), "{name}");
@@ -214,7 +203,7 @@ fn every_tracked_example_parses() {
 
 #[tokio::test]
 async fn config_file_errors_name_the_file() {
-    let error = load_runtime_config(vec!["/does/not/exist.yml".into()], vec![])
+    let error = load_runtime_config(&["/does/not/exist.yml".into()], &[])
         .await
         .err()
         .expect("a missing config file was accepted");
@@ -344,9 +333,11 @@ fn all_configuration_blocks_accept_their_documented_settings() {
 #[test]
 fn empty_yaml_files_contribute_no_entries() {
     for text in ["", "  # empty\n\n# comment\n"] {
-        assert!(deserialize_configs(text.into(), "empty.yml")
-            .unwrap()
-            .is_empty());
+        assert!(
+            deserialize_configs(text.into(), "empty.yml")
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -362,6 +353,13 @@ fn comma_separated_json_entries_remain_supported() {
     );
 }
 
+/// Returns the error for a config that must be rejected.
+fn rejected(yaml: String) -> String {
+    deserialize_configs(yaml, "config.yml")
+        .unwrap_err()
+        .to_string()
+}
+
 #[test]
 fn yaml_errors_point_at_the_offending_key() {
     for (key, expected) in [
@@ -369,9 +367,7 @@ fn yaml_errors_point_at_the_offending_key() {
         ("<<", "YAML merge keys are not supported"),
     ] {
         let input = format!("- address: localhost:80\n  target: {{}}\n  {key}: value\n");
-        let message = deserialize_configs(input, "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(input);
         assert!(
             message.contains(expected) && message.contains("line 3 column 3"),
             "{message}"
@@ -382,17 +378,27 @@ fn yaml_errors_point_at_the_offending_key() {
 #[test]
 fn positional_lists_cannot_bypass_mapping_checks() {
     let cases = [
-        ("address: localhost:80\n  target: {allowlist: all, default_http_action: close, http_paths: {/x: [[{}, {type: forward, location: x:80, typo: 1}]]}}","http_paths"),
-        ("address: localhost:80\n  target: {allowlist: all, location: x:80, server_tls: []}","server_tls"),
-        ("address: localhost:80\n  target: {allowlist: all, default_http_action: {type: forward, location: x:80, request_header_patch: []}}","request_header_patch"),
+        (
+            "address: localhost:80\n  target: {allowlist: all, default_http_action: close, http_paths: {/x: [[{}, {type: forward, location: x:80, typo: 1}]]}}",
+            "http_paths",
+        ),
+        (
+            "address: localhost:80\n  target: {allowlist: all, location: x:80, server_tls: []}",
+            "server_tls",
+        ),
+        (
+            "address: localhost:80\n  target: {allowlist: all, default_http_action: {type: forward, location: x:80, request_header_patch: []}}",
+            "request_header_patch",
+        ),
         ("tunnel_server: edge\n  peers: {home: []}", "peers"),
         ("tunnel_client: home\n  services: {web: [x:80]}", "services"),
-        ("address: localhost:80\n  target: {allowlist: all, location: {tunnel: [a,b,c]}}","tunnel"),
+        (
+            "address: localhost:80\n  target: {allowlist: all, location: {tunnel: [a,b,c]}}",
+            "tunnel",
+        ),
     ];
     for (entry, path) in cases {
-        let message = deserialize_configs(format!("- {entry}"), "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(format!("- {entry}"));
         assert!(
             message.contains(path) && message.contains("expected a mapping"),
             "{message}"
@@ -403,10 +409,10 @@ fn positional_lists_cannot_bypass_mapping_checks() {
 #[test]
 fn only_named_transports_are_accepted() {
     for transport in ["0", "1", "upd", "UDP", "null", "true", "[]", "{}"] {
-        let text = format!("- address: 127.0.0.1:80\n  transport: {transport}\n  target: {{allowlist: all, location: 'localhost:80', typo: true}}");
-        let message = deserialize_configs(text, "config.yml")
-            .unwrap_err()
-            .to_string();
+        let text = format!(
+            "- address: 127.0.0.1:80\n  transport: {transport}\n  target: {{allowlist: all, location: 'localhost:80', typo: true}}"
+        );
+        let message = rejected(text);
         assert!(
             message.contains("invalid `transport` in 127.0.0.1:80; expected `tcp` or `udp`"),
             "{transport}: {message}"
@@ -424,9 +430,7 @@ fn invalid_route_protocol_names_the_route() {
         let config = json!([{"address": "127.0.0.1:80", "target": {
             "allowlist": "all", "default_http_action": "close", "http_paths": {"/api": entries}
         }}]);
-        let message = deserialize_configs(config.to_string(), "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(config.to_string());
         let expected = format!(
             "http_paths[\"/api\"]{index}.http_action.upstream_protocol: unknown variant `bad`"
         );
@@ -449,12 +453,7 @@ fn invalid_http_protocol_values_keep_serde_errors() {
         ),
     ];
     for (entry, setting, expected) in cases {
-        let message = deserialize_configs(
-            format!("- {{address: '127.0.0.1:80', {entry}}}"),
-            "config.yml",
-        )
-        .unwrap_err()
-        .to_string();
+        let message = rejected(format!("- {{address: '127.0.0.1:80', {entry}}}"));
         assert!(
             message.contains(setting) && message.contains(expected),
             "{message}"
@@ -467,9 +466,7 @@ fn key_errors_are_bounded() {
     let keys = (0..23)
         .map(|i| format!("  bad{i}: true\n"))
         .collect::<String>();
-    let message = deserialize_configs(format!("- address: localhost:80\n{keys}"), "config.yml")
-        .unwrap_err()
-        .to_string();
+    let message = rejected(format!("- address: localhost:80\n{keys}"));
     assert_eq!(message.matches("unknown key").count(), 20);
     assert!(message.ends_with("; and 3 more"), "{message}");
 }
@@ -479,7 +476,7 @@ async fn optional_tls_loads_as_a_tls_target_and_a_plain_one() {
     async fn load(files: &Files, text: &str) -> Vec<ServerConfig> {
         let path = files.0.join("config.yml");
         std::fs::write(&path, text).unwrap();
-        load_runtime_config(vec![path.to_str().unwrap().into()], vec![])
+        load_runtime_config(&[path.to_str().unwrap().into()], &[])
             .await
             .unwrap()
             .servers

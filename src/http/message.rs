@@ -112,7 +112,7 @@ impl BodyPolicy<'_> {
         if let Some(upload) = self.upload {
             upload.read(self.activity, from.next()).await
         } else {
-            let result = crate::tokio_util::with_timeout(
+            let result = crate::net::with_timeout(
                 self.upstream_seconds,
                 "Upstream response body read",
                 from.next(),
@@ -394,13 +394,12 @@ pub(super) fn authority(value: &str) -> io::Result<http::uri::Authority> {
         }
         value.split_once(':').map(|(_, port)| port)
     };
-    if let Some(port) = port {
-        if port.is_empty()
+    if let Some(port) = port
+        && (port.is_empty()
             || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err()
-        {
-            return Err(invalid("Invalid authority port"));
-        }
+            || port.parse::<u16>().is_err())
+    {
+        return Err(invalid("Invalid authority port"));
     }
     Ok(parsed)
 }
@@ -501,9 +500,11 @@ mod tests {
         let blocked = activity.wait(std::future::pending::<io::Result<()>>());
         tokio::pin!(blocked);
         for _ in 0..5 {
-            assert!(tokio::time::timeout(Duration::from_secs(9), &mut blocked)
-                .await
-                .is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(9), &mut blocked)
+                    .await
+                    .is_err()
+            );
             activity.touch();
         }
         assert_eq!(blocked.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -531,15 +532,10 @@ mod tests {
             ("http://[::1]:81/", "[::1]:81", true),
             ("http://a/", "a:bad", false),
         ] {
-            let mut request = Request::builder()
-                .uri(uri)
-                .header("host", host)
-                .body(())
-                .unwrap();
+            let mut request = Request::get(uri).header("host", host).body(()).unwrap();
             assert_eq!(normalize_request(&mut request, 65536).is_ok(), valid);
         }
-        let mut request = Request::builder()
-            .uri("http://a/")
+        let mut request = Request::get("http://a/")
             .header("host", "a")
             .header("host", "a")
             .body(())

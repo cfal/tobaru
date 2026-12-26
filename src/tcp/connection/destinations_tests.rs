@@ -1,12 +1,13 @@
 use super::*;
 use crate::config::{Http2Config, HttpProtocol};
-use crate::http::h2::tests::{action, collect, h2_backend, http_target, is_proxy_reset, runtime};
-use crate::test_util::{checked, closed_port, listener, pair, Task};
+use crate::http::h2::tests::{action, collect, h2_backend, is_proxy_reset, runtime};
+use crate::net::destinations::Destinations;
+use crate::test_util::{Task, checked, client_hello, closed_port, listener, pair};
 use bytes::Bytes;
 use serde_json::json;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::net::{UdpSocket, UnixStream};
 use tokio::task::JoinSet;
 
 const FIRST: u8 = b'A';
@@ -262,21 +263,13 @@ async fn label(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Res
 }
 
 /// Returns a raw route to the destinations.
-fn target(destinations: &[Site; 2]) -> Arc<TargetData> {
-    let location_data = destinations
+fn target(destinations: &[Site; 2]) -> Arc<Target> {
+    let destinations = destinations
         .iter()
-        .map(|site| TargetLocationData {
-            location: Location::Address(site.address.to_string().parse().unwrap()),
-            tls_connector: None,
-            tunnel: None,
-        })
+        .map(|site| security_tests::backend(site.address))
         .collect::<Vec<_>>();
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Raw {
-            location_data: Destinations::new(location_data).unwrap(),
-        },
+    Arc::new(Target::Raw {
+        destinations: Destinations::new(destinations).unwrap(),
     })
 }
 
@@ -286,7 +279,7 @@ async fn passthrough(destinations: [Site; 2], steps: &'static [Step]) {
     let mut routes = RoutingTable::default();
     routes.insert_tls(&Default::default(), Arc::new(tls));
     let routes = Arc::new(routes);
-    let hello = client_hello();
+    let hello = client_hello(&["h2"]);
     for &step in steps {
         let (mut client, server, peer) = pair().await;
         let _ = client.write_all(&hello).await;
@@ -305,17 +298,6 @@ async fn passthrough(destinations: [Site; 2], steps: &'static [Step]) {
             destinations[1].address,
         );
     }
-}
-
-fn client_hello() -> Vec<u8> {
-    let mut tls = rustls::ClientConnection::new(
-        security_tests::client_config(),
-        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-    )
-    .unwrap();
-    let mut hello = Vec::new();
-    tls.write_tls(&mut hello).unwrap();
-    hello
 }
 
 /// How a client talks to the proxy.
@@ -343,10 +325,17 @@ struct Client {
 
 impl Client {
     /// Connects through the entry point of a listener, which tells the protocols apart.
-    async fn connect(protocol: Protocol, target: Arc<TargetData>) -> Self {
+    async fn connect(protocol: Protocol, target: Arc<Target>) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         let proxy = Task(tokio::spawn(async move {
-            run_stream_action(Box::new(server), &PEER, target, None).await
+            run_stream_action(
+                Box::new(server),
+                &PEER,
+                target,
+                Vec::new(),
+                Transport::Plain,
+            )
+            .await
         }));
         let stream = match protocol {
             Protocol::Raw => Stream::Raw(client),
@@ -398,7 +387,7 @@ async fn exchange(sender: &h2::client::SendRequest<Bytes>) -> std::io::Result<u8
 /// Runs the steps against one route, as a listener serves all its clients from one.
 async fn clients(
     protocol: Protocol,
-    target: Arc<TargetData>,
+    target: Arc<Target>,
     steps: &'static [Step],
     second: SocketAddr,
 ) {
@@ -451,15 +440,15 @@ async fn http(
     };
     let mut config = Http2Config::default();
     config.max_backend_connections = limit.unwrap_or(config.max_backend_connections);
-    let target = http_target(runtime(
+    let http = runtime(
         action(json!({
             "type": "forward",
             "locations": locations,
             "upstream_protocol": protocol,
         })),
         config,
-        None,
-    ));
+    );
+    let target = Arc::new(Target::Http(Arc::new(http)));
     let client = if client == HttpProtocol::Http1 {
         Protocol::Http1
     } else {

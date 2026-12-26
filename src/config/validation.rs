@@ -140,10 +140,13 @@ impl HttpPathAction {
                 local_response_headers(&config.response_headers)?;
             }
             Self::Forward(config) => {
-                if let Some(path) = &config.replacement_path {
-                    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                        return Err("HTTP replacement_path must not contain whitespace or control characters".into());
-                    }
+                if let Some(path) = &config.replacement_path
+                    && path.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(
+                        "HTTP replacement_path must not contain whitespace or control characters"
+                            .into(),
+                    );
                 }
                 for patch in [&config.request_header_patch, &config.response_header_patch]
                     .into_iter()
@@ -204,15 +207,19 @@ mod tests {
             json!({"max_header_list_size":1048577}),
             json!({"drain_timeout_secs":86401}),
         ] {
-            assert!(serde_json::from_value::<Http2Config>(value)
-                .unwrap()
-                .validate()
-                .is_err());
+            assert!(
+                serde_json::from_value::<Http2Config>(value)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
         }
-        assert!(serde_json::from_value::<HttpPathAction>(
-            json!({"type":"forward", "location":"localhost:80", "upstream_protocol":"http3"})
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<HttpPathAction>(
+                json!({"type":"forward", "location":"localhost:80", "upstream_protocol":"http3"})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -289,7 +296,7 @@ mod tests {
             serde_json::from_value(json!({"alpn_protocols":["h2"]})).unwrap();
         HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
         assert_eq!(
-            tls.alpn_protocols.into_vec(),
+            tls.alpn_protocols.to_vec(),
             vec![AlpnValue::Specified("h2".into())]
         );
         for protocols in [
@@ -306,9 +313,9 @@ mod tests {
             ] {
                 let mut tls: ServerTlsConfig =
                     serde_json::from_value(json!({"alpn_protocols":alpn})).unwrap();
-                let before = tls.alpn_protocols.clone().into_vec();
+                let before = tls.alpn_protocols.to_vec();
                 HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
-                assert_eq!(tls.alpn_protocols.into_vec(), before);
+                assert_eq!(tls.alpn_protocols.to_vec(), before);
             }
         }
     }
@@ -354,16 +361,20 @@ mod tests {
                 action["response_id_header_name"] = json!(name);
                 assert!(serde_json::from_value::<HttpPathAction>(action).is_err());
             }
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"forward", "location":"localhost:80", "request_id_header_name":name
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"forward", "location":"localhost:80", "request_id_header_name":name
+                }))
+                .is_err()
+            );
         }
         for status in [100, 101, 103, 199] {
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"serve-message", "status_code":status
-            }))
-            .is_err());
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"serve-message", "status_code":status
+                }))
+                .is_err()
+            );
         }
     }
 
@@ -381,59 +392,35 @@ mod tests {
                     "not_found_content":content, "response_id_header_name":name
                 }));
                 assert!(result.is_err(), "{name}, {content:?}");
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("managed by the server"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("managed by the server")
+                );
             }
             let result = serde_json::from_value::<HttpPathAction>(json!({
                 "type":"serve-message", "status_code":200, "response_id_header_name":name
             }));
             assert!(result.is_err(), "{name}");
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("managed by the server"));
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"forward", "location":"localhost:80", "response_id_header_name":name
-            }))
-            .is_ok());
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("managed by the server")
+            );
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"forward", "location":"localhost:80", "response_id_header_name":name
+                }))
+                .is_ok()
+            );
         }
         for action in [
             json!({"type":"serve-message", "status_code":200, "response_id_header_name":"x-request-id"}),
             json!({"type":"serve-directory", "path":".", "response_id_header_name":"x-request-id"}),
         ] {
             assert!(serde_json::from_value::<HttpPathAction>(action).is_ok());
-        }
-    }
-
-    #[test]
-    fn directory_typed_configs_reserve_content_type_for_response_id() {
-        for name in [
-            "content-type",
-            "Content-Type",
-            "CONTENT-TYPE",
-            "x-request-id",
-        ] {
-            for content in [Some("Not Found"), Some(""), None] {
-                let config =
-                    HttpPathAction::ServeDirectory(super::super::HttpServeDirectoryConfig {
-                        path: ".".into(),
-                        not_found_content: content.map(str::to_owned),
-                        response_headers: Default::default(),
-                        response_id_header_name: Some(name.into()),
-                    });
-                let result = crate::tcp::TargetHttpActionData::try_from(config);
-                if name.eq_ignore_ascii_case("content-type") {
-                    assert!(result
-                        .err()
-                        .expect("content-type id header rejected")
-                        .to_string()
-                        .contains("managed by the server"));
-                } else {
-                    assert!(result.is_ok(), "{name}, {content:?}");
-                }
-            }
         }
     }
 
@@ -492,11 +479,13 @@ mod tests {
                 "{value}"
             );
         }
-        assert!(serde_json::from_value::<HttpPathAction>(json!({
-            "type":"serve-message", "status_code":200, "content":"body\r\nlines",
-            "response_headers":{"X-Test":"one\ttwo"}
-        }))
-        .is_ok());
+        assert!(
+            serde_json::from_value::<HttpPathAction>(json!({
+                "type":"serve-message", "status_code":200, "content":"body\r\nlines",
+                "response_headers":{"X-Test":"one\ttwo"}
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
@@ -587,10 +576,12 @@ mod tests {
             "keepalive_idle_timeout_secs":null, "local_body_timeout_secs":null
         }))
         .unwrap();
-        assert!(disabled
-            .request_header_timeout_secs
-            .resolve(std::num::NonZeroU64::new(23))
-            .is_none());
+        assert!(
+            disabled
+                .request_header_timeout_secs
+                .resolve(std::num::NonZeroU64::new(23))
+                .is_none()
+        );
         assert!(disabled.keepalive_idle_timeout_secs.is_none());
         assert!(disabled.local_body_timeout_secs.is_none());
         let overridden: super::super::HttpTimeouts =

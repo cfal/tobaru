@@ -73,12 +73,21 @@ These preferences are not configurable.
 Certificate verification, pins, and mTLS settings are unchanged. TLS
 passthrough still forwards the client's own handshake unchanged.
 
-## HTTP logs
+## Logs
 
 Review your log filters when upgrading. HTTP/1 and HTTP/2 request lines now
 include the client address before the method, and unanswered requests include
 the reason. Ordinary connection closes no longer produce
 `ERROR ... finished with error` lines.
+
+If you filter logs with `RUST_LOG`, update your filters for these messages.
+
+| Message | Previous module | New module |
+| --- | --- | --- |
+| iptables messages | `tobaru::iptables_util` | `tobaru::firewall` |
+| `Failed to set tcp_nodelay on target stream: ...` | `tobaru::tcp` | `tobaru::backend` |
+| `Failed to set tcp_keepalive on target stream: ...` | `tobaru::tcp` | `tobaru::backend` |
+| `HTTP target on ... has disabled http_timeouts: ...` | `tobaru::tcp` | `tobaru::http::target` |
 
 ## HTTP/2 interoperability
 

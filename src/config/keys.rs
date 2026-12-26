@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::HashMap;
 
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -174,10 +175,26 @@ const TUNNEL_CLIENT_TLS: Keys = &[
 ];
 const TUNNEL_EXPORT: Keys = &[&["location"]];
 
-fn one_or_many(value: &Value) -> &[Value] {
+pub(super) fn one_or_many(value: &Value) -> &[Value] {
     value
         .as_array()
         .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+}
+
+/// Pairs each entry with its path, which has an index only in a list.
+fn entries<'a>(value: &'a Value, path: &str) -> impl Iterator<Item = (String, &'a Value)> {
+    let list = value.is_array();
+    one_or_many(value)
+        .iter()
+        .enumerate()
+        .map(move |(index, entry)| {
+            let path = if list {
+                format!("{path}[{index}]")
+            } else {
+                path.to_owned()
+            };
+            (path, entry)
+        })
 }
 
 fn place(path: &str, context: &str) -> String {
@@ -273,18 +290,11 @@ fn target_uses_http2(target: &Map<String, Value>) -> Result<bool, String> {
             .map_err(|error| format!("default_http_action.upstream_protocol: {error}"))?;
     }
     if let Some(paths) = target.get("http_paths").and_then(Value::as_object) {
-        for (route, entries) in paths {
-            for (index, entry) in one_or_many(entries).iter().enumerate() {
+        for (route, value) in paths {
+            for (path, entry) in entries(value, &format!("http_paths[{route:?}]")) {
                 if let Some(action) = entry.get("http_action") {
                     uses_http2 |= action_uses_http2(action).map_err(|error| {
-                        let suffix = if entries.is_array() {
-                            format!("[{index}]")
-                        } else {
-                            String::new()
-                        };
-                        format!(
-                            "http_paths[{route:?}]{suffix}.http_action.upstream_protocol: {error}"
-                        )
+                        format!("{path}.http_action.upstream_protocol: {error}")
                     })?;
                 }
             }
@@ -372,22 +382,21 @@ impl Checker<'_> {
                 ));
             }
         }
+        let expected = LazyCell::new(|| expected(keys));
         for key in map.keys() {
             if keys.iter().any(|names| names.contains(&key.as_str())) {
                 continue;
             }
             let problem = match key.as_str() {
                 "http2" if keys == HTTP_TARGET_WITHOUT_HTTP2 => format!(
-                    "`http2` in {place} is not accepted because this target uses HTTP/2 nowhere: add `http2` to `http_protocols` or `upstream_protocol: http2` to a forward action; expected one of {}",
-                    expected(keys)
+                    "`http2` in {place} is not accepted because this target uses HTTP/2 nowhere: add `http2` to `http_protocols` or `upstream_protocol: http2` to a forward action"
                 ),
-                "cert" | "key" if keys == PASSTHROUGH_TLS => format!(
-                    "`{key}` in {place} is not accepted with `mode: passthrough`; expected one of {}",
-                    expected(keys)
-                ),
-                _ => format!("unknown key `{key}` in {place}; expected one of {}", expected(keys)),
+                "cert" | "key" if keys == PASSTHROUGH_TLS => {
+                    format!("`{key}` in {place} is not accepted with `mode: passthrough`")
+                }
+                _ => format!("unknown key `{key}` in {place}"),
             };
-            self.report(problem);
+            self.report(format!("{problem}; expected one of {}", *expected));
         }
     }
 
@@ -407,21 +416,13 @@ impl Checker<'_> {
             },
         };
         self.check_map(config, "", if udp { UDP_LISTENER } else { TCP_LISTENER });
-        if !udp {
-            if let Some(keepalive) = self.field(config, "", "tcp_keepalive") {
-                self.check_map(keepalive, "tcp_keepalive", KEEPALIVE);
-            }
+        if !udp && let Some(keepalive) = self.field(config, "", "tcp_keepalive") {
+            self.check_map(keepalive, "tcp_keepalive", KEEPALIVE);
         }
         let Some((target_name, targets)) = setting_entry(config, &["targets", "target"]) else {
             return;
         };
-        let multiple = targets.is_array();
-        for (index, target) in one_or_many(targets).iter().enumerate() {
-            let path = if multiple {
-                format!("{target_name}[{index}]")
-            } else {
-                target_name.to_owned()
-            };
+        for (path, target) in entries(targets, target_name) {
             let Some(target) = self.mapping(target, &path) else {
                 continue;
             };
@@ -484,15 +485,9 @@ impl Checker<'_> {
             self.check_action(action, &format!("{path}.default_http_action"));
         }
         if let Some(paths) = self.field(target, path, "http_paths") {
-            for (route, entries) in paths {
-                let route_path = format!("{path}.http_paths[{route:?}]");
-                let multiple = entries.is_array();
-                for (index, entry) in one_or_many(entries).iter().enumerate() {
-                    let entry_path = if multiple {
-                        format!("{route_path}[{index}]")
-                    } else {
-                        route_path.clone()
-                    };
+            for (route, value) in paths {
+                for (entry_path, entry) in entries(value, &format!("{path}.http_paths[{route:?}]"))
+                {
                     let Some(entry) = self.mapping(entry, &entry_path) else {
                         continue;
                     };
@@ -530,17 +525,10 @@ impl Checker<'_> {
     }
 
     fn check_locations(&mut self, value: &Value, path: &str) {
-        let multiple = value.is_array();
-        for (index, location) in one_or_many(value).iter().enumerate() {
-            let path = if multiple {
-                format!("{path}[{index}]")
-            } else {
-                path.to_owned()
-            };
-            let Some(location) = self.mapping(location, &path) else {
-                continue;
-            };
-            self.check_location(location, &path);
+        for (path, location) in entries(value, path) {
+            if let Some(location) = self.mapping(location, &path) {
+                self.check_location(location, &path);
+            }
         }
     }
 
@@ -694,7 +682,9 @@ impl Visitor<'_> for MapKey<'_> {
 
     fn visit_string<E: serde::de::Error>(self, key: String) -> Result<String, E> {
         if key == "<<" {
-            return Err(E::custom("YAML merge keys are not supported (`<<`); write the merged settings out in each entry"));
+            return Err(E::custom(
+                "YAML merge keys are not supported (`<<`); write the merged settings out in each entry",
+            ));
         }
         if self.0.contains_key(&key) {
             return Err(E::custom(format!("duplicate key `{key}`")));
@@ -800,16 +790,14 @@ pub(super) fn parse_yaml(input: &str) -> Result<Value, serde_yaml::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{deserialize_configs, Config, TargetConfigs, TcpAction};
+    use super::super::load::deserialize_configs;
+    use super::super::{Config, TargetConfigs, TcpAction};
 
-    const TCP_LISTENER: &str =
-        "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
+    const TCP_LISTENER: &str = "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
         `targets` (also `target`), `tcp_max_connections`, `tcp_nodelay`, `tcp_keepalive`";
-    const UDP_LISTENER: &str =
-        "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
+    const UDP_LISTENER: &str = "`address` (also `bindAddress`), `transport`, `use_iptables` (also `iptables`), \
         `targets` (also `target`), `udp_max_associations`, `udp_queue_capacity`";
-    const RAW_TARGET: &str =
-        "`allowlist`, `server_tls` (also `serverTls`), `tcp_nodelay`, `tcp_keepalive`, \
+    const RAW_TARGET: &str = "`allowlist`, `server_tls` (also `serverTls`), `tcp_nodelay`, `tcp_keepalive`, \
         `protocol`, `locations` (also `location`, `addresses`, `address`)";
     const HTTP_TARGET_WITHOUT_HTTP2: &str = "`allowlist`, `server_tls` (also `serverTls`), `tcp_nodelay`, \
         `tcp_keepalive`, `protocol`, `http_protocols`, `http_timeouts`, `http_paths`, `default_http_action`";
@@ -1224,7 +1212,9 @@ mod tests {
             );
             assert_eq!(
                 problems(&config),
-                format!("`{second}` in {place} of 127.0.0.1:8080 differs from `{first}` only in case; header names are case-insensitive, keep one"),
+                format!(
+                    "`{second}` in {place} of 127.0.0.1:8080 differs from `{first}` only in case; header names are case-insensitive, keep one"
+                ),
                 "{config}"
             );
         }
@@ -1471,11 +1461,15 @@ mod tests {
         );
         assert_eq!(
             problems(&listener("    http_paths: {}\n    location: backend:443\n")),
-            format!("unknown key `location` in target of 127.0.0.1:8080; expected one of {HTTP_TARGET_WITHOUT_HTTP2}")
+            format!(
+                "unknown key `location` in target of 127.0.0.1:8080; expected one of {HTTP_TARGET_WITHOUT_HTTP2}"
+            )
         );
         assert_eq!(
             problems(&listener("    http_paths: {}\n    protocol: raw\n")),
-            format!("unknown key `http_paths` in target of 127.0.0.1:8080; expected one of {RAW_TARGET}")
+            format!(
+                "unknown key `http_paths` in target of 127.0.0.1:8080; expected one of {RAW_TARGET}"
+            )
         );
     }
 }

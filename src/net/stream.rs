@@ -1,3 +1,5 @@
+//! Defines async streams, established streams with negotiated ALPN and response tracking.
+
 use async_trait::async_trait;
 use socket2::SockRef;
 use std::{
@@ -6,6 +8,11 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
+
+pub(crate) struct EstablishedStream {
+    pub(crate) io: Box<dyn AsyncStream>,
+    pub(crate) negotiated_alpn: Option<Vec<u8>>,
+}
 
 #[async_trait]
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {

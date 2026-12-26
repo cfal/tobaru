@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -49,6 +50,29 @@ export class Smoke {
   // Separates log entries when the kernel reuses a source port.
   logAddress() {
     return `127.0.0.${this.nextClient++}`;
+  }
+
+  // Connects from a new address and returns it as log lines show it.
+  async connect(port) {
+    const socket = this.track(net.connect({ localAddress: this.logAddress(), host: '127.0.0.1', port, signal: this.signal }));
+    await once(socket, 'connect', { signal: this.signal });
+    return [socket, `${socket.localAddress}:${socket.localPort}`];
+  }
+
+  // Returns the log entries above debug level that contain the text.
+  entries(child, text) {
+    return child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(text));
+  }
+
+  // Creates a self-signed certificate for localhost.
+  certificate(name = 'localhost', keyType = ['ec', '-pkeyopt', 'ec_paramgen_curve:P-256']) {
+    const certPath = join(this.directory, `${name}.pem`);
+    const keyPath = join(this.directory, `${name}.key`);
+    execFileSync('openssl', ['req', '-x509', '-newkey', ...keyType, '-nodes', '-keyout', keyPath, '-out', certPath,
+      '-days', '1', '-subj', '/CN=localhost', '-addext', 'basicConstraints=CA:FALSE',
+      '-addext', 'subjectAltName=DNS:localhost'], { stdio: 'pipe', timeout: 10_000 });
+    const cert = readFileSync(certPath);
+    return { certPath, keyPath, cert, key: readFileSync(keyPath), pin: new X509Certificate(cert).fingerprint256 };
   }
 
   track(socket) {

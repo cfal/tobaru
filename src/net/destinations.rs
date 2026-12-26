@@ -1,3 +1,5 @@
+//! Round-robin choice over a non-empty list of destinations.
+
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,15 +26,6 @@ impl<T> Destinations<T> {
     pub(crate) fn next(&self) -> &T {
         // fetch_add wraps around on overflow.
         &self.entries[self.next.fetch_add(1, Ordering::Relaxed) % self.entries.len()]
-    }
-}
-
-impl<'a, T> IntoIterator for &'a mut Destinations<T> {
-    type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter_mut()
     }
 }
 

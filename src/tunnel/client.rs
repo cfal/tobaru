@@ -7,16 +7,16 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{Duration, Instant, timeout};
 
 use super::control::Pumps;
 use super::dns::Resolver;
-use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{acquire, before, unavailable, Gate, Stop};
+use super::protocol::{self, Code, Id, Message, invalid};
+use super::state::{Gate, Stop, acquire, before, unavailable};
 use super::tls;
-use crate::async_stream::AsyncStream;
-use crate::config::{tunnel::TunnelClientConfig, Location};
-use crate::counter::{Counter, Permit};
+use crate::config::{Location, tunnel::TunnelClientConfig};
+use crate::net::counter::{Counter, Permit};
+use crate::net::stream::AsyncStream;
 
 type ClientIo = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -28,7 +28,7 @@ pub struct Client {
     pub active: Arc<Counter>,
     pub sockets: Arc<Counter>,
     pub local_dials: Arc<Counter>,
-    pub data_dial_slots: Arc<Semaphore>,
+    pub data_dial_slots: Semaphore,
     pub data_setup_jobs: Arc<Counter>,
 }
 
@@ -228,8 +228,7 @@ impl Client {
     ) -> io::Result<(ClientIo, String, u32)> {
         let dial = self
             .data_dial_slots
-            .clone()
-            .acquire_owned()
+            .acquire()
             .await
             .map_err(io::Error::other)?;
         let mut stream = self.dial(address).await?;
@@ -330,11 +329,10 @@ impl Client {
             accepted_services,
             stop,
             writer,
-            socket,
+            socket: _socket,
             job,
             deadline: attach_deadline,
         } = work;
-        let _socket = socket;
         let mut attached = false;
         let setup = async {
             let (stream, service, budget_ms) = before(
@@ -369,8 +367,7 @@ impl Client {
             }
         };
         if let Err(error) =
-            crate::copy_bidirectional::copy_bidirectional(&mut stream, &mut *backend, false, false)
-                .await
+            crate::net::copy::copy_bidirectional(&mut stream, &mut *backend, false, false).await
         {
             log::debug!("Tunnel local copy ended: {error}");
         }
@@ -396,18 +393,18 @@ fn report_child(result: Result<(), tokio::task::JoinError>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{ends_at, settle, Tls};
+    use super::super::test_support::{Tls, ends_at, settle};
     use super::*;
+    use crate::test_util;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use tokio::time::timeout_at;
 
     async fn harness() -> (Arc<Client>, TcpListener, Tls) {
         let tls = Tls::new();
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (listener, address) = test_util::listener().await;
         let config = serde_json::from_value(serde_json::json!({
-            "tunnel_client":"home", "server":address,
+            "tunnel_client":"home", "server":address.to_string(),
             "client_tls":{"cert":"unused", "key":"unused", "sni_hostname":"localhost"},
             "services":{"web":{"location":"localhost:1"}}
         }))
@@ -423,7 +420,7 @@ mod tests {
                 active: Arc::default(),
                 sockets: Arc::default(),
                 local_dials: Arc::default(),
-                data_dial_slots: Arc::new(Semaphore::new(4)),
+                data_dial_slots: Semaphore::new(4),
                 data_setup_jobs: Arc::default(),
             }),
             listener,
@@ -492,12 +489,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn occupied_data_dial_slots_do_not_extend_the_work_deadline() {
         let (client, listener, _tls) = harness().await;
-        let slots = client
-            .data_dial_slots
-            .clone()
-            .acquire_many_owned(4)
-            .await
-            .unwrap();
+        let slots = client.data_dial_slots.acquire_many(4).await.unwrap();
         let (writer, mut messages) = mpsc::channel(1);
         let stop = Stop::default();
         let channel = Id::new();
@@ -831,11 +823,10 @@ mod tests {
     #[tokio::test]
     async fn origin_is_not_dialed_until_open_and_control_loss_preserves_copying() {
         let (mut client, listener, tls) = harness().await;
-        let origin = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = format!("127.0.0.1:{}", origin.local_addr().unwrap().port());
+        let (origin, address) = test_util::listener().await;
         let config = &mut Arc::get_mut(&mut client).unwrap().config;
         config.services.get_mut("web").unwrap().location =
-            serde_json::from_value(serde_json::json!(address)).unwrap();
+            serde_json::from_value(serde_json::json!(address.to_string())).unwrap();
         let (task, mut stream, stop, mut messages) = start_data(
             &client,
             &listener,
@@ -844,9 +835,11 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .await;
-        assert!(timeout(Duration::from_millis(50), origin.accept())
-            .await
-            .is_err());
+        assert!(
+            timeout(Duration::from_millis(50), origin.accept())
+                .await
+                .is_err()
+        );
         assert_eq!(client.active.count(), 0);
         protocol::write(
             &mut stream,
@@ -922,24 +915,24 @@ mod tests {
         tokio::time::pause();
         assert!(timeout(Duration::from_secs(59), &mut task).await.is_err());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(timeout(Duration::from_millis(1), task)
-            .await
-            .expect("control exceeded its sixty-second receive deadline")
-            .unwrap()
-            .is_err());
+        assert!(
+            timeout(Duration::from_millis(1), task)
+                .await
+                .expect("control exceeded its sixty-second receive deadline")
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn active_origin_limit_reports_busy_after_open_and_recovers_after_release() {
         let (mut client, listener, tls) = harness().await;
-        let origin = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let (origin, address) = test_util::listener().await;
         let config = &mut Arc::get_mut(&mut client).unwrap().config;
         config.max_active_connections = 1;
         config.max_concurrent_local_dials = 1;
-        config.services.get_mut("web").unwrap().location = serde_json::from_value(
-            serde_json::json!(format!("127.0.0.1:{}", origin.local_addr().unwrap().port())),
-        )
-        .unwrap();
+        config.services.get_mut("web").unwrap().location =
+            serde_json::from_value(serde_json::json!(address.to_string())).unwrap();
         let (backend, active) = timeout(
             Duration::from_secs(2),
             client.connect_export("web", &HashSet::from(["web".into()])),
@@ -1048,15 +1041,14 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let (mut client, _listener, tls) = harness().await;
-        let origin = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = format!("127.0.0.1:{}", origin.local_addr().unwrap().port());
+        let (_origin, address) = test_util::listener().await;
         Arc::get_mut(&mut client)
             .unwrap()
             .config
             .services
             .get_mut("web")
             .unwrap()
-            .location = serde_json::from_value(serde_json::json!(address)).unwrap();
+            .location = serde_json::from_value(serde_json::json!(address.to_string())).unwrap();
         let (hub, mut stream) = tls.pair().await;
         socket2::SockRef::from(stream.get_ref().0)
             .set_send_buffer_size(4096)

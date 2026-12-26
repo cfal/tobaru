@@ -1,5 +1,8 @@
-use super::super::test_support::{ends_at, expect_create_data, harness, settle, Tls};
+use super::super::test_support::{
+    Tls, assert_released, ends_at, expect_create_data, harness, settle,
+};
 use super::*;
+use crate::test_util::{listener, pair};
 use std::task::Poll;
 use tokio::io::AsyncReadExt;
 use tokio::time::{timeout, timeout_at};
@@ -26,22 +29,13 @@ async fn channel(
     )
 }
 
-fn assert_released(peer: &Peer) {
-    assert_eq!(peer.active.count(), 0);
-    assert_eq!(peer.pending.count(), 0);
-    assert_eq!(peer.physical.count(), 0);
-    assert_eq!(peer.endpoint.accepted.count(), 0);
-    assert_eq!(peer.endpoint.credits.count(), 0);
-}
-
 fn hub(peer: &Arc<Peer>, tls: &Tls) -> Arc<Server> {
     Arc::new(Server {
         address: "0.0.0.0:0".parse().unwrap(),
         tls: tls.server.clone(),
         gate: peer.gate.clone(),
         endpoint: peer.endpoint.clone(),
-        peers: HashMap::from([("home".into(), peer.clone())]),
-        identities: HashMap::from([(tls.fingerprint.clone(), "home".into())]),
+        identities: HashMap::from([(tls.fingerprint.clone(), ("home".into(), peer.clone()))]),
         handshakes: Arc::default(),
         max_handshakes: 16,
     })
@@ -153,19 +147,21 @@ async fn pre_open_bytes_or_eof_requeue_the_same_demand_before_later_callers() {
             agent.shutdown().await.unwrap();
             assert_eq!(channel.io.read(&mut [0]).await.unwrap(), 0);
         }
-        assert!(timeout(
-            Duration::from_secs(1),
-            serve_data(
-                peer.clone(),
-                session.clone(),
-                channel,
-                open,
-                Instant::now() + Duration::from_secs(10)
-            ),
-        )
-        .await
-        .unwrap()
-        .is_err());
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                serve_data(
+                    peer.clone(),
+                    session.clone(),
+                    channel,
+                    open,
+                    Instant::now() + Duration::from_secs(10)
+                ),
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
         let closed = timeout(Duration::from_secs(1), agent.read(&mut [0]))
             .await
             .unwrap();
@@ -207,19 +203,21 @@ async fn retirement_or_replacement_after_assignment_prevents_open() {
             )))
             .unwrap();
         }
-        assert!(timeout(
-            Duration::from_secs(1),
-            serve_data(
-                peer.clone(),
-                session.clone(),
-                channel,
-                open,
-                Instant::now() + Duration::from_secs(10)
-            ),
-        )
-        .await
-        .unwrap()
-        .is_err());
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                serve_data(
+                    peer.clone(),
+                    session.clone(),
+                    channel,
+                    open,
+                    Instant::now() + Duration::from_secs(10)
+                ),
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
         let closed = timeout(Duration::from_secs(1), agent.read(&mut [0]))
             .await
             .unwrap();
@@ -408,11 +406,13 @@ async fn ready_after_retirement_or_session_close_cannot_handoff() {
         protocol::write(&mut agent, &Message::Ready {})
             .await
             .unwrap();
-        assert!(timeout(Duration::from_secs(1), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err());
+        assert!(
+            timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
         assert!(caller.await.unwrap().is_err());
         assert_released(&peer);
     }
@@ -427,7 +427,6 @@ async fn retirement_interrupts_accept_backoff() {
         tls: Tls::new().server,
         gate: gate.clone(),
         endpoint: Arc::new(Endpoint::new(Arc::default(), Arc::default(), 16)),
-        peers: HashMap::new(),
         identities: HashMap::new(),
         handshakes: Arc::default(),
         max_handshakes: 16,
@@ -580,11 +579,7 @@ async fn authenticated_attachment_cannot_commit_after_retirement_or_replacement(
         session.request_data(&peer).unwrap();
         let channel_id = expect_create_data(&mut messages);
         let server = hub(&peer, &tls);
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-            .await
-            .unwrap();
-        let (accepted, _) = listener.accept().await.unwrap();
+        let (tcp, accepted, _) = pair().await;
         let s = server.clone();
         let worker = tokio::spawn(async move {
             let permit = s.endpoint.accept().unwrap();
@@ -627,11 +622,13 @@ async fn authenticated_attachment_cannot_commit_after_retirement_or_replacement(
         )
         .await
         .unwrap();
-        assert!(timeout(Duration::from_secs(1), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err());
+        assert!(
+            timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
         assert!(protocol::read(&mut agent).await.is_err());
         session.close();
         assert!(caller.await.unwrap().is_err());
@@ -678,12 +675,7 @@ async fn authenticated_control_replacement_closes_old_demand_and_preserves_new_s
 
     let tls = Tls::new();
     let (peer, _, _) = harness(1);
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = (
-        std::net::Ipv4Addr::LOCALHOST,
-        listener.local_addr().unwrap().port(),
-    )
-        .into();
+    let (listener, address) = listener().await;
     let server = hub(&peer, &tls);
     let worker = tokio::spawn(async move { server.accept_connections(|| listener.accept()).await });
     let (mut old_control, old_id) = register(&tls, address).await;
@@ -714,10 +706,12 @@ async fn authenticated_control_replacement_closes_old_demand_and_preserves_new_s
             .unwrap()
             .is_err()
     );
-    assert!(timeout(Duration::from_secs(1), old_caller)
-        .await
-        .unwrap()
-        .is_err());
+    assert!(
+        timeout(Duration::from_secs(1), old_caller)
+            .await
+            .unwrap()
+            .is_err()
+    );
     assert!(old_session.stop.is_cancelled());
     assert!(peer.session(&old_id).is_err());
     assert!(!peer.session(&new_id).unwrap().stop.is_cancelled());
@@ -747,15 +741,7 @@ async fn stalled_tls_uses_the_remaining_connection_deadline() {
     let tls = Tls::new();
     let (peer, _, _) = harness(1);
     let server = hub(&peer, &tls);
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let (mut tcp, accepted) = timeout(Duration::from_secs(5), async {
-        let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-            .await
-            .unwrap();
-        (tcp, listener.accept().await.unwrap().0)
-    })
-    .await
-    .unwrap();
+    let (mut tcp, accepted, _) = pair().await;
     let permit = server.endpoint.accept().unwrap();
     let handshake = server.handshakes.acquire(server.max_handshakes).unwrap();
     let s = server.clone();
@@ -791,15 +777,7 @@ async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
         let tls = Tls::new();
         let (peer, _, _) = harness(1);
         let server = hub(&peer, &tls);
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let (tcp, accepted) = timeout(Duration::from_secs(5), async {
-            let tcp = TcpStream::connect(("127.0.0.1", listener.local_addr().unwrap().port()))
-                .await
-                .unwrap();
-            (tcp, listener.accept().await.unwrap().0)
-        })
-        .await
-        .unwrap();
+        let (tcp, accepted, _) = pair().await;
         let permit = server.endpoint.accept().unwrap();
         let handshake = server.handshakes.acquire(server.max_handshakes).unwrap();
         let s = server.clone();
@@ -808,7 +786,7 @@ async fn silent_ingress_expires_before_and_after_tls_and_releases_capacity() {
         let mut worker =
             tokio::spawn(async move { s.connection(accepted, permit, handshake).await });
         tokio::task::yield_now().await;
-        let _agent: Box<dyn crate::async_stream::AsyncStream> = if authenticated {
+        let _agent: Box<dyn crate::net::stream::AsyncStream> = if authenticated {
             tokio::time::advance(Duration::from_secs(2)).await;
             let agent = settle(tls.connector.connect("localhost".try_into().unwrap(), tcp))
                 .await
@@ -869,8 +847,7 @@ async fn admission_rejection_preserves_demand_and_recovers_after_capacity_is_rel
         } else {
             peer.endpoint.accept().unwrap()
         };
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = ("127.0.0.1", listener.local_addr().unwrap().port());
+        let (listener, address) = listener().await;
         let s = server.clone();
         let worker = tokio::spawn(async move { s.accept_connections(|| listener.accept()).await });
         let rejected = timeout(Duration::from_secs(2), async {
@@ -969,13 +946,20 @@ async fn stalled_origin_tls_uses_the_remaining_tunnel_setup_budget() {
         "client_tls": {"verify": false, "sni_hostname": "localhost"}
     }))
     .unwrap();
-    let mut target = crate::tcp::TargetLocationData::try_from(location).unwrap();
-    target.tunnel = Some(super::super::Binding {
-        peer: peer.clone(),
-        service: "web".into(),
-    });
+    let mut tunnels = crate::tunnel::Registry::default();
+    tunnels
+        .0
+        .insert(("edge".into(), "home".into()), peer.clone());
+    let target = crate::backend::Backend::prepare(
+        location,
+        None,
+        crate::backend::tests::TEST_OPTIONS,
+        &tunnels,
+    )
+    .unwrap();
+    assert_eq!(target.to_string(), "tunnel edge/home/web");
     let mut setup = tokio::spawn(async move {
-        crate::tcp::setup_target_stream(&"127.0.0.1:1".parse().unwrap(), &target, true, None).await
+        crate::backend::connect_named(&"127.0.0.1:1".parse().unwrap(), &target).await
     });
     timeout(Duration::from_secs(2), async {
         while peer.pending.count() == 0 {
@@ -1020,9 +1004,11 @@ async fn stalled_origin_tls_uses_the_remaining_tunnel_setup_budget() {
     assert_eq!(peer.pending.count(), 0);
     assert_eq!(peer.active.count(), 1);
     tokio::time::pause();
-    assert!(timeout_at(deadline - Duration::from_secs(1), &mut setup)
-        .await
-        .is_err());
+    assert!(
+        timeout_at(deadline - Duration::from_secs(1), &mut setup)
+            .await
+            .is_err()
+    );
     let result = timeout_at(deadline + Duration::from_millis(1), setup)
         .await
         .expect("origin TLS restarted or escaped the tunnel setup deadline")

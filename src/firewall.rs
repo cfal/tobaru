@@ -1,3 +1,5 @@
+//! iptables firewall rule management.
+
 use log::{debug, error, warn};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -64,9 +66,7 @@ fn create_comment(socket_addr: &SocketAddr) -> String {
 fn format_ipv6(addr: &Ipv6Addr) -> String {
     // ToString seems to print things in ipv4 format when possible.
     addr.segments()
-        .iter()
-        .map(|segment| format!("{:x}", segment))
-        .collect::<Vec<_>>()
+        .map(|segment| format!("{segment:x}"))
         .join(":")
 }
 
@@ -98,55 +98,32 @@ pub async fn configure_iptables(
         }
     }
 
-    // we need to chunk to avoid ArgumentListTooLong errors.
-    for chunk in ipv6_masks.chunks(50) {
-        run(
-            IP6TABLES_PATH,
-            &[
-                "--wait",
-                "10",
-                "-A",
-                "INPUT",
-                "--protocol",
-                protocol.as_str(),
-                "--dport",
-                &port_str,
-                "-s",
-                &chunk.join(","),
-                "-j",
-                "ACCEPT",
-                "-m",
-                "comment",
-                "--comment",
-                &comment,
-            ],
-        )
-        .await?;
-    }
-
-    for chunk in ipv4_masks.chunks(50) {
-        run(
-            IPTABLES_PATH,
-            &[
-                "--wait",
-                "10",
-                "-A",
-                "INPUT",
-                "--protocol",
-                protocol.as_str(),
-                "--dport",
-                &port_str,
-                "-s",
-                &chunk.join(","),
-                "-j",
-                "ACCEPT",
-                "-m",
-                "comment",
-                "--comment",
-                &comment,
-            ],
-        )
-        .await?;
+    for (program, masks) in [(IP6TABLES_PATH, ipv6_masks), (IPTABLES_PATH, ipv4_masks)] {
+        // we need to chunk to avoid ArgumentListTooLong errors.
+        for chunk in masks.chunks(50) {
+            run(
+                program,
+                &[
+                    "--wait",
+                    "10",
+                    "-A",
+                    "INPUT",
+                    "--protocol",
+                    protocol.as_str(),
+                    "--dport",
+                    &port_str,
+                    "-s",
+                    &chunk.join(","),
+                    "-j",
+                    "ACCEPT",
+                    "-m",
+                    "comment",
+                    "--comment",
+                    &comment,
+                ],
+            )
+            .await?;
+        }
     }
 
     for program in &[IPTABLES_PATH, IP6TABLES_PATH] {
@@ -398,11 +375,13 @@ mod tests {
         assert_eq!(parse_rule("-P INPUT ACCEPT"), None);
         assert_eq!(parse_rule("comment\" -j ACCEPT"), None);
         assert_eq!(parse_rule("-A INPUT2 -j DROP"), None);
-        assert!(parse_rules(
-            "iptables",
-            r#"-A INPUT -m comment --comment "eth0 -j ACCEPT"#
-        )
-        .is_err());
+        assert!(
+            parse_rules(
+                "iptables",
+                r#"-A INPUT -m comment --comment "eth0 -j ACCEPT"#
+            )
+            .is_err()
+        );
         assert!(parse_rules("iptables", r#"-A INPUT -m comment --comment "eth0"x"#).is_err());
     }
 

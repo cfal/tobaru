@@ -181,7 +181,7 @@ impl ChunkTransfer {
                             // The total length of the size line including extensions and \r\n
                             let size_header_len = crlf_index + 2;
 
-                            if let Some(ref mut forward_stream) = maybe_forward_stream {
+                            if let Some(forward_stream) = maybe_forward_stream {
                                 forward_stream
                                     .write_all(&self.read_size_buf[0..size_header_len])
                                     .await?;
@@ -245,7 +245,7 @@ impl ChunkTransfer {
                             }
                         }
                     }
-                    if let Some(ref mut forward_stream) = maybe_forward_stream {
+                    if let Some(forward_stream) = maybe_forward_stream {
                         forward_stream.write_all(&unused[0..forward_len]).await?;
                     }
 
@@ -324,7 +324,7 @@ impl ChunkTransfer {
                                 // i == 0 means an empty line "\r\n" was found, signaling the end
                                 self.state = ChunkTransferState::Done;
                             }
-                            if let Some(ref mut forward_stream) = maybe_forward_stream {
+                            if let Some(forward_stream) = maybe_forward_stream {
                                 forward_stream
                                     .write_all(&self.trailer_header_buf[..trailer_line_len])
                                     .await?;

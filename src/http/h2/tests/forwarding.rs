@@ -1,26 +1,22 @@
 use super::*;
-use crate::tcp::TargetHttpPathData;
 use std::future::poll_fn;
 use tokio::sync::mpsc;
 
-fn forwarding(addr: std::net::SocketAddr) -> HttpTargetData {
-    runtime(
-        action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})),
-        Http2Config::default(),
-        None,
-    )
+fn forwarding(addr: std::net::SocketAddr) -> HttpTarget {
+    runtime(forward_to(addr, "http2"), Http2Config::default())
 }
 
-pub(crate) fn h1_frontend(http: HttpTargetData) -> (UnixStream, Task<std::io::Result<()>>) {
+pub(crate) fn h1_frontend(
+    http: impl Into<Arc<HttpTarget>>,
+) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, server) = UnixStream::pair().unwrap();
+    let http = http.into();
     let task = Task(tokio::spawn(async move {
         crate::http::handle_http_stream(
-            true,
-            None,
             &http,
             Box::new(server),
             &"127.0.0.1:1".parse().unwrap(),
-            None,
+            vec![],
             false,
         )
         .await
@@ -83,10 +79,7 @@ async fn h1_to_h2_rejects_fragments_before_lossy_uri_conversion() {
             let mut http = forwarding(addr);
             http.path_configs.insert(
                 "/admin/".into(),
-                vec![TargetHttpPathData {
-                    required_request_headers: Default::default(),
-                    http_action: action(json!({"type":"close"})),
-                }],
+                vec![route(action(json!({"type":"close"})))],
             );
             let (mut client, mut session) = h1_frontend(http);
             client
@@ -301,20 +294,17 @@ async fn h2_upstream_expect_rewrites_and_patches_only_final_heads() {
                     send.send_trailers(trailers).unwrap();
                 }
             }).await;
-            let mut http = runtime(action(json!({"type":"close"})), Http2Config::default(), None);
-            http.path_configs.insert("/public/".into(), vec![TargetHttpPathData {
-                required_request_headers: Default::default(),
-                http_action: action(json!({
+            let mut http = runtime(action(json!({"type":"close"})), Http2Config::default());
+            http.path_configs.insert("/public/".into(), vec![route(action(json!({
                     "type":"forward", "location":addr.to_string(), "upstream_protocol":"http2",
                     "replacement_path":"/internal/", "request_id_header_name":"x-request-id", "response_id_header_name":"x-response-id",
                     "request_header_patch":{"remove_headers":["x-remove"], "overwrite_headers":{"x-existing":"caf\u{e9}"}, "default_headers":{"x-default":"added"}},
                     "response_header_patch":{"default_headers":{"x-response":"th\u{e9}"}}
-                })),
-            }]);
+                })))]);
             let response_id;
             if h2_ingress {
                 let (mut client, _driver, _server) = configured_frontend(http).await;
-                let (mut response, mut upload) = client.send_request(Request::builder().method("POST").uri("http://example.test/public/file?x=1")
+                let (mut response, mut upload) = client.send_request(Request::post("http://example.test/public/file?x=1")
                     .header("expect", "100-continue").header("x-existing", "original").header("x-remove", "gone").body(()).unwrap(), false).unwrap();
                 for status in [100, 103] {
                     let info = poll_fn(|cx| response.poll_informational(cx)).await.unwrap().unwrap();
@@ -401,7 +391,7 @@ async fn forwarded_bodyless_responses_preserve_all_four_paths() {
                     }));
                     (addr, task)
                 };
-                let http = runtime(action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":if h2_upstream {"http2"} else {"http1"}})), Http2Config::default(), None);
+                let http = runtime(forward_to(addr, if h2_upstream {"http2"} else {"http1"}), Http2Config::default());
                 if h2_ingress {
                     let (mut client, _driver, _server) = configured_frontend(http).await;
                     for (method, status, length) in cases {
@@ -454,9 +444,7 @@ async fn queued_h2_expect_upload_is_active_before_the_first_body_poll() {
             }));
             let (response, mut send) = client
                 .send_request(
-                    Request::builder()
-                        .method("POST")
-                        .uri("http://example.test/duplex")
+                    Request::post("http://example.test/duplex")
                         .header("expect", "100-continue")
                         .header("content-length", "2")
                         .body(())
@@ -526,22 +514,18 @@ async fn buffered_expect_upload_survives_an_immediate_duplex_final_response() {
                 send.send_data(Bytes::new(), true).unwrap();
             })
             .await;
-            let http = runtime(
-                action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})),
+            let http = Arc::new(runtime(
+                forward_to(addr, "http2"),
                 Http2Config {
                     max_backend_connections: 1.try_into().unwrap(),
                     ..Default::default()
-                },
-                None,
-            );
-            let admission = http.h2_admission.backends.clone();
+                }));
+            let admission = &http.h2_admission.backends;
             if h2_ingress {
-                let (mut client, _driver, _server) = configured_frontend(http).await;
+                let (mut client, _driver, _server) = configured_frontend(http.clone()).await;
                 let (response, mut send) = client
                     .send_request(
-                        Request::builder()
-                            .method("POST")
-                            .uri("http://example.test/duplex")
+                        Request::post("http://example.test/duplex")
                             .header("expect", "100-continue")
                             .header("content-length", "2")
                             .body(())
@@ -566,10 +550,7 @@ async fn buffered_expect_upload_survives_an_immediate_duplex_final_response() {
                 }
                 let (response, _) = client
                     .send_request(
-                        Request::builder()
-                            .uri("http://example.test/sibling")
-                            .body(())
-                            .unwrap(),
+                        get("http://example.test/sibling"),
                         true,
                     )
                     .unwrap();
@@ -627,11 +608,11 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
                 .unwrap();
         })
         .await;
-        let action = action(json!({
-            "type": "forward", "location": addr.to_string(), "upstream_protocol": "http2"
-        }));
-        let mut context = testing_context();
-        context.backends = Arc::new(Semaphore::new(1));
+        let action = forward_action(forward_to(addr, "http2"));
+        let context = testing_context(Http2Config {
+            max_backend_connections: 1.try_into().unwrap(),
+            ..Default::default()
+        });
         for path in ["/eof", "/empty-data", "/trailers"] {
             for _ in 0..16 {
                 let frame = match path {
@@ -649,30 +630,32 @@ async fn ready_expect_upload_completion_wins_after_final_response() {
                 };
                 let mut output =
                     crate::http::bridge::H1Response::new(Vec::new(), http::Method::POST, false);
-                assert!(exchange::forward(
-                    &context,
-                    exchange::Plan {
-                        action: &action,
-                        base_path: "/",
-                        request_id: "test"
-                    },
-                    Request::builder()
-                        .method("POST")
-                        .uri(format!("http://example.test{path}"))
-                        .header("host", "example.test")
-                        .header("expect", "100-continue")
-                        .body(())
-                        .unwrap(),
-                    &mut body,
-                    &mut output,
-                    true,
-                )
-                .await
-                .unwrap());
-                assert!(String::from_utf8(output.body.io)
+                assert!(
+                    exchange::forward(
+                        &context,
+                        exchange::Plan {
+                            action: &action,
+                            base_path: "/",
+                            request_id: "test"
+                        },
+                        Request::post(format!("http://example.test{path}"))
+                            .header("host", "example.test")
+                            .header("expect", "100-continue")
+                            .body(())
+                            .unwrap(),
+                        &mut body,
+                        &mut output,
+                        true,
+                    )
+                    .await
                     .unwrap()
-                    .contains("EOF received"));
-                assert_eq!(context.backends.available_permits(), 1);
+                );
+                assert!(
+                    String::from_utf8(output.body.io)
+                        .unwrap()
+                        .contains("EOF received")
+                );
+                assert_eq!(context.target.h2_admission.backends.available_permits(), 1);
             }
         }
         context.clients.shutdown().await;
@@ -708,7 +691,7 @@ async fn h2_upstream_early_final_completes_before_upload_cancellation() {
                 }).await;
                 if h2_ingress {
                     let (mut client, _driver, _server) = configured_frontend(forwarding(addr)).await;
-                    let (response, _upload) = client.send_request(Request::builder().method("POST").uri("http://example.test/early")
+                    let (response, _upload) = client.send_request(Request::post("http://example.test/early")
                         .header("expect", "100-continue").header("content-length", "100000").body(()).unwrap(), false).unwrap();
                     let response = response.await.unwrap();
                     assert_eq!(response.status(), status);
@@ -750,13 +733,7 @@ async fn h2_upstream_early_final_completes_before_upload_cancellation() {
 
 async fn complete_sibling(client: &mut h2::client::SendRequest<Bytes>) {
     let (response, _) = client
-        .send_request(
-            Request::builder()
-                .uri("http://example.test/sibling")
-                .body(())
-                .unwrap(),
-            true,
-        )
+        .send_request(get("http://example.test/sibling"), true)
         .unwrap();
     let response = response.await.unwrap();
     assert_eq!(response.status(), 200);
@@ -791,7 +768,7 @@ async fn h2_upstream_body_failure_never_completes_downstream_framing() {
                 }).await;
                 if h2_ingress {
                     let (mut client, _driver, _server) = configured_frontend(forwarding(addr)).await;
-                    let (response, _) = client.send_request(Request::builder().uri("http://example.test/fail").body(()).unwrap(), true).unwrap();
+                    let (response, _) = client.send_request(get("http://example.test/fail"), true).unwrap();
                     let mut response = response.await.unwrap();
                     assert_eq!(response.status(), 200);
                     assert_eq!(response.body_mut().data().await.unwrap().unwrap(), b"abc"[..]);
@@ -885,13 +862,7 @@ async fn h2_to_h2_backpressure_and_cancellation_preserve_forwarded_siblings() {
             .await;
             let (mut client, _driver, _server) = configured_frontend(forwarding(addr)).await;
             let (response, mut request) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/large")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/large"), true)
                 .unwrap();
             let response = response.await.unwrap();
             assert_eq!(response.status(), 200);
@@ -932,18 +903,15 @@ async fn h2_to_h1_rewrites_and_patches_only_final_heads() {
             io.write_all(b"HTTP/1.1 103 Early Hints\r\nLocation: /internal/hint\r\n\r\nHTTP/1.1 200 OK\r\nLocation: /internal/next\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\nlocation: /internal/trailer\r\n\r\n").await.unwrap();
             request
         }));
-        let mut http = runtime(action(json!({"type":"close"})), Http2Config::default(), None);
-        http.path_configs.insert("/public/".into(), vec![TargetHttpPathData {
-            required_request_headers: Default::default(),
-            http_action: action(json!({
+        let mut http = runtime(action(json!({"type":"close"})), Http2Config::default());
+        http.path_configs.insert("/public/".into(), vec![route(action(json!({
                 "type":"forward", "location":addr.to_string(), "replacement_path":"/internal/",
                 "request_id_header_name":"x-request-id", "response_id_header_name":"x-response-id",
                 "request_header_patch":{"overwrite_headers":{"x-request":"patched"}},
                 "response_header_patch":{"default_headers":{"x-response":"yes"}}
-            })),
-        }]);
+            })))]);
         let (mut client, _driver, _server) = configured_frontend(http).await;
-        let (mut response, _) = client.send_request(Request::builder().uri("http://example.test/public/file?x=1").body(()).unwrap(), true).unwrap();
+        let (mut response, _) = client.send_request(get("http://example.test/public/file?x=1"), true).unwrap();
         let info = poll_fn(|cx| response.poll_informational(cx)).await.unwrap().unwrap();
         assert_eq!(info.status(), 103);
         assert_eq!(info.headers()["location"], "/internal/hint");
@@ -980,13 +948,9 @@ async fn configured_header_limit_applies_to_h1_backend_heads() {
                 let response = format!("HTTP/1.1 200 OK\r\n{field}\r\n\r\n");
                 io.write_all(response.as_bytes()).await.unwrap();
             }));
-            let target = action(json!({"type":"forward", "location":addr.to_string()}));
-            let (mut client, _driver, _proxy) =
-                configured_frontend(runtime(target, config, None)).await;
-            let request = Request::builder()
-                .uri("http://example.test/")
-                .body(())
-                .unwrap();
+            let target = forward_to(addr, "http1");
+            let (mut client, _driver, _proxy) = configured_frontend(runtime(target, config)).await;
+            let request = get("http://example.test/");
             let (response, _) = client.send_request(request, true).unwrap();
             assert_eq!(response.await.is_ok(), accepted, "{size}");
             (&mut server.0).await.unwrap();

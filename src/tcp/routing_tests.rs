@@ -1,9 +1,14 @@
+use super::connection::{protocol_tests, security_tests};
+use super::routing::{AlpnMatch, SelectedTarget};
+use super::tls::{TlsMode, parse_alpn_config};
 use super::*;
-use crate::config::{NoneOrSome, SniValue};
-use crate::test_util::identity;
-use crate::tls_parser::ParsedClientHello;
+use crate::config::{HttpProtocols, NoneOrSome, SniValue};
+use crate::test_util::{identity, server_tls};
+use crate::tls::client_hello::ParsedClientHello;
+use ip_network_table_deps_treebitmap::IpLookupTable;
+use std::net::Ipv6Addr;
 
-fn raw_target() -> Arc<TargetData> {
+fn raw_target() -> Arc<Target> {
     security_tests::raw_target("127.0.0.1:9".parse().unwrap())
 }
 
@@ -11,14 +16,14 @@ fn masks(values: &[&str]) -> Vec<IpMask> {
     values.iter().map(|value| value.parse().unwrap()).collect()
 }
 
-fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTargetData {
+fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTarget {
     let config = serde_json::from_value(serde_json::json!(protocols)).unwrap();
     let (allow_no_alpn, allow_any_alpn, alpn_protocols) = parse_alpn_config(&config);
     let mut ip_lookup_table = IpLookupTable::new();
     for IpMask(address, prefix_len) in masks(allowlist) {
-        ip_lookup_table.insert(address, prefix_len, true);
+        ip_lookup_table.insert(address, prefix_len, ());
     }
-    TlsTargetData {
+    TlsTarget {
         config_order: order,
         handshake_timeout_secs: None,
         allow_no_alpn,
@@ -30,7 +35,7 @@ fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTarget
     }
 }
 
-fn add_tls(routes: &mut RoutingTable, target: TlsTargetData, names: &[&str]) -> Arc<TargetData> {
+fn add_tls(routes: &mut RoutingTable, target: TlsTarget, names: &[&str]) -> Arc<Target> {
     let names: NoneOrSome<SniValue> = serde_json::from_value(serde_json::json!(names)).unwrap();
     let data = target.target_data.clone();
     routes.insert_tls(&names, Arc::new(target));
@@ -49,7 +54,7 @@ fn select(
     address: &str,
     name: Option<&str>,
     protocols: &[&str],
-) -> Option<Arc<TargetData>> {
+) -> Option<Arc<Target>> {
     let ip = peer(address);
     let parsed = ParsedClientHello {
         server_name: name.map(str::to_owned),
@@ -131,10 +136,12 @@ fn ipv4_catch_all_spellings_have_equal_specificity() {
                 tls_target(0, &[tls_mask], &[]),
                 &["api.example.com"],
             );
-            assert!(routes
-                .ip_targets(peer("192.0.2.1"))
-                .direct_target()
-                .is_none());
+            assert!(
+                routes
+                    .ip_targets(peer("192.0.2.1"))
+                    .direct_target()
+                    .is_none()
+            );
             assert!(Arc::ptr_eq(
                 &select(&routes, "192.0.2.1", Some("api.example.com"), &[]).unwrap(),
                 &tls,
@@ -214,12 +221,16 @@ fn non_tls_registration_masks_host_bits_before_ipv4_alias_lookups() {
     }
 
     let mut routes = RoutingTable::default();
-    assert!(routes
-        .insert_non_tls(&masks(&["::ffff:0:0/80", "::/80"]), raw_target())
-        .is_err());
-    assert!(routes
-        .insert_non_tls(&masks(&["192.0.2.123/26", "192.0.2.64/26"]), raw_target())
-        .is_err());
+    assert!(
+        routes
+            .insert_non_tls(&masks(&["::ffff:0:0/80", "::/80"]), raw_target())
+            .is_err()
+    );
+    assert!(
+        routes
+            .insert_non_tls(&masks(&["192.0.2.123/26", "192.0.2.64/26"]), raw_target())
+            .is_err()
+    );
 }
 
 #[test]
@@ -524,17 +535,7 @@ fn overlapping_sni_targets_keep_all_slot_candidates() {
 
 #[test]
 fn termination_and_passthrough_have_equal_priority() {
-    let identity = identity("localhost");
-    let config = Arc::new(
-        create_server_config(
-            load_certs(identity.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![],
-            &[],
-            &[],
-        )
-        .unwrap(),
-    );
+    let config = server_tls(&identity("localhost"), &[]);
     for terminate_first in [true, false] {
         let mut routes = RoutingTable::default();
         let mut first = None;
@@ -575,9 +576,11 @@ fn raw_prefix_ties_keep_the_first_target_but_duplicate_masks_in_one_target_fail(
             .unwrap(),
         &first
     ));
-    assert!(routes
-        .insert_non_tls(&masks(&["10.0.0.0/8", "10.1.2.3/8"]), raw_target())
-        .is_err());
+    assert!(
+        routes
+            .insert_non_tls(&masks(&["10.0.0.0/8", "10.1.2.3/8"]), raw_target())
+            .is_err()
+    );
 }
 
 #[test]
@@ -617,10 +620,39 @@ fn missing_eligible_targets_reject_and_ipv4_catch_all_does_not_admit_ipv6() {
             .unwrap(),
         &http
     ));
-    assert!(routes
-        .ip_targets(peer("192.0.2.1"))
-        .fallback(true)
-        .is_none());
+    assert!(
+        routes
+            .ip_targets(peer("192.0.2.1"))
+            .fallback(true)
+            .is_none()
+    );
     assert!(select(&routes, "192.0.2.1", Some("example.com"), &[]).is_none());
     assert!(routes.ip_targets(peer("2001:db8::1")).is_empty());
+}
+
+#[test]
+fn alpn_matching_uses_exact_opaque_identifiers_and_preserves_fallbacks() {
+    use security_tests::tls_target;
+
+    let mut target = tls_target("127.0.0.1:1".parse().unwrap());
+    assert_eq!(
+        routing::alpn_match(&target, &[b"other".to_vec(), b"h2".to_vec()]),
+        Some(AlpnMatch::Exact)
+    );
+    for offer in [
+        vec![],
+        vec![b"H2".to_vec()],
+        vec![b"h2-extra".to_vec()],
+        vec![vec![0xff]],
+    ] {
+        assert_eq!(routing::alpn_match(&target, &offer), None);
+    }
+    target.allow_no_alpn = true;
+    assert_eq!(routing::alpn_match(&target, &[]), Some(AlpnMatch::Absent));
+    assert_eq!(routing::alpn_match(&target, &[vec![0xff]]), None);
+    target.allow_any_alpn = true;
+    assert_eq!(
+        routing::alpn_match(&target, &[vec![0xff]]),
+        Some(AlpnMatch::Any)
+    );
 }

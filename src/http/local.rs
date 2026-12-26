@@ -7,24 +7,23 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::body::drain_request;
 use super::header_map::HeaderMap;
-use super::{string_util, Outcome, Request, Session};
-use crate::tcp::TargetHttpActionData;
-use crate::tokio_util::with_timeout;
+use super::{Outcome, Request, Session, string_util};
+use crate::config::{HttpServeDirectoryConfig, HttpServeMessageConfig};
+use crate::net::with_timeout;
 
 impl Session<'_> {
-    pub(super) async fn serve_message(&mut self, request: Request<'_>) -> io::Result<Outcome> {
-        self.close_target().await;
-        let TargetHttpActionData::ServeMessage {
+    pub(super) async fn serve_message(
+        &mut self,
+        request: Request<'_>,
+        HttpServeMessageConfig {
             status_code,
             status_message,
             content,
             response_headers,
             response_id_header_name,
-        } = request.action
-        else {
-            unreachable!("message action required")
-        };
-
+        }: &HttpServeMessageConfig,
+    ) -> io::Result<Outcome> {
+        self.close_target().await;
         if request.data.headers().expect_100()? {
             self.access.outcome = "serve message: expectation failed".into();
             self.stream
@@ -32,7 +31,7 @@ impl Session<'_> {
                 .await?;
         } else {
             with_timeout(
-                self.timeouts.local_body_timeout_secs,
+                self.h2.target.http_timeouts.local_body_timeout_secs,
                 "HTTP local request body",
                 drain_request(&mut self.stream, request.data),
             )
@@ -65,17 +64,17 @@ impl Session<'_> {
         Ok(Outcome::Close)
     }
 
-    pub(super) async fn serve_directory(&mut self, request: Request<'_>) -> io::Result<Outcome> {
-        self.close_target().await;
-        let TargetHttpActionData::ServeDirectory {
+    pub(super) async fn serve_directory(
+        &mut self,
+        request: Request<'_>,
+        HttpServeDirectoryConfig {
             path,
             not_found_content,
             response_headers,
             response_id_header_name,
-        } = request.action
-        else {
-            unreachable!("directory action required")
-        };
+        }: &HttpServeDirectoryConfig,
+    ) -> io::Result<Outcome> {
+        self.close_target().await;
         let close = request.data.headers().connection_close();
         let outcome = if close {
             Outcome::Close
@@ -102,7 +101,7 @@ impl Session<'_> {
         }
         self.reader = Some(
             with_timeout(
-                self.timeouts.local_body_timeout_secs,
+                self.h2.target.http_timeouts.local_body_timeout_secs,
                 "HTTP local request body",
                 drain_request(&mut self.stream, request.data),
             )

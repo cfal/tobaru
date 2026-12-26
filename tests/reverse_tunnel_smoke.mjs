@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { X509Certificate } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { buffer } from 'node:stream/consumers';
 import tls from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 import { binary, canRetryStartup, Smoke } from './smoke/lib.mjs';
@@ -18,16 +18,6 @@ const root = smoke.directory;
 let allowRelay = true;
 const carriers = [];
 let retryStartup = false;
-
-async function certificate(name) {
-  const certPath = path.join(root, `${name}.pem`);
-  const keyPath = path.join(root, `${name}.key`);
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-    '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=localhost',
-    '-addext', 'subjectAltName=DNS:localhost'], { stdio: 'ignore', timeout: 10_000 });
-  const cert = await readFile(certPath);
-  return { certPath, keyPath, cert, key: await readFile(keyPath), pin: new X509Certificate(cert).fingerprint256 };
-}
 
 function launch(config, { limitedFds = false } = {}) {
   const command = limitedFds ? '/bin/sh' : binary;
@@ -51,11 +41,8 @@ async function eventually(operation, milliseconds = 15_000) {
 function request(port, url, agent = false) {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: '127.0.0.1', port, path: url, agent, signal, timeout: 2000 }, response => {
-      let body = '';
-      response.setEncoding('utf8');
-      response.on('data', chunk => { body += chunk; });
-      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, body }));
-      response.on('error', reject);
+      buffer(response).then(body =>
+        resolve({ status: response.statusCode, headers: response.headers, body: body.toString() }), reject);
     });
     req.on('timeout', () => req.destroy(new Error('HTTP timeout')));
     req.on('error', reject);
@@ -234,9 +221,9 @@ async function assertAcceptRecovery(hubIdentity, agentIdentity, originPort, webP
 }
 
 try {
-  const hubIdentity = await certificate('hub');
-  const agentIdentity = await certificate('agent');
-  const stranger = await certificate('stranger');
+  const hubIdentity = smoke.certificate('hub');
+  const agentIdentity = smoke.certificate('agent');
+  const stranger = smoke.certificate('stranger');
   let rawAccepts = 0;
   const rawPort = await smoke.listen(net.createServer({ allowHalfOpen: true }, socket => {
     rawAccepts++;

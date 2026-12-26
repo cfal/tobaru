@@ -77,12 +77,14 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(resolver.0.available_permits(), 0);
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            resolver.lookup(|| panic!("second lookup started before the first finished"))
-        )
-        .await
-        .is_err());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                resolver.lookup(|| panic!("second lookup started before the first finished"))
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(resolver.resolve("127.0.0.1", 2).await.unwrap().port(), 2);
         release.send(()).unwrap();
         let permit = tokio::time::timeout(std::time::Duration::from_secs(2), resolver.0.acquire())

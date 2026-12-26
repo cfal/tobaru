@@ -1,10 +1,19 @@
+//! Shares socket, stream, copy, timing and connection failure handling across protocols.
+
+pub(crate) mod copy;
+pub(crate) mod counter;
+pub(crate) mod destinations;
+pub(crate) mod failure;
+pub(crate) mod socket;
+pub(crate) mod stream;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::Poll;
 
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::net::{lookup_host, ToSocketAddrs};
+use tokio::net::{ToSocketAddrs, lookup_host};
 
 pub async fn with_timeout<T>(
     seconds: Option<std::num::NonZeroU64>,

@@ -127,7 +127,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn body_budget_covers_stalled_data_trailers_and_eof() {
         use crate::http::{
-            body::{forward_body, Framing},
+            body::{Framing, forward_body},
             line_reader::LineReader,
         };
         for (framing, bytes) in [

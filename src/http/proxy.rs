@@ -2,14 +2,15 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::body::{forward_body, request_framing, response_framing, write_head, Framing};
+use super::body::{Framing, forward_body, request_framing, response_framing, write_head};
 use super::header_map::HeaderMap;
 use super::http_parser::ParsedHttpData;
 use super::line_reader::LineReader;
-use super::{string_util, CachedTarget, Outcome, Request, Session};
-use crate::async_stream::AsyncStream;
-use crate::tcp::{setup_target_stream, TargetHttpActionData};
-use crate::tokio_util::transport_is_idle;
+use super::{CachedTarget, Outcome, Request, Session, string_util};
+use crate::backend::connect_named;
+use crate::http::target::Forward;
+use crate::net::stream::AsyncStream;
+use crate::net::transport_is_idle;
 
 #[derive(PartialEq, Eq)]
 struct Upgrade {
@@ -47,26 +48,15 @@ impl Upgrade {
 }
 
 impl<'a> Session<'a> {
-    async fn target_for(
-        &mut self,
-        action: &'a TargetHttpActionData,
-    ) -> io::Result<CachedTarget<'a>> {
-        if let Some(target) = &mut self.cached_target {
-            if std::ptr::eq(target.action, action) && transport_is_idle(&mut target.stream).await {
-                return Ok(self.cached_target.take().unwrap());
-            }
+    async fn target_for(&mut self, action: &'a Forward) -> io::Result<CachedTarget<'a>> {
+        if let Some(target) = &mut self.cached_target
+            && std::ptr::eq(target.action, action)
+            && transport_is_idle(&mut target.stream).await
+        {
+            return Ok(self.cached_target.take().unwrap());
         }
         self.close_target().await;
-        let TargetHttpActionData::Forward { location_data, .. } = action else {
-            unreachable!("forward action required")
-        };
-        let stream = setup_target_stream(
-            self.addr,
-            location_data.next(),
-            self.tcp_nodelay,
-            self.tcp_keepalive,
-        )
-        .await?;
+        let stream = connect_named(&self.h2.addr, action.destinations.next()).await?;
         Ok(CachedTarget {
             action,
             stream,
@@ -74,33 +64,17 @@ impl<'a> Session<'a> {
         })
     }
 
-    pub(super) async fn forward(&mut self, mut request: Request<'a>) -> io::Result<Outcome> {
-        if matches!(
-            request.action,
-            TargetHttpActionData::Forward {
-                upstream_protocol: crate::config::HttpProtocol::Http2,
-                ..
-            }
-        ) {
-            return self.forward_h2(request).await;
-        }
-        let TargetHttpActionData::Forward {
-            replacement_path,
-            request_header_patch,
-            response_header_patch,
-            request_id_header_name,
-            response_id_header_name,
-            ..
-        } = request.action
-        else {
-            unreachable!("forward action required")
-        };
-
+    pub(super) async fn forward(
+        &mut self,
+        mut request: Request<'a>,
+        action: &'a Forward,
+    ) -> io::Result<Outcome> {
+        let timeouts = self.h2.target.http_timeouts;
         let request_body = request_framing(request.data.headers())?;
         let request_codings = request.data.headers().transfer_codings();
         let client_upgrade = Upgrade::from_headers(request.data.headers());
         let client_close = request.data.headers().connection_close();
-        if let Some(path) = replacement_path {
+        if let Some(path) = &action.replacement_path {
             let path = string_util::update_base_path(&request.path, request.base_path, path);
             request
                 .data
@@ -109,8 +83,8 @@ impl<'a> Session<'a> {
         request
             .data
             .headers_mut()
-            .patch_headers(request_header_patch.as_deref());
-        if let Some(name) = request_id_header_name {
+            .patch_headers(action.request_header_patch.as_deref());
+        if let Some(name) = &action.request_id_header_name {
             request
                 .data
                 .headers_mut()
@@ -128,7 +102,7 @@ impl<'a> Session<'a> {
         let client_close = client_close || request.data.headers().connection_close();
         let forwarded_upgrade = Upgrade::from_headers(request.data.headers());
 
-        let mut target = self.target_for(request.action).await?;
+        let mut target = self.target_for(action).await?;
         write_head(&mut target.stream, &request.data).await?;
         target.stream.flush().await?;
         let (reader, mut response) = exchange(
@@ -137,8 +111,8 @@ impl<'a> Session<'a> {
             request.data.into_reader(),
             target.reader,
             request_body,
-            self.timeouts.response_header_timeout_secs,
-            self.timeouts.upstream_body_progress_timeout_secs,
+            timeouts.response_header_timeout_secs,
+            timeouts.upstream_body_progress_timeout_secs,
         )
         .await?;
         let upload_complete = reader.is_some();
@@ -155,13 +129,13 @@ impl<'a> Session<'a> {
 
         response
             .headers_mut()
-            .patch_headers(response_header_patch.as_deref());
-        if let Some(name) = response_id_header_name {
+            .patch_headers(action.response_header_patch.as_deref());
+        if let Some(name) = &action.response_id_header_name {
             response.headers_mut().insert(name.clone(), request.id);
         }
         response
             .headers_mut()
-            .update_path_headers(request.base_path, replacement_path);
+            .update_path_headers(request.base_path, &action.replacement_path);
         if response_framing(response.headers(), &request.verb, status)? != response_body
             || (response_body != Framing::Empty
                 && response.headers().transfer_codings() != response_codings)
@@ -201,7 +175,7 @@ impl<'a> Session<'a> {
             let (mut target_read, mut target_write) = tokio::io::split(&mut target.stream);
             let mut target_read = super::body_io::UpstreamIo::new(
                 &mut target_read,
-                self.timeouts.upstream_body_progress_timeout_secs,
+                timeouts.upstream_body_progress_timeout_secs,
             );
             let drain = forward_body(
                 &mut target_read,
@@ -259,7 +233,7 @@ async fn exchange(
         target_write.flush().await?;
         Ok::<_, io::Error>(reader)
     };
-    let response = crate::tokio_util::with_timeout(
+    let response = crate::net::with_timeout(
         response_timeout_secs,
         "HTTP response headers",
         read_response(&mut target_read, &mut client_write, response_reader),

@@ -10,12 +10,12 @@ use tokio::time::{Duration, Instant};
 
 use super::broker::{Endpoint, Open, Peer, Session};
 use super::control::Pumps;
-use super::protocol::{self, invalid, Code, Id, Message};
-use super::state::{acquire, before, timed_out, unavailable, Gate};
+use super::protocol::{self, Code, Id, Message, invalid};
+use super::state::{Gate, acquire, before, timed_out, unavailable};
 use super::stream::{Channel, DataStream, ServerIo};
 use super::tls;
-use crate::counter::{Counter, Permit};
-use crate::tokio_util::{accept_retry, transport_is_idle};
+use crate::net::counter::{Counter, Permit};
+use crate::net::{accept_retry, transport_is_idle};
 
 // The log target and name of the tunnel listener, which `RUST_LOG` filters by.
 const LOG_SOURCE: (&str, &str) = ("tobaru::tunnel::server", "Tunnel");
@@ -28,8 +28,7 @@ pub struct Server {
     pub tls: Arc<rustls::ServerConfig>,
     pub gate: Arc<Gate>,
     pub endpoint: Arc<Endpoint>,
-    pub peers: HashMap<String, Arc<Peer>>,
-    pub identities: HashMap<Vec<u8>, String>,
+    pub identities: HashMap<Vec<u8>, (String, Arc<Peer>)>,
     pub handshakes: Arc<Counter>,
     pub max_handshakes: usize,
 }
@@ -97,20 +96,19 @@ impl Server {
         .await?;
         drop(handshake);
         let fingerprint = tls::identity(stream.get_ref().1)?;
-        let identity = self.identities.get(&fingerprint).ok_or_else(unavailable)?;
+        let (name, known) = self.identities.get(&fingerprint).ok_or_else(unavailable)?;
         let first = before(deadline, protocol::read(&mut stream)).await?;
         match first {
-            Message::ControlHello { peer, services, .. } if peer == *identity => {
-                let peer = self.peers.get(&peer).ok_or_else(unavailable)?.clone();
-                Self::control(peer, fingerprint, services, stream, accepted).await
+            Message::ControlHello { peer, services, .. } if peer == *name => {
+                Self::control(known.clone(), fingerprint, services, stream, accepted).await
             }
             Message::DataHello {
                 peer,
                 session_id,
                 channel_id,
                 ..
-            } if peer == *identity => {
-                let peer = self.peers.get(&peer).ok_or_else(unavailable)?.clone();
+            } if peer == *name => {
+                let peer = known.clone();
                 let (session, credit, open) = {
                     let _gate = peer.gate.enter()?;
                     let session = peer.session(&session_id)?;

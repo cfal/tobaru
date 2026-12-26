@@ -27,10 +27,7 @@ try {
   }
 
   const configPath = join(root, 'config.json');
-  const cert = join(root, 'cert.pem');
-  const key = join(root, 'key.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
-    '-out', cert, '-days', '1', '-subj', '/CN=localhost'], { stdio: 'ignore', timeout: 10_000 });
+  const { certPath: cert, keyPath: key } = smoke.certificate();
 
   function checkStrictConfig() {
     const target = { allowlist: 'all', location: 'localhost:80' };
@@ -140,6 +137,9 @@ try {
       const result = spawnSync(binary, ['-t', '1', '--dry-run', configPath, empty], { encoding: 'utf8', timeout: 5000 });
       assert.equal(result.status, 0, result.stderr);
     }
+    const nothing = spawnSync(binary, ['-t', '1', '--dry-run', empty], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(nothing.status, 1, nothing.stderr);
+    assert.match(nothing.stderr, /No server configs found/);
     const child = smoke.launch(['-t', '1', configPath, empty], {
       timeout: 15000, killSignal: 'SIGKILL', env: { ...process.env, RUST_LOG: 'info' },
     });

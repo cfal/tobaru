@@ -1,3 +1,5 @@
+//! Buffered TLS record reader for ClientHello inspection.
+
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -32,16 +34,13 @@ impl TlsReader {
         stream: &mut TcpStream,
         len: usize,
     ) -> std::io::Result<()> {
-        let needed = self
-            .pos
-            .checked_add(len)
-            .filter(|&n| n <= self.buf.len())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "TLS ClientHello exceeds buffer size",
-                )
-            })?;
+        let needed = self.pos + len;
+        if needed > self.buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TLS ClientHello exceeds buffer size",
+            ));
+        }
         while self.end < needed {
             // Keep every byte for replay, even if this read is later cancelled.
             match stream.read(&mut self.buf[self.end..]).await {
@@ -49,7 +48,7 @@ impl TlsReader {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "EOF while reading TLS data",
-                    ))
+                    ));
                 }
                 Ok(n) => self.end += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -59,17 +58,12 @@ impl TlsReader {
         Ok(())
     }
 
-    pub fn read_slice(&mut self, len: usize) -> std::io::Result<&[u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&n| n <= self.end)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "buffer underflow")
-            })?;
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+    /// Returns the next `len` bytes, reading more if needed.
+    pub async fn read(&mut self, stream: &mut TcpStream, len: usize) -> std::io::Result<&[u8]> {
+        self.ensure_bytes(stream, len).await?;
+        let start = self.pos;
+        self.pos += len;
+        Ok(&self.buf[start..self.pos])
     }
 
     /// Returns all bytes read so far, including read-ahead, without spare capacity.
@@ -97,7 +91,7 @@ mod tests {
         let mut reader = TlsReader::new();
         reader.ensure_bytes(&mut server, 100).await.unwrap();
         assert_eq!(reader.end, wire.len());
-        let consumed = reader.read_slice(30).unwrap();
+        let consumed = reader.read(&mut server, 30).await.unwrap();
         assert_eq!(consumed, &wire[..30]);
         assert_eq!(reader.pos, 30);
         assert!(reader.pos < reader.end);
@@ -125,7 +119,7 @@ mod tests {
 
         let mut reader = TlsReader::new();
         reader.ensure_bytes(&mut server, wire.len()).await.unwrap();
-        let error = crate::tls_parser::parse_client_hello(&mut reader, &mut server)
+        let error = crate::tls::client_hello::parse_client_hello(&mut reader, &mut server)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);

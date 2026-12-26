@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ip_network_table_deps_treebitmap::address::Address;
 use serde::Deserialize;
+
+use super::{OneOrSome, invalid_input};
 
 #[derive(Debug, Clone)]
 pub struct IpMask(pub Ipv6Addr, pub u32);
@@ -20,94 +23,104 @@ impl std::str::FromStr for IpMask {
             return Ok(IpMask::all());
         }
 
-        let tokens: Vec<&str> = mask_str.split('/').collect();
-        let (ip_str, masklen_str) = if tokens.len() == 1 {
-            (mask_str, "")
-        } else if tokens.len() == 2 {
-            (tokens[0], tokens[1])
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid ip mask: {}", mask_str),
-            ));
-        };
-
-        let (addr, masklen) = match ip_str.parse::<Ipv6Addr>() {
-            Ok(i) => {
-                let masklen = if masklen_str.is_empty() {
-                    128
-                } else {
-                    masklen_str.parse().map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("could not parse ipv6 mask length: {}", e),
-                        )
-                    })?
-                };
-                (i, masklen)
-            }
-            Err(_) => match ip_str.parse::<Ipv4Addr>() {
-                Ok(i) => {
-                    let masklen = if masklen_str.is_empty() {
-                        128
-                    } else {
-                        let prefix = masklen_str.parse::<u32>().map_err(|e| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("could not parse ipv4 mask length: {}", e),
-                            )
-                        })?;
-                        if prefix > 32 {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("invalid ipv4 mask length (max 32): {prefix}"),
-                            ));
-                        }
-                        96 + prefix
-                    };
-                    (i.to_ipv6_mapped(), masklen)
-                }
-                Err(e) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("could not parse ip address: {}", e),
-                    ));
-                }
-            },
-        };
-
-        if masklen > 128 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid ipv6 mask length (max 128): {}", masklen),
-            ));
+        let (ip_str, prefix_str) = mask_str.split_once('/').unwrap_or((mask_str, ""));
+        if prefix_str.contains('/') {
+            return Err(invalid_input(format!("invalid ip mask: {mask_str}")));
         }
 
+        let (addr, family, offset, max) = if let Ok(addr) = ip_str.parse::<Ipv6Addr>() {
+            (addr, "ipv6", 0, 128)
+        } else {
+            let addr = ip_str
+                .parse::<Ipv4Addr>()
+                .map_err(|e| invalid_input(format!("could not parse ip address: {e}")))?;
+            (addr.to_ipv6_mapped(), "ipv4", 96, 32)
+        };
+        let prefix = if prefix_str.is_empty() {
+            max
+        } else {
+            prefix_str
+                .parse::<u32>()
+                .map_err(|e| invalid_input(format!("could not parse {family} mask length: {e}")))?
+        };
+        if prefix > max {
+            return Err(invalid_input(format!(
+                "invalid {family} mask length (max {max}): {prefix}"
+            )));
+        }
+
+        let masklen = offset + prefix;
         Ok(Self(addr.mask(masklen), masklen))
     }
 }
 
-impl std::fmt::Display for IpMask {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}/{}", self.0, self.1)
-    }
+#[derive(Debug, Clone)]
+pub enum IpMaskSelection {
+    Literal(IpMask),
+    Group(String),
 }
 
-impl<'de> Deserialize<'de> for IpMask {
+impl<'de> Deserialize<'de> for IpMaskSelection {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::de::Deserializer<'de>,
     {
-        let mask_str = String::deserialize(deserializer)?;
+        struct IpMaskSelectionVisitor;
 
-        let mask = mask_str.parse().map_err(|_| {
-            serde::de::Error::invalid_value(
-                serde::de::Unexpected::Other("invalid ip mask"),
-                &"invalid ip mask",
-            )
-        })?;
+        impl serde::de::Visitor<'_> for IpMaskSelectionVisitor {
+            type Value = IpMaskSelection;
 
-        Ok(mask)
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an IP mask or a group name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value.parse() {
+                    Ok(ip_mask) => IpMaskSelection::Literal(ip_mask),
+                    Err(_) => IpMaskSelection::Group(value.to_owned()),
+                })
+            }
+        }
+
+        deserializer.deserialize_str(IpMaskSelectionVisitor)
+    }
+}
+
+impl IpMaskSelection {
+    pub fn unwrap_literal(self) -> IpMask {
+        match self {
+            IpMaskSelection::Literal(ip_mask) => ip_mask,
+            IpMaskSelection::Group(_) => {
+                panic!("Tried to unwrap an IP group as a literal");
+            }
+        }
+    }
+
+    pub(super) fn replace_groups(
+        selections: &mut OneOrSome<IpMaskSelection>,
+        groups: &HashMap<String, Vec<IpMask>>,
+    ) -> std::io::Result<()> {
+        let mut ret = vec![];
+        for selection in selections.iter() {
+            match selection {
+                IpMaskSelection::Literal(ip_mask) => {
+                    ret.push(IpMaskSelection::Literal(ip_mask.clone()));
+                }
+                IpMaskSelection::Group(group_name) => {
+                    let ip_masks = groups.get(group_name.as_str()).ok_or_else(|| {
+                        invalid_input(format!(
+                            "Unknown IP group or invalid IP/CIDR address: {group_name}"
+                        ))
+                    })?;
+                    ret.extend(ip_masks.iter().cloned().map(IpMaskSelection::Literal));
+                }
+            }
+        }
+        *selections = OneOrSome::Some(ret);
+        Ok(())
     }
 }
 
@@ -137,8 +150,12 @@ mod tests {
         ] {
             for IpMask(address, prefix) in [
                 input.parse::<IpMask>().unwrap(),
-                serde_json::from_value(serde_json::json!(input)).unwrap(),
-                serde_yaml::from_str(input).unwrap(),
+                serde_json::from_value::<IpMaskSelection>(serde_json::json!(input))
+                    .unwrap()
+                    .unwrap_literal(),
+                serde_yaml::from_str::<IpMaskSelection>(input)
+                    .unwrap()
+                    .unwrap_literal(),
             ] {
                 assert_eq!(
                     address,
@@ -176,9 +193,11 @@ mod tests {
             assert_eq!(stored_prefix, 96 + prefix);
             let mut table = IpLookupTable::new();
             table.insert(address, stored_prefix, ());
-            assert!(table
-                .longest_match(Ipv4Addr::BROADCAST.to_ipv6_mapped())
-                .is_some());
+            assert!(
+                table
+                    .longest_match(Ipv4Addr::BROADCAST.to_ipv6_mapped())
+                    .is_some()
+            );
             assert!(table.longest_match(Ipv6Addr::LOCALHOST).is_none());
         }
     }
@@ -188,7 +207,10 @@ mod tests {
         for prefix in ["33", "128", "4294967200", "4294967295", "4294967296"] {
             let input = format!("127.0.0.1/{prefix}");
             assert!(input.parse::<IpMask>().is_err(), "{input}");
-            assert!(serde_json::from_value::<IpMask>(serde_json::json!(input)).is_err());
+            assert!(matches!(
+                serde_json::from_value(serde_json::json!(input)).unwrap(),
+                IpMaskSelection::Group(_)
+            ));
         }
         for (input, expected) in [
             ("127.0.0.1", 128),
@@ -242,5 +264,28 @@ mod tests {
             target.allowlist,
             OneOrSome::One(IpMaskSelection::Group(_))
         ));
+    }
+
+    #[test]
+    fn group_errors_include_invalid_addresses_without_banning_group_names() {
+        for name in ["missing", "127.0.0.1/33", "127.0.0.999"] {
+            let mut selection: OneOrSome<IpMaskSelection> =
+                serde_json::from_value(serde_json::json!(name)).unwrap();
+            let error =
+                IpMaskSelection::replace_groups(&mut selection, &HashMap::new()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Unknown IP group or invalid IP/CIDR address: {name}")
+            );
+            let groups = HashMap::from([(
+                name.to_owned(),
+                vec!["127.0.0.1".parse::<IpMask>().unwrap()],
+            )]);
+            IpMaskSelection::replace_groups(&mut selection, &groups).unwrap();
+            assert!(matches!(
+                selection.iter().next().unwrap(),
+                IpMaskSelection::Literal(_)
+            ));
+        }
     }
 }

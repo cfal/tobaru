@@ -4,12 +4,12 @@ use std::io;
 use std::net::Shutdown;
 use std::sync::{Arc, Weak};
 
-use crate::counter::{Counter, Permit};
+use crate::net::counter::{Counter, Permit};
 use parking_lot::{Mutex, MutexGuard};
 use socket2::{SockRef, Socket};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{Instant, timeout_at};
 
 pub fn unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "Reverse tunnel unavailable")

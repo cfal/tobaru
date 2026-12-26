@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -11,9 +10,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UnixStream;
 
 use crate::config::HttpValueMatch;
-use crate::http::h2::tests::action;
-use crate::tcp::{TargetHttpActionData, TargetHttpPathData};
-use crate::test_util::{checked, closed_port, identity, listener as backend, Files, Task};
+use crate::http::h2::tests::{action, forward_to, message, route, runtime};
+use crate::http::target::{Action, Route};
+use crate::test_util::{
+    Files, Task, checked, client_tls, closed_port, fingerprint, hex, identity, listener as backend,
+    server_tls, tls_identity,
+};
 
 impl Task<std::io::Result<()>> {
     async fn finish(mut self) {
@@ -76,52 +78,30 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ObserveWrite<T> {
 }
 
 #[async_trait::async_trait]
-impl<T: crate::async_stream::AsyncStream> crate::async_stream::AsyncStream for ObserveWrite<T> {
+impl<T: crate::net::stream::AsyncStream> crate::net::stream::AsyncStream for ObserveWrite<T> {
     async fn try_shutdown(&mut self) -> io::Result<()> {
         self.inner.try_shutdown().await
     }
 }
 
-fn message(content: &str) -> TargetHttpActionData {
-    action(json!({"type": "serve-message", "status_code": 200, "content": content}))
-}
-
-fn forward(address: std::net::SocketAddr) -> TargetHttpActionData {
-    action(json!({"type": "forward", "location": address.to_string()}))
-}
-
-fn route(action: TargetHttpActionData) -> TargetHttpPathData {
-    TargetHttpPathData {
-        required_request_headers: HashMap::new(),
-        http_action: action,
-    }
+fn forward(address: std::net::SocketAddr) -> Action {
+    forward_to(address, "http1")
 }
 
 fn session(
-    default: TargetHttpActionData,
-    paths: Trie<String, Vec<TargetHttpPathData>>,
+    default: Action,
+    paths: Trie<String, Vec<Route>>,
     initial: Option<Vec<u8>>,
 ) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, proxy) = UnixStream::pair().unwrap();
     let task = tokio::spawn(async move {
-        let http = crate::tcp::HttpTargetData {
-            http_protocols: crate::config::HttpProtocols::default(),
-            http2: crate::config::Http2Config::default(),
-            h2_admission: crate::http::h2::Admission::new(
-                crate::config::Http2Config::default(),
-                None,
-            ),
-            path_configs: paths,
-            default_http_action: default,
-            http_timeouts: crate::config::HttpTimeouts::default(),
-        };
+        let mut http = runtime(default, Default::default());
+        http.path_configs = paths;
         super::handle_http_stream(
-            true,
-            None,
-            &http,
+            &http.into(),
             Box::new(proxy),
             &"127.0.0.1:12345".parse().unwrap(),
-            initial,
+            initial.unwrap_or_default(),
             false,
         )
         .await
@@ -385,9 +365,11 @@ async fn duplicate_routing_headers_cannot_fall_through_to_the_default_action() {
                 .unwrap();
             assert!(rest(&mut client).await.is_empty());
             let error = (&mut task.0).await.unwrap().unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("Multiple fields for required request header"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("Multiple fields for required request header")
+            );
         }
     })
     .await;
@@ -638,7 +620,7 @@ async fn directory_content_type_header_is_single_configured_or_guessed() {
 async fn local_status_lines_end_with_space_before_reason() {
     checked(async {
         let (mut client, task) = session(
-            action(json!({"type": "serve-message", "status_code": 200})),
+            message(""),
             Trie::new(),
             None,
         );
@@ -729,7 +711,7 @@ async fn static_paths_decode_filenames_but_reject_parent_segments() {
 #[tokio::test]
 async fn close_action_and_local_expect_rejection() {
     checked(async {
-        let (mut client, task) = session(TargetHttpActionData::CloseConnection, Trie::new(), None);
+        let (mut client, task) = session(action(json!("close")), Trie::new(), None);
         client.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
         assert!(rest(&mut client).await.is_empty());
         task.finish().await;
@@ -979,9 +961,11 @@ async fn head_and_bodyless_statuses_allow_the_following_request() {
                 .write_all(format!("{method} / HTTP/1.1\r\nHost: a.test\r\n\r\n").as_bytes())
                 .await
                 .unwrap();
-            assert!(head(&mut client)
-                .await
-                .starts_with(&format!("HTTP/1.1 {status}")));
+            assert!(
+                head(&mut client)
+                    .await
+                    .starts_with(&format!("HTTP/1.1 {status}"))
+            );
         }
         assert_eq!(rest(&mut client).await, b"OK");
         task.finish().await;
@@ -1326,15 +1310,8 @@ async fn surplus_beyond_the_reader_buffer_is_not_reused() {
 #[tokio::test]
 async fn idle_data_and_closure_retire_tcp_unix_and_tls_backends_before_the_next_head() {
     checked(async {
-        use crate::rustls_util::{create_server_config, load_certs, load_private_key};
-        use std::sync::Arc;
         let files = Files::new();
-        let identity = identity("localhost");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
-            load_certs(identity.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![b"http/1.1".to_vec()], &[], &[],
-        ).unwrap()));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity("localhost"), &["http/1.1"]));
         for transport in ["tcp", "unix", "tls"] {
             for send_data in [false, true] {
                 let (tcp, address) = backend().await;
@@ -1380,7 +1357,7 @@ async fn idle_data_and_closure_retire_tcp_unix_and_tls_backends_before_the_next_
                     "tls" => json!({"address": address.to_string(), "client_tls": {"verify": false, "sni": "localhost"}}),
                     _ => json!({"address": address.to_string()}),
                 };
-                let (mut client, mut proxy) = session(action(json!({"type": "forward", "location": location})), Trie::new(), None);
+                let (mut client, mut proxy) = session(forward_to(location, "http1"), Trie::new(), None);
                 client.write_all(b"GET /first HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
                 head(&mut client).await;
                 assert_eq!(client.read_u8().await.unwrap(), b'A');
@@ -1427,16 +1404,8 @@ async fn early_eof_delimited_rejection_receives_request_eof() {
 #[tokio::test]
 async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
     checked(async {
-        use crate::rustls_util::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
-        use std::sync::Arc;
-
-        let identity = identity("localhost");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
-            load_certs(identity.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![b"http/1.1".to_vec()], &[], &[],
-        ).unwrap()));
-        let connector = tokio_rustls::TlsConnector::from(create_client_config_with_cert(false, None, vec![b"http/1.1".to_vec()], true, vec![]).unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity("localhost"), &["http/1.1"]));
+        let connector = tokio_rustls::TlsConnector::from(client_tls(&["http/1.1"]));
         let (client_io, server_io) = tokio::io::duplex(4096);
         let (client_tls, server_tls) = tokio::join!(
             connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client_io),
@@ -1457,19 +1426,17 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
         }));
         let (client, frontend) = UnixStream::pair().unwrap();
         let proxy = Task(tokio::spawn(async move {
-            let default = forward("127.0.0.1:1".parse().unwrap());
-            let paths = Trie::new();
-            let address = "127.0.0.1:12345".parse().unwrap();
+            let http = runtime(forward("127.0.0.1:1".parse().unwrap()), Default::default());
+            let Action::Forward(cached) = &http.default_http_action else { unreachable!() };
             let mut session = super::Session {
                 access: Default::default(),
-                h2: super::h2::tests::testing_context(),
+                h2: super::h2::tests::testing_context(Default::default()),
                 tls: false,
                 stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
-                cached_target: Some(super::CachedTarget { action: &default, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
-                addr: &address, tcp_nodelay: true, tcp_keepalive: None, timeouts: crate::config::HttpTimeouts::default(),
+                cached_target: Some(super::CachedTarget { action: cached, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
             };
             let data = session.read_request(false).await?;
-            let request = super::Request::new(data, "test#1".into(), &paths, &default)?;
+            let request = super::Request::new(data, "test#1".into(), &http)?;
             assert!(matches!(session.dispatch(request).await?, super::Outcome::Close));
             session.stream.shutdown().await
         }));
@@ -1626,23 +1593,22 @@ impl<T: AsyncRead + tokio::io::AsyncWrite + Unpin + Send> WireStream for T {}
 #[tokio::test]
 async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
     checked(async {
-        use crate::async_stream::AsyncStream;
-        use crate::rustls_util::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
+        use crate::net::stream::AsyncStream;
+        use crate::tls::{create_client_config, create_server_config};
         use std::sync::Arc;
         let files = Files::new();
         let identity = identity("localhost");
-        let cert = identity.cert.pem().into_bytes();
-        let key = identity.signing_key.serialize_pem().into_bytes();
-        let pin: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der())
-            .as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
-        std::fs::write(files.0.join("cert.pem"), &cert).unwrap();
-        std::fs::write(files.0.join("key.pem"), &key).unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
-            load_certs(&cert).unwrap(), &load_private_key(&key).unwrap(), vec![b"http/1.1".to_vec()], std::slice::from_ref(&pin), &[],
-        ).unwrap()));
-        let connector = tokio_rustls::TlsConnector::from(create_client_config_with_cert(
-            false, Some((cert, key)), vec![b"http/1.1".to_vec()], true, vec![pin.clone()],
-        ).unwrap());
+        let fingerprint = fingerprint(identity.cert.der());
+        let pin = hex(&fingerprint);
+        let pins = std::collections::BTreeSet::from([fingerprint]);
+        std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
+        std::fs::write(files.0.join("key.pem"), identity.signing_key.serialize_pem()).unwrap();
+        let mut server = create_server_config(tls_identity(&identity), pins.clone(), rustls::RootCertStore::empty()).unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut client = create_client_config(false, Some(tls_identity(&identity)), pins).unwrap();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         for frontend_tls in [false, true] {
             for backend_tls in [false, true] {
                 for unix in [false, true] {
@@ -1675,15 +1641,15 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                     if backend_tls {
                         location["client_tls"] = json!({"verify": false, "server_fingerprints": [pin], "sni": "localhost", "alpn": "http/1.1", "cert": files.0.join("cert.pem"), "key": files.0.join("key.pem")});
                     }
-                    let default = action(json!({"type": "forward", "location": location}));
+                    let default = forward_to(location, "http1");
                     let (client, server) = UnixStream::pair().unwrap();
                     let acceptor_frontend = acceptor.clone();
                     let mut proxy = Task(tokio::spawn(async move {
                         let stream: Box<dyn AsyncStream> = if frontend_tls {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
-                        let http = crate::tcp::HttpTargetData { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
-                        super::handle_http_stream(true, None, &http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
+                        let http = runtime(default, Default::default());
+                        super::handle_http_stream(&http.into(), stream, &"127.0.0.1:12345".parse().unwrap(), vec![], false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
                         Box::new(connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap())
@@ -1705,7 +1671,7 @@ fn shutdown_target(
     root: PathBuf,
     addr: std::net::SocketAddr,
     stall_addr: std::net::SocketAddr,
-) -> crate::tcp::HttpTargetData {
+) -> crate::http::target::HttpTarget {
     let mut paths = Trie::new();
     paths.insert("/timeout".into(), vec![route(forward(stall_addr))]);
     paths.insert(
@@ -1724,49 +1690,19 @@ fn shutdown_target(
     );
     paths.insert("/host".into(), vec![host]);
     paths.insert("/h1".into(), vec![route(forward(addr))]);
-    paths.insert(
-        "/h2".into(),
-        vec![route(action(
-            json!({"type":"forward","location":addr.to_string(),"upstream_protocol":"http2"}),
-        ))],
-    );
-    crate::tcp::HttpTargetData {
-        http_protocols: Default::default(),
-        http2: Default::default(),
-        h2_admission: crate::http::h2::Admission::new(Default::default(), None),
-        path_configs: paths,
-        default_http_action: action(json!("close")),
-        http_timeouts: crate::config::HttpTimeouts {
-            response_header_timeout_secs: std::num::NonZeroU64::new(1),
-            ..Default::default()
-        },
-    }
+    paths.insert("/h2".into(), vec![route(forward_to(addr, "http2"))]);
+    let mut http = runtime(Action::CloseConnection, Default::default());
+    http.path_configs = paths;
+    http.http_timeouts.response_header_timeout_secs = std::num::NonZeroU64::new(1);
+    http
 }
 
 #[tokio::test]
 async fn unanswered_requests_share_tcp_and_tls_shutdown() {
-    use crate::async_stream::AsyncStream;
-    use crate::rustls_util::{
-        create_client_config_with_cert, create_server_config, load_certs, load_private_key,
-    };
-    use std::sync::Arc;
+    use crate::net::stream::AsyncStream;
     let matrix = async {
-        let identity = identity("localhost");
-        let cert = identity.cert.pem().into_bytes();
-        let key = identity.signing_key.serialize_pem().into_bytes();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
-            create_server_config(
-                load_certs(&cert).unwrap(),
-                &load_private_key(&key).unwrap(),
-                vec![],
-                &[],
-                &[],
-            )
-            .unwrap(),
-        ));
-        let connector = tokio_rustls::TlsConnector::from(
-            create_client_config_with_cert(false, None, vec![], true, vec![]).unwrap(),
-        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity("localhost"), &[]));
+        let connector = tokio_rustls::TlsConnector::from(client_tls(&[]));
         let (_dead, addr) = closed_port();
         let (_stalled, stall_addr) = backend().await;
         let files = Files::new();
@@ -1800,7 +1736,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
                     let mut http = shutdown_target(root, addr, stall_addr);
                     http.path_configs
                         .insert("/partial".into(), vec![route(forward(partial_addr))]);
-                    super::handle_http_stream(true, None, &http, stream, &peer, None, tls).await
+                    super::handle_http_stream(&http.into(), stream, &peer, vec![], tls).await
                 }));
                 let client = client.unwrap();
                 let mut client: Box<dyn AsyncStream> = if tls {

@@ -382,12 +382,14 @@ mod tests {
             response_framing(&headers(&[("content-length", "3")]), "GET", 200).unwrap(),
             Framing::Length(3)
         );
-        assert!(response_framing(
-            &headers(&[("transfer-encoding", "chunked"), ("content-length", "3")]),
-            "GET",
-            200
-        )
-        .is_err());
+        assert!(
+            response_framing(
+                &headers(&[("transfer-encoding", "chunked"), ("content-length", "3")]),
+                "GET",
+                200
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

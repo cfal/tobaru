@@ -108,9 +108,9 @@ impl<T> TimedIo<T> {
         });
     }
 
-    pub fn watchdog(&self) -> Pin<Box<dyn Future<Output = io::Error> + Send>> {
+    pub fn watchdog(&self) -> impl Future<Output = io::Error> + Send + use<T> {
         let mut state = self.deadline_state.subscribe();
-        Box::pin(async move {
+        async move {
             loop {
                 let deadline = *state.borrow_and_update();
                 tokio::select! {
@@ -122,7 +122,7 @@ impl<T> TimedIo<T> {
                     }
                 }
             }
-        })
+        }
     }
 
     fn observe(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -215,13 +215,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for TimedIo<T> {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if let Some(timer) = &mut this.deadline {
-            if timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Incomplete HTTP/2 frame or header block",
-                )));
-            }
+        if let Some(timer) = &mut this.deadline
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Incomplete HTTP/2 frame or header block",
+            )));
         }
         let before = out.filled().len();
         let result = if !this.initial.is_empty() {

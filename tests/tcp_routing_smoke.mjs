@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
+import http2 from 'node:http2';
 import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -26,22 +27,15 @@ function tlsResponse(port, servername, ALPNProtocols = []) {
   return response(smoke.track(tls.connect({ host: '127.0.0.1', port, servername, ALPNProtocols, rejectUnauthorized: false })));
 }
 
-async function certificateResponse(port, identity = {}) {
-  const socket = smoke.track(tls.connect({
-    localAddress: smoke.logAddress(), host: '127.0.0.1', port, servername: 'secure.example',
-    rejectUnauthorized: false, ...identity,
-  }));
-  await once(socket, 'connect', { signal });
-  return { client: `${socket.localAddress}:${socket.localPort}`, result: response(socket) };
+async function tlsClient(port, options = {}) {
+  const [socket, client] = await smoke.connect(port);
+  const secure = tls.connect({ socket, servername: 'secure.example', rejectUnauthorized: false, ...options });
+  return { client, result: response(smoke.track(secure)) };
 }
 
 try {
-  const certPath = path.join(root, 'cert.pem');
-  const keyPath = path.join(root, 'key.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyPath,
-    '-out', certPath, '-days', '1', '-subj', '/CN=localhost'], { stdio: 'ignore' });
-  const cert = await readFile(certPath);
-  const key = await readFile(keyPath);
+  // The other smoke tests use EC keys.
+  const { certPath, keyPath, cert, key } = smoke.certificate('server', ['rsa:2048']);
   const clientCertificates = {};
   const clientExtensionsPath = path.join(root, 'client-extensions.cnf');
   await writeFile(clientExtensionsPath, 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n');
@@ -94,6 +88,14 @@ try {
   // Keeps a source port occupied without a listener to accept backend connections.
   const deadPort = await smoke.closedPort(fallbackPort);
   const deadRaw = await listener([raw(deadPort)]);
+  const deadAddress = `127.0.0.1:${deadPort}`;
+  const deadHttp = await listener([{
+    allowlist: '127.0.0.0/8', http_protocols: ['http1', 'http2'],
+    default_http_action: { type: 'forward', location: deadAddress },
+    http_paths: {
+      '/http2/': { http_action: { type: 'forward', upstream_protocol: 'http2', location: deadAddress } },
+    },
+  }]);
   const deadPass = await listener([{ ...pass('dead.example', undefined, '127.0.0.0/8'), location: `127.0.0.1:${deadPort}` }]);
   const mainPort = await listener([
     raw(), pass('specific.example', ['h2']), terminate('secure.example'),
@@ -189,45 +191,63 @@ try {
   assert.equal(fallbackFirstBytes.length, beforeOptional + 1);
   assert.equal(fallbackFirstBytes.at(-1), 0x16, 'optional raw target did not receive the unmatched ClientHello');
   const before = rawConnections;
-  const failedTls = smoke.track(tls.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: authPort, servername: 'secure.example', rejectUnauthorized: false }));
-  await once(failedTls, 'connect', { signal });
-  const failedTlsClient = `${failedTls.localAddress}:${failedTls.localPort}`;
-  await assert.rejects(response(failedTls));
+  const failedTls = await tlsClient(authPort);
+  await assert.rejects(failedTls.result);
   await delay(50, undefined, { signal });
   assert.equal(rawConnections, before, 'failed client authentication reached raw fallback');
 
-  const acceptedCa = await certificateResponse(caAuthPort, clientCertificates.trusted);
+  const acceptedCa = await tlsClient(caAuthPort, clientCertificates.trusted);
   assert.equal(await acceptedCa.result, 'plain');
-  const untrustedCa = await certificateResponse(caAuthPort, clientCertificates.untrusted);
+  const untrustedCa = await tlsClient(caAuthPort, clientCertificates.untrusted);
   await assert.rejects(untrustedCa.result);
-  const anonymousCa = await certificateResponse(caAuthPort);
+  const anonymousCa = await tlsClient(caAuthPort);
   await assert.rejects(anonymousCa.result);
 
-  assert.equal(await response(smoke.track(net.connect(deadRaw, '127.0.0.1'))), '');
-  await tlsResponse(deadPass, 'dead.example').then(body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
-  const reset = smoke.track(net.connect({ host: '127.0.0.1', port: deadPass, localAddress: smoke.logAddress() }));
-  await once(reset, 'connect', { signal });
-  const resetClient = `${reset.localAddress}:${reset.localPort}`;
+  const [direct, directClient] = await smoke.connect(deadRaw);
+  assert.equal(await response(direct), '');
+  const expected = [directClient];
+  for (const upstream of ['http1', 'http2']) {
+    const h1Path = `/${upstream}/dead-h1`;
+    const h2Path = `/${upstream}/dead-h2`;
+    const [h1, h1Client] = await smoke.connect(deadHttp);
+    h1.write(`GET ${h1Path} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+    assert.equal(await response(h1), '');
+    const [socket, h2Client] = await smoke.connect(deadHttp);
+    const h2 = smoke.track(http2.connect('http://localhost', { createConnection: () => socket }));
+    expected.push(`[http] ${h1Client} GET ${h1Path} [no answer:`, `[http] ${h2Client} GET ${h2Path} [no answer:`);
+    const request = h2.request({ ':path': h2Path });
+    await once(request, 'close', { signal }).catch(error => assert.equal(error.code, 'ERR_HTTP2_STREAM_ERROR'));
+    assert.equal(request.rstCode, http2.constants.NGHTTP2_INTERNAL_ERROR);
+    h2.close();
+  }
+  const passed = await tlsClient(deadPass, { servername: 'dead.example' });
+  expected.push(passed.client);
+  await passed.result.then(body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
+  const [reset, resetClient] = await smoke.connect(deadPass);
   reset.resetAndDestroy();
   await once(reset, 'close', { signal });
   await tlsResponse(deadPass, 'unmatched.example', ['h2', 'test-protocol\n' + 'a'.repeat(200)]).then(
     body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
   await tlsResponse(deadPass, 'no-alpn.example').then(
     body => assert.equal(body, ''), error => assert.equal(error.code, 'ECONNRESET'));
-  const warning = `cannot reach 127.0.0.1:${deadPort}:`;
-  await smoke.wait(child, `two ${warning} warnings and SNI mismatch logs for unmatched.example and no-alpn.example`, logs =>
-    logs.split(warning).length >= 3 && logs.includes('unmatched.example') && logs.includes('no-alpn.example'), 'logs');
-  const failures = child.logs.split('\n').filter(line => line.includes(warning));
-  assert.equal(failures.length, 2);
-  for (const line of failures) assert.match(line, / WARN .*127\.0\.0\.1:\d+ /);
-  assert.equal(child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(resetClient)).length, 0);
-  const failedTlsLines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(failedTlsClient));
-  assert.equal(failedTlsLines.length, 1);
-  assert.match(failedTlsLines[0], / INFO .*TLS handshake failed:/);
+  const warning = `cannot reach ${deadAddress}:`;
+  await smoke.wait(child, `six ${warning} warnings and SNI mismatch logs for unmatched.example and no-alpn.example`, logs =>
+    logs.split(warning).length >= 7 && logs.includes('unmatched.example') && logs.includes('no-alpn.example'), 'logs');
+  // A client can reuse the port of the dead backend, so its own address does not count.
+  const failures = smoke.entries(child, deadAddress).filter(line =>
+    line.replace(/^(\[[^\]]+\] (?:\[http\] )?)127\.0\.0\.1:\d+ /, '$1').includes(deadAddress));
+  assert.equal(failures.length, 6);
+  for (const start of expected) {
+    const lines = failures.filter(line => line.includes(`] ${start} ${warning}`));
+    assert.equal(lines.length, 1, `${start}\n${failures.join('\n')}`);
+    assert.match(lines[0], / WARN /);
+    assert.equal(lines[0].split(deadAddress).length, 2, lines[0]);
+  }
+  assert.deepEqual(smoke.entries(child, resetClient), []);
   assert.equal(child.logs.split('\n').filter(line => line.includes(acceptedCa.client) && line.includes('TLS handshake failed')).length, 0);
-  for (const { client } of [untrustedCa, anonymousCa]) {
+  for (const { client } of [failedTls, untrustedCa, anonymousCa]) {
     await smoke.waitForLog(child, `${client} TLS handshake failed:`);
-    const lines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(client));
+    const lines = smoke.entries(child, client);
     assert.equal(lines.length, 1, client);
     assert.match(lines[0], / INFO .*TLS handshake failed:/);
   }

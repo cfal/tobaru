@@ -9,7 +9,7 @@ use super::header_map::HeaderMap as _;
 use super::http_parser::ParsedHttpData;
 use super::line_reader::LineReader;
 use super::message::{self, BodyFrame, ReceiveBody};
-use crate::test_util::{checked, ReadStep, ScriptedIo};
+use crate::test_util::{ReadStep, ScriptedIo, checked};
 
 const RAW_CHUNK_LINE: usize = 74;
 const RAW_TRAILER_LINE: usize = 4096;
@@ -355,7 +355,7 @@ fn reads(wire: &[u8], split: Option<usize>) -> ScriptedIo {
     }
 }
 
-fn splits(wire: &[u8]) -> impl Iterator<Item = Option<usize>> {
+fn splits(wire: &[u8]) -> impl Iterator<Item = Option<usize>> + use<> {
     let bytewise = (wire.len() <= 512).then_some(None);
     split_positions(wire).into_iter().map(Some).chain(bytewise)
 }

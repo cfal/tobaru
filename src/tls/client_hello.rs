@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 
-use crate::tls_reader::{TlsReader, TLS_BUFFER_MAX_LEN};
+use crate::tls::reader::{TLS_BUFFER_MAX_LEN, TlsReader};
 use tokio::net::TcpStream;
 
 #[derive(Debug)]
@@ -23,8 +23,7 @@ pub async fn parse_client_hello(
 
     let mut handshake = Vec::new();
     loop {
-        reader.ensure_bytes(stream, 5).await?;
-        let record = reader.read_slice(5)?;
+        let record = reader.read(stream, 5).await?;
         if record[0] != 0x16 || record[1] != 3 || record[2] > 4 {
             return Err(invalid("expected a TLS handshake record"));
         }
@@ -32,8 +31,7 @@ pub async fn parse_client_hello(
         if length == 0 || length > 16384 {
             return Err(invalid("invalid TLS plaintext record length"));
         }
-        reader.ensure_bytes(stream, length).await?;
-        handshake.extend_from_slice(reader.read_slice(length)?);
+        handshake.extend_from_slice(reader.read(stream, length).await?);
         if handshake.len() < 4 {
             continue;
         }
@@ -59,11 +57,8 @@ fn invalid(message: &str) -> io::Error {
 }
 
 fn take<'a>(data: &mut &'a [u8], length: usize) -> io::Result<&'a [u8]> {
-    let (value, rest) = data
-        .split_at_checked(length)
-        .ok_or_else(|| invalid("truncated ClientHello field"))?;
-    *data = rest;
-    Ok(value)
+    data.split_off(..length)
+        .ok_or_else(|| invalid("truncated ClientHello field"))
 }
 
 fn byte(data: &mut &[u8]) -> io::Result<u8> {
@@ -124,7 +119,7 @@ fn parse_body(mut data: &[u8]) -> io::Result<ParsedClientHello> {
                 }
                 let name =
                     std::str::from_utf8(extension).map_err(|_| invalid("invalid SNI UTF-8"))?;
-                crate::hostname_util::validate_sni_hostname(name)?;
+                crate::hostname::validate_sni_hostname(name)?;
                 parsed.server_name = Some(name.to_owned());
             }
             16 => {
@@ -151,7 +146,7 @@ fn parse_body(mut data: &[u8]) -> io::Result<ParsedClientHello> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::pair;
+    use crate::test_util::{client_hello, pair, records};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn vector(data: &[u8]) -> Vec<u8> {
@@ -179,15 +174,6 @@ mod tests {
         bytes.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         bytes.extend_from_slice(body);
         bytes
-    }
-
-    fn records(handshake: &[u8], fragment_size: usize) -> Vec<u8> {
-        let mut wire = Vec::new();
-        for fragment in handshake.chunks(fragment_size) {
-            wire.extend([0x16, 3, 3]);
-            wire.extend(vector(fragment));
-        }
-        wire
     }
 
     async fn inspect(wire: &[u8]) -> io::Result<ParsedClientHello> {
@@ -221,21 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_rustls_client_hello_can_be_fragmented_at_any_header_byte() {
-        let config = crate::rustls_util::create_client_config_with_cert(
-            false,
-            None,
-            vec![b"h2".to_vec()],
-            true,
-            vec![],
-        )
-        .unwrap();
-        let mut client = rustls::ClientConnection::new(
-            config,
-            rustls::pki_types::ServerName::try_from("example.com").unwrap(),
-        )
-        .unwrap();
-        let mut wire = Vec::new();
-        client.write_tls(&mut wire).unwrap();
+        let wire = client_hello(&["h2"]);
         let payload = &wire[5..];
         assert_eq!(
             u16::from_be_bytes([wire[3], wire[4]]) as usize,
@@ -245,7 +217,7 @@ mod tests {
             let mut fragmented = records(&payload[..split], 16384);
             fragmented.extend(records(&payload[split..], 16384));
             let parsed = inspect(&fragmented).await.unwrap();
-            assert_eq!(parsed.server_name.as_deref(), Some("example.com"));
+            assert_eq!(parsed.server_name.as_deref(), Some("localhost"));
             assert_eq!(parsed.alpn_protocols, [b"h2".to_vec()]);
         }
     }

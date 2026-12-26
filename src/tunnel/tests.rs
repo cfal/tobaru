@@ -1,23 +1,13 @@
 use super::*;
-use crate::test_util::{identity, Files};
-
-fn identity_files() -> Files {
-    let files = Files::new();
-    let identity = identity("localhost");
-    std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
-    std::fs::write(
-        files.0.join("key.pem"),
-        identity.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    files
-}
+use crate::test_util::{Files, write_test_pems};
 
 #[test]
 fn preparation_reuses_accounting_after_removal_and_lower_limits() {
-    let files = identity_files();
-    let mut config = RuntimeConfig {
-        tunnel_servers: vec![serde_json::from_value(serde_json::json!({
+    let files = Files::new();
+    write_test_pems(&files);
+    let mut config =
+        RuntimeConfig {
+            tunnel_servers: vec![serde_json::from_value(serde_json::json!({
             "tunnel_server": "edge", "address": "0.0.0.0:7000",
             "server_tls": {"cert": files.0.join("cert.pem"), "key": files.0.join("key.pem")},
             "max_connections": 2, "max_handshakes": 1,
@@ -29,8 +19,8 @@ fn preparation_reuses_accounting_after_removal_and_lower_limits() {
             }
         }))
         .unwrap()],
-        ..RuntimeConfig::default()
-    };
+            ..RuntimeConfig::default()
+        };
     let key = ("edge".into(), "home".into());
     let other_key = ("edge".into(), "other".into());
     let mut store = Store::default();

@@ -1,3 +1,5 @@
+//! TCP socket option helpers.
+
 use std::time::Duration;
 
 use socket2::SockRef;

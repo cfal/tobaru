@@ -66,9 +66,11 @@ async fn upstream_latency_is_unbounded_in_all_four_protocol_combinations() {
                         io.read_exact(&mut bytes).await.unwrap();
                         assert_eq!(&bytes, b"1\r\nx\r\n0\r\n\r\n");
                     } else {
-                        assert!(String::from_utf8_lossy(&request)
-                            .to_ascii_lowercase()
-                            .contains("content-length: 1"));
+                        assert!(
+                            String::from_utf8_lossy(&request)
+                                .to_ascii_lowercase()
+                                .contains("content-length: 1")
+                        );
                         assert_eq!(io.read_u8().await.unwrap(), b'x');
                     }
                     backend_events.send("uploaded").await.unwrap();
@@ -86,20 +88,15 @@ async fn upstream_latency_is_unbounded_in_all_four_protocol_combinations() {
                 }
             }));
             let http = runtime(
-                action(
-                    json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":if backend_h2 { "http2" } else { "http1" }}),
-                ),
+                forward_to(addr, if backend_h2 { "http2" } else { "http1" }),
                 Http2Config::default(),
-                None,
             );
             let mut client = Task(tokio::spawn(async move {
                 if frontend_h2 {
                     let (mut client, _driver, _server) = configured_frontend(http).await;
                     let (mut response, mut upload) = client
                         .send_request(
-                            Request::builder()
-                                .method("POST")
-                                .uri("http://example.test/")
+                            Request::post("http://example.test/")
                                 .header("expect", "100-continue")
                                 .header("content-length", "1")
                                 .body(())
@@ -172,23 +169,13 @@ async fn upstream_latency_is_unbounded_in_all_four_protocol_combinations() {
 
 #[tokio::test]
 async fn h2_explicit_null_disables_idle_retirement() {
-    let mut http = runtime(
-        action(json!({"type":"serve-message", "status_code":200, "content":"OK"})),
-        Http2Config::default(),
-        None,
-    );
+    let mut http = runtime(message("OK"), Http2Config::default());
     http.http_timeouts.keepalive_idle_timeout_secs = None;
     let (mut client, _driver, _server) = configured_frontend(http).await;
     for _ in 0..2 {
         elapse(100).await;
         let (response, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         assert_eq!(collect(response.await.unwrap().into_body()).await.0, b"OK");
     }
@@ -208,23 +195,16 @@ async fn explicit_h2_upstream_body_budget_releases_admission_and_preserves_sibli
     })
     .await;
     let mut http = runtime(
-        action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})),
+        forward_to(addr, "http2"),
         Http2Config {
             max_backend_connections: 1.try_into().unwrap(),
             ..Default::default()
         },
-        None,
     );
     http.http_timeouts.upstream_body_progress_timeout_secs = std::num::NonZeroU64::new(2);
     let (mut client, _driver, _server) = configured_frontend(http).await;
     let (response, _) = client
-        .send_request(
-            Request::builder()
-                .uri("http://example.test/slow")
-                .body(())
-                .unwrap(),
-            true,
-        )
+        .send_request(get("http://example.test/slow"), true)
         .unwrap();
     let mut response = response.await.unwrap();
     let first = response.body_mut().data().await.unwrap().unwrap();
@@ -236,13 +216,7 @@ async fn explicit_h2_upstream_body_budget_releases_admission_and_preserves_sibli
     elapse(3).await;
     assert!(response.body_mut().data().await.unwrap().is_err());
     let (response, _) = client
-        .send_request(
-            Request::builder()
-                .uri("http://example.test/next")
-                .body(())
-                .unwrap(),
-            true,
-        )
+        .send_request(get("http://example.test/next"), true)
         .unwrap();
     assert_eq!(collect(response.await.unwrap().into_body()).await.0, b"OK");
 }
@@ -281,28 +255,18 @@ async fn active_upload_timeout_after_final_headers_releases_admission() {
             body_progress_timeout_secs: 1.try_into().unwrap(),
             ..Default::default()
         };
-        let make_http = || {
-            runtime(
-                action(
-                    json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}),
-                ),
-                config,
-                None,
-            )
-        };
-        let http = make_http();
-        let admission = http.h2_admission.backends.clone();
-        assert!(http
-            .http_timeouts
-            .upstream_body_progress_timeout_secs
-            .is_none());
+        let http = Arc::new(runtime(forward_to(addr, "http2"), config));
+        let admission = &http.h2_admission.backends;
+        assert!(
+            http.http_timeouts
+                .upstream_body_progress_timeout_secs
+                .is_none()
+        );
         if frontend_h2 {
-            let (mut client, _driver, _server) = configured_frontend(http).await;
+            let (mut client, _driver, _server) = configured_frontend(http.clone()).await;
             let (response, mut upload) = client
                 .send_request(
-                    Request::builder()
-                        .method("POST")
-                        .uri("http://example.test/slow")
+                    Request::post("http://example.test/slow")
                         .header("content-length", "2")
                         .body(())
                         .unwrap(),
@@ -316,17 +280,11 @@ async fn active_upload_timeout_after_final_headers_releases_admission() {
             assert!(response.body_mut().data().await.unwrap().is_err());
             assert_eq!(admission.available_permits(), 1);
             let (response, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/next")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/next"), true)
                 .unwrap();
             assert_eq!(collect(response.await.unwrap().into_body()).await.0, b"OK");
         } else {
-            let (mut client, mut session) = h1_frontend(http);
+            let (mut client, mut session) = h1_frontend(http.clone());
             client
                 .write_all(
                     b"POST /slow HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\nx",
@@ -341,9 +299,7 @@ async fn active_upload_timeout_after_final_headers_releases_admission() {
                 std::io::ErrorKind::TimedOut
             );
             assert_eq!(admission.available_permits(), 1);
-            let mut next = make_http();
-            next.h2_admission.backends = admission;
-            let (mut client, _session) = h1_frontend(next);
+            let (mut client, _session) = h1_frontend(http.clone());
             client
                 .write_all(b"GET /next HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
                 .await
@@ -367,16 +323,14 @@ async fn malformed_upload_after_h2_final_headers_does_not_hold_admission() {
         let _ = request.body_mut().data().await;
     })
     .await;
-    let http = runtime(
-        action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})),
+    let http = Arc::new(runtime(
+        forward_to(addr, "http2"),
         Http2Config {
             max_backend_connections: 1.try_into().unwrap(),
             ..Default::default()
         },
-        None,
-    );
-    let admission = http.h2_admission.backends.clone();
-    let (mut client, mut session) = h1_frontend(http);
+    ));
+    let (mut client, mut session) = h1_frontend(http.clone());
     client.write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n").await.unwrap();
     assert!(head(&mut client).await.starts_with(b"HTTP/1.1 200"));
     client.write_all(b"invalid-size\r\n").await.unwrap();
@@ -386,7 +340,7 @@ async fn malformed_upload_after_h2_final_headers_does_not_hold_admission() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(admission.available_permits(), 1);
+    assert_eq!(http.h2_admission.backends.available_permits(), 1);
 }
 
 #[tokio::test]
@@ -400,20 +354,12 @@ async fn explicit_header_budget_expires_during_expect_and_interim_responses() {
             drop((request, response));
         })
         .await;
-        let mut http = runtime(
-            action(
-                json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}),
-            ),
-            Http2Config::default(),
-            None,
-        );
+        let mut http = runtime(forward_to(addr, "http2"), Http2Config::default());
         http.http_timeouts.response_header_timeout_secs = std::num::NonZeroU64::new(2);
         let (mut client, _driver, _server) = configured_frontend(http).await;
         let (mut response, _upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("http://example.test/")
+                Request::post("http://example.test/")
                     .header("expect", "100-continue")
                     .body(())
                     .unwrap(),

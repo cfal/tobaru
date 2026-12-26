@@ -1,9 +1,10 @@
 use super::*;
 use crate::config::{HttpPathAction, HttpTimeouts};
 use crate::http::message::{BodyFrame, ReceiveBody};
-use crate::test_util::{checked, listener as backend, Files, Task};
+use crate::http::target::{Forward, Route};
+use crate::test_util::{Files, Task, checked, listener as backend};
 use http::{HeaderMap, HeaderValue};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -13,57 +14,69 @@ pub(crate) mod forwarding;
 mod timeouts;
 mod wire;
 
-pub(crate) fn action(value: Value) -> TargetHttpActionData {
+pub(crate) fn action(value: Value) -> Action {
     let config: HttpPathAction = serde_json::from_value(value).unwrap();
-    config.try_into().unwrap()
+    Action::prepare(
+        config,
+        crate::backend::tests::TEST_OPTIONS,
+        &crate::tunnel::Registry::default(),
+    )
+    .unwrap()
 }
 
-pub(crate) fn testing_context() -> Context {
-    Context {
-        addr: "127.0.0.1:1".parse().unwrap(),
-        nodelay: true,
-        keepalive: None,
-        config: Http2Config::default(),
-        timeouts: HttpTimeouts::default(),
-        clients: Clients::default(),
-        backends: Arc::new(Semaphore::new(256)),
-        physical_backends: Arc::new(Semaphore::new(256)),
-    }
+pub(crate) fn message(content: &str) -> Action {
+    action(json!({"type":"serve-message", "status_code":200, "content":content}))
 }
 
-pub(crate) fn runtime(
-    action: TargetHttpActionData,
-    config: Http2Config,
-    reload: Option<watch::Receiver<()>>,
-) -> HttpTargetData {
-    HttpTargetData {
+pub(crate) fn forward_to(location: impl serde::Serialize, protocol: &str) -> Action {
+    action(json!({"type":"forward", "location":location, "upstream_protocol":protocol}))
+}
+
+pub(crate) fn forward_action(action: Action) -> Forward {
+    let Action::Forward(forward) = action else {
+        panic!("expected a forwarding action");
+    };
+    forward
+}
+
+/// Builds the context of a client connection to a target that closes every request.
+pub(crate) fn testing_context(config: Http2Config) -> Context {
+    let target = runtime(Action::CloseConnection, config);
+    Context::new("127.0.0.1:1".parse().unwrap(), Arc::new(target))
+}
+
+pub(crate) fn runtime(action: Action, config: Http2Config) -> HttpTarget {
+    static GENERATION: std::sync::LazyLock<watch::Sender<()>> =
+        std::sync::LazyLock::new(Default::default);
+    HttpTarget {
         http_protocols: crate::config::HttpProtocols::BOTH,
         path_configs: radix_trie::Trie::new(),
         default_http_action: action,
         http_timeouts: HttpTimeouts::default(),
         http2: config,
-        h2_admission: Admission::new(config, reload),
+        h2_admission: Admission::new(config, GENERATION.subscribe()),
     }
 }
 
-async fn frontend(
-    action: TargetHttpActionData,
-) -> (
-    h2::client::SendRequest<Bytes>,
-    Task<()>,
-    Task<std::io::Result<()>>,
-) {
-    configured_frontend(runtime(action, Http2Config::default(), None)).await
+pub(in crate::http) fn route(action: Action) -> Route {
+    Route {
+        required_request_headers: Default::default(),
+        http_action: action,
+    }
 }
 
-pub(crate) async fn configured_frontend(
-    http: HttpTargetData,
+pub(crate) fn get(uri: impl AsRef<str>) -> Request<()> {
+    Request::get(uri.as_ref()).body(()).unwrap()
+}
+
+async fn frontend(
+    action: Action,
 ) -> (
     h2::client::SendRequest<Bytes>,
     Task<()>,
     Task<std::io::Result<()>>,
 ) {
-    shared_frontend(http_target(http)).await
+    configured_frontend(runtime(action, Http2Config::default())).await
 }
 
 /// Tells whether the proxy reset the stream, as it does with a request that gets no answer.
@@ -71,17 +84,9 @@ pub(crate) fn is_proxy_reset(error: &h2::Error) -> bool {
     error.is_reset() && error.is_remote() && error.reason() == Some(h2::Reason::INTERNAL_ERROR)
 }
 
-pub(crate) fn http_target(http: HttpTargetData) -> Arc<TargetData> {
-    Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(http)),
-    })
-}
-
 /// Connects a new client to a target that other clients may share.
-pub(crate) async fn shared_frontend(
-    target: Arc<TargetData>,
+pub(crate) async fn configured_frontend(
+    target: impl Into<Arc<HttpTarget>>,
 ) -> (
     h2::client::SendRequest<Bytes>,
     Task<()>,
@@ -91,8 +96,8 @@ pub(crate) async fn shared_frontend(
     let server = Task(tokio::spawn(handle(
         Box::new(proxy),
         "127.0.0.1:1".parse().unwrap(),
-        target,
-        None,
+        target.into(),
+        vec![],
     )));
     let (send, connection) = h2::client::Builder::new()
         .enable_push(false)
@@ -187,7 +192,7 @@ async fn local_get_head_expect_and_sibling_requests() {
         assert!(response.headers().contains_key("x-id"));
         assert_eq!(collect(response.into_body()).await.0, if method == "HEAD" { b"".as_slice() } else { b"hello" });
     }
-    let request = Request::builder().method("POST").uri("https://example.test/").header("expect", "100-continue").body(()).unwrap();
+    let request = Request::post("https://example.test/").header("expect", "100-continue").body(()).unwrap();
     let (response, _upload) = client.send_request(request, false).unwrap();
     assert_eq!(response.await.unwrap().status(), 417);
 }).await
@@ -254,11 +259,7 @@ async fn directory_configured_mixed_case_content_type_has_single_value() {
             "response_headers":{"cOnTeNt-TyPe":"application/x-configured"}
         })))
         .await;
-        let request = Request::builder()
-            .method("GET")
-            .uri("https://example.test/page.html")
-            .body(())
-            .unwrap();
+        let request = get("https://example.test/page.html");
         let (response, _) = client.send_request(request, true).unwrap();
         let response = response.await.unwrap();
         assert_eq!(response.status(), 200);
@@ -281,8 +282,8 @@ async fn h2_to_h1_preserves_interim_cookies_binary_and_trailers() {
         let _ = head(&mut io).await;
         io.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close, x-private\r\nx-private: hidden\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nx-opaque: \xff\r\n\r\n2\r\nOK\r\n0\r\nx-end: one\r\nx-end: two\r\n\r\n").await.unwrap();
     }));
-    let (mut client, _driver, _server) = frontend(action(json!({"type":"forward", "location":addr.to_string()}))).await;
-    let (mut response, _) = client.send_request(Request::builder().uri("https://example.test/").body(()).unwrap(), true).unwrap();
+    let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
+    let (mut response, _) = client.send_request(get("https://example.test/"), true).unwrap();
     let informational = std::future::poll_fn(|cx| response.poll_informational(cx)).await.unwrap().unwrap();
     assert_eq!(informational.status(), 103);
     let response = response.await.unwrap();
@@ -315,15 +316,10 @@ async fn fixed_length_upload_uses_trailer_capable_h1_framing() {
                 .await
                 .unwrap();
         }));
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
         let (response, mut upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("https://example.test/")
+                Request::post("https://example.test/")
                     .header("content-length", "5")
                     .body(())
                     .unwrap(),
@@ -356,15 +352,10 @@ async fn early_rejection_does_not_wait_for_upload_end() {
                 .await
                 .unwrap();
         }));
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
         let (response, mut upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("https://example.test/")
+                Request::post("https://example.test/")
                     .header("content-length", "100")
                     .body(())
                     .unwrap(),
@@ -405,17 +396,10 @@ async fn h2_to_h2_is_duplex_and_preserves_both_trailers() {
             send.send_trailers(trailers).unwrap();
         })
         .await;
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http2")).await;
         let (mut response, mut upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("https://example.test/")
-                    .body(())
-                    .unwrap(),
+                Request::post("https://example.test/").body(()).unwrap(),
                 false,
             )
             .unwrap();
@@ -458,26 +442,61 @@ async fn h2_to_h2_is_duplex_and_preserves_both_trailers() {
 #[tokio::test]
 async fn h1_to_h2_streams_and_reuses_backend() {
     checked(async {
-    let (addr, count, _backend) = h2_backend(|request, mut response| async move {
-        assert_eq!(request.uri().authority().unwrap(), "example.test");
-        let mut send = response.send_response(Response::builder().status(200).header("set-cookie", "a").header("set-cookie", "b").body(()).unwrap(), false).unwrap();
-        send.send_data(Bytes::from_static(b"OK"), true).unwrap();
-    }).await;
-    let (mut client, server) = UnixStream::pair().unwrap();
-    let _session = Task(tokio::spawn(async move {
-        let http = runtime(action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"})), Http2Config::default(), None);
-        crate::http::handle_http_stream(true, None, &http, Box::new(server), &"127.0.0.1:1".parse().unwrap(), None, false).await.unwrap();
-    }));
-    for close in [false, true] {
-        client.write_all(format!("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {}\r\n\r\n", if close { "close" } else { "keep-alive" }).as_bytes()).await.unwrap();
-        let header = head(&mut client).await;
-        assert!(header.starts_with(b"HTTP/1.1 200"));
-        assert_eq!(String::from_utf8_lossy(&header).matches("set-cookie:").count(), 2);
-        let mut wire = [0;12]; client.read_exact(&mut wire).await.unwrap();
-        assert_eq!(&wire, b"2\r\nOK\r\n0\r\n\r\n");
-    }
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-}).await
+        let (addr, count, _backend) = h2_backend(|request, mut response| async move {
+            assert_eq!(request.uri().authority().unwrap(), "example.test");
+            let mut send = response
+                .send_response(
+                    Response::builder()
+                        .status(200)
+                        .header("set-cookie", "a")
+                        .header("set-cookie", "b")
+                        .body(())
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+            send.send_data(Bytes::from_static(b"OK"), true).unwrap();
+        })
+        .await;
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let _session = Task(tokio::spawn(async move {
+            let http = runtime(forward_to(addr, "http2"), Http2Config::default());
+            crate::http::handle_http_stream(
+                &Arc::new(http),
+                Box::new(server),
+                &"127.0.0.1:1".parse().unwrap(),
+                vec![],
+                false,
+            )
+            .await
+            .unwrap();
+        }));
+        for close in [false, true] {
+            client
+                .write_all(
+                    format!(
+                        "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {}\r\n\r\n",
+                        if close { "close" } else { "keep-alive" }
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let header = head(&mut client).await;
+            assert!(header.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(
+                String::from_utf8_lossy(&header)
+                    .matches("set-cookie:")
+                    .count(),
+                2
+            );
+            let mut wire = [0; 12];
+            client.read_exact(&mut wire).await.unwrap();
+            assert_eq!(&wire, b"2\r\nOK\r\n0\r\n\r\n");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    })
+    .await
 }
 
 #[tokio::test]
@@ -491,50 +510,23 @@ async fn reset_cancels_backend_and_keeps_sibling_alive() {
             let n = io.read(&mut [0; 1]).await.unwrap();
             eof.send(n).unwrap();
         }));
-        let mut http = runtime(
-            action(json!({"type":"serve-message", "status_code":200, "content":"alive"})),
-            Http2Config::default(),
-            None,
-        );
-        http.path_configs.insert(
-            "/slow/".into(),
-            vec![crate::tcp::TargetHttpPathData {
-                required_request_headers: Default::default(),
-                http_action: action(json!({"type":"forward", "location":addr.to_string()})),
-            }],
-        );
+        let mut http = runtime(message("alive"), Http2Config::default());
+        http.path_configs
+            .insert("/slow/".into(), vec![route(forward_to(addr, "http1"))]);
         let (mut client, _driver, _server) = configured_frontend(http).await;
         let (warm, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         assert_eq!(warm.await.unwrap().status(), 200);
         let (response, mut send) = client
-            .send_request(
-                Request::builder()
-                    .uri("https://example.test/slow/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("https://example.test/slow/"), true)
             .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         send.send_reset(h2::Reason::CANCEL);
         drop(response);
         assert_eq!(got_eof.await.unwrap(), 0);
         let (response, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("https://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("https://example.test/"), true)
             .unwrap();
         assert_eq!(
             collect(response.await.unwrap().into_body()).await.0,
@@ -547,54 +539,30 @@ async fn reset_cancels_backend_and_keeps_sibling_alive() {
 #[tokio::test]
 async fn blocked_response_does_not_starve_sibling() {
     checked(async {
-        let mut http = runtime(
-            action(
-                json!({"type":"serve-message", "status_code":200, "content":"x".repeat(131072)}),
-            ),
-            Http2Config::default(),
-            None,
-        );
-        http.path_configs.insert(
-            "/fast/".into(),
-            vec![crate::tcp::TargetHttpPathData {
-                required_request_headers: Default::default(),
-                http_action: action(
-                    json!({"type":"serve-message", "status_code":200, "content":"fast"}),
-                ),
-            }],
-        );
-        http.path_configs.insert(
-            "/miss".into(),
-            vec![crate::tcp::TargetHttpPathData {
-                required_request_headers: Default::default(),
-                http_action: action(json!("close")),
-            }],
-        );
+        let mut http = runtime(message(&"x".repeat(131072)), Http2Config::default());
+        http.path_configs
+            .insert("/fast/".into(), vec![route(message("fast"))]);
+        http.path_configs
+            .insert("/miss".into(), vec![route(action(json!("close")))]);
         let (mut client, _driver, _server) = configured_frontend(http).await;
         let (slow, _unfinished_upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("http://example.test/slow/")
-                    .body(())
-                    .unwrap(),
+                Request::post("http://example.test/slow/").body(()).unwrap(),
                 false,
             )
             .unwrap();
         let mut slow = slow.await.unwrap().into_body();
         let first = slow.data().await.unwrap().unwrap();
         assert_eq!(first.len(), 1024);
-        assert!(tokio::time::timeout(Duration::from_millis(30), slow.data())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), slow.data())
+                .await
+                .is_err()
+        );
         for _ in 0..80 {
             let (miss, mut upload) = client
                 .send_request(
-                    Request::builder()
-                        .method("POST")
-                        .uri("http://example.test/miss")
-                        .body(())
-                        .unwrap(),
+                    Request::post("http://example.test/miss").body(()).unwrap(),
                     false,
                 )
                 .unwrap();
@@ -607,13 +575,7 @@ async fn blocked_response_does_not_starve_sibling() {
             );
         }
         let (fast, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/fast/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/fast/"), true)
             .unwrap();
         assert_eq!(collect(fast.await.unwrap().into_body()).await.0, b"fast");
         slow.flow_control().release_capacity(first.len()).unwrap();
@@ -639,28 +601,21 @@ async fn reload_bounds_drain_and_joins_backend() {
             drain_timeout_secs: 1.try_into().unwrap(),
             ..Default::default()
         };
-        let http = runtime(
-            action(json!({"type":"forward", "location":addr.to_string()})),
-            config,
-            Some(reload),
-        );
+        let mut http = runtime(forward_to(addr, "http1"), config);
+        http.h2_admission.reload = reload;
         let (mut client, _driver, mut server) = configured_frontend(http).await;
         let (response, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         accept.await.unwrap();
         drop(generation);
-        assert!(tokio::time::timeout(Duration::from_secs(3), &mut server.0)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), &mut server.0)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
         assert!(response.await.is_err());
         assert_eq!(close.await.unwrap(), 0);
         assert!(client.ready().await.is_err());
@@ -682,17 +637,10 @@ async fn early_h1_rejection_half_closes_upload_before_response_eof() {
             io.read_to_end(&mut discarded).await.unwrap();
             io.write_all(b"last").await.unwrap();
         }));
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
         let (response, _upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
+                Request::post("http://example.test/").body(()).unwrap(),
                 false,
             )
             .unwrap();
@@ -706,25 +654,15 @@ async fn early_h1_rejection_half_closes_upload_before_response_eof() {
 #[tokio::test]
 async fn request_validation_is_stream_local() {
     checked(async {
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"serve-message", "status_code":200, "content":"ok"}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(message("ok")).await;
         let (warm, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         assert_eq!(warm.await.unwrap().status(), 200);
         for host in ["different.test", "example.test:bad"] {
             let (response, _) = client
                 .send_request(
-                    Request::builder()
-                        .uri("http://example.test/")
+                    Request::get("http://example.test/")
                         .header("host", host)
                         .body(())
                         .unwrap(),
@@ -751,13 +689,7 @@ async fn request_validation_is_stream_local() {
             Some(h2::Reason::PROTOCOL_ERROR)
         );
         let (response, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         assert_eq!(collect(response.await.unwrap().into_body()).await.0, b"ok");
     })
@@ -800,18 +732,9 @@ async fn backend_push_is_disabled_and_violations_fail_the_exchange() {
             let mut remainder = Vec::new();
             let _ = io.read_to_end(&mut remainder).await;
         }));
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http2")).await;
         let (response, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         assert!(settings.await.unwrap());
         assert_eq!(
@@ -843,20 +766,11 @@ async fn goaway_drains_accepted_streams_without_replay() {
                 while connection.accept().await.is_some() {}
             }
         }));
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http2")).await;
         let mut completed = 0;
         for _ in 0..3 {
             let (response, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/"), true)
                 .unwrap();
             let response = response.await;
             if let Ok(response) = response {
@@ -900,37 +814,15 @@ async fn backend_admission_is_bounded_and_recovers_after_reset() {
             max_backend_connections: 1.try_into().unwrap(),
             ..Default::default()
         };
-        let mut http = runtime(
-            action(json!({"type":"forward","location":addr.to_string()})),
-            config,
-            None,
-        );
-        http.path_configs.insert(
-            "/warm".into(),
-            vec![crate::tcp::TargetHttpPathData {
-                required_request_headers: Default::default(),
-                http_action: action(
-                    json!({"type":"serve-message","status_code":200,"content":"ok"}),
-                ),
-            }],
-        );
+        let mut http = runtime(forward_to(addr, "http1"), config);
+        http.path_configs
+            .insert("/warm".into(), vec![route(message("ok"))]);
         let (mut client, _driver, _server) = configured_frontend(http).await;
         let (warm, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/warm")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/warm"), true)
             .unwrap();
         assert_eq!(warm.await.unwrap().status(), 200);
-        let request = || {
-            Request::builder()
-                .uri("http://example.test/")
-                .body(())
-                .unwrap()
-        };
+        let request = || get("http://example.test/");
         let (first, mut cancel) = client.send_request(request(), true).unwrap();
         accept.await.unwrap();
         let (overloaded, _) = client.send_request(request(), true).unwrap();
@@ -984,21 +876,19 @@ async fn local_bodyless_statuses_and_config_validation() {
             json!({"connection":"close"}),
             json!({"content-length":"100"}),
         ] {
-            assert!(serde_json::from_value::<HttpPathAction>(json!({
-                "type":"serve-message", "status_code":200,
-                "content":"short", "response_headers":fields
-            }))
-            .is_err());
-            let mut action =
-                action(json!({"type":"serve-message", "status_code":200, "content":"short"}));
-            let TargetHttpActionData::ServeMessage {
-                response_headers, ..
-            } = &mut action
-            else {
+            assert!(
+                serde_json::from_value::<HttpPathAction>(json!({
+                    "type":"serve-message", "status_code":200,
+                    "content":"short", "response_headers":fields
+                }))
+                .is_err()
+            );
+            let mut action = message("short");
+            let Action::ServeMessage(config) = &mut action else {
                 unreachable!()
             };
-            *response_headers = serde_json::from_value(fields).unwrap();
-            let http = runtime(action, Http2Config::default(), None);
+            config.response_headers = serde_json::from_value(fields).unwrap();
+            let http = runtime(action, Http2Config::default());
             assert!(validate_config(&http).is_err());
         }
     })
@@ -1016,13 +906,14 @@ async fn directory_not_found_preflight_validates_id_headers() {
         "",
     ] {
         for content in [Some("Not Found"), Some(""), None] {
-            let directory = TargetHttpActionData::ServeDirectory {
-                path: ".".into(),
-                not_found_content: content.map(str::to_owned),
-                response_headers: Default::default(),
-                response_id_header_name: Some(name.into()),
+            let mut directory = action(json!({
+                "type": "serve-directory", "path": ".", "not_found_content": content,
+            }));
+            let Action::ServeDirectory(config) = &mut directory else {
+                unreachable!()
             };
-            let http = runtime(directory, Http2Config::default(), None);
+            config.response_id_header_name = Some(name.into());
+            let http = runtime(directory, Http2Config::default());
             assert_eq!(
                 validate_config(&http).is_err(),
                 content.is_some(),
@@ -1043,15 +934,10 @@ async fn directory_not_found_preflight_counts_generated_headers() {
                 "response_id_header_name":"x".repeat(name_len),
                 "response_headers":{"x-file-only":"f".repeat(950)}
             }));
-            let mut http = runtime(TargetHttpActionData::CloseConnection, config, None);
+            let mut http = runtime(action(json!("close")), config);
             if routed {
-                http.path_configs.insert(
-                    "/files".into(),
-                    vec![crate::tcp::TargetHttpPathData {
-                        required_request_headers: Default::default(),
-                        http_action: directory,
-                    }],
-                );
+                http.path_configs
+                    .insert("/files".into(), vec![route(directory)]);
             } else {
                 http.default_http_action = directory;
             }
@@ -1067,20 +953,10 @@ async fn directory_not_found_preflight_counts_generated_headers() {
 #[tokio::test]
 async fn routing_uses_path_segments_and_ignores_queries() {
     checked(async {
-        let message = |content| {
-            action(json!({
-                "type":"serve-message", "status_code":200, "content":content
-            }))
-        };
-        let mut http = runtime(message("default"), Http2Config::default(), None);
+        let mut http = runtime(message("default"), Http2Config::default());
         for (path, content) in [("/", "root"), ("/api", "api"), ("/api/deep", "deep")] {
-            http.path_configs.insert(
-                path.into(),
-                vec![crate::tcp::TargetHttpPathData {
-                    required_request_headers: Default::default(),
-                    http_action: message(content),
-                }],
-            );
+            http.path_configs
+                .insert(path.into(), vec![route(message(content))]);
         }
         let (mut client, _driver, _server) = configured_frontend(http).await;
         for (path, expected) in [
@@ -1090,10 +966,7 @@ async fn routing_uses_path_segments_and_ignores_queries() {
             ("/api/deep?x=1", "deep"),
             ("/api/deep/file", "deep"),
         ] {
-            let request = Request::builder()
-                .uri(format!("https://example.test{path}"))
-                .body(())
-                .unwrap();
+            let request = get(format!("https://example.test{path}"));
             let (response, _) = client.send_request(request, true).unwrap();
             assert_eq!(
                 collect(response.await.unwrap().into_body()).await.0,
@@ -1108,14 +981,10 @@ async fn routing_uses_path_segments_and_ignores_queries() {
 async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive() {
     checked(async {
         let (listener, address) = backend().await;
-        let mut http = runtime(
-            action(json!({"type":"serve-message", "status_code":200, "content":"default"})),
-            Http2Config::default(),
-            None,
-        );
+        let mut http = runtime(message("default"), Http2Config::default());
         http.path_configs.insert(
             "/api".into(),
-            vec![crate::tcp::TargetHttpPathData {
+            vec![crate::http::target::Route {
                 required_request_headers: std::collections::HashMap::from([
                     (
                         "x-key".into(),
@@ -1123,18 +992,12 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
                     ),
                     ("x-other".into(), crate::config::HttpValueMatch::Any),
                 ]),
-                http_action: action(json!({"type":"forward", "location":address.to_string()})),
+                http_action: forward_to(address, "http1"),
             }],
         );
         let (mut client, _driver, _server) = configured_frontend(http).await;
         let (warm, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/"), true)
             .unwrap();
         assert_eq!(warm.await.unwrap().status(), 200);
         for include_other in [false, true] {
@@ -1143,8 +1006,7 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
                 ["secret", "wrong"],
                 ["secret", "secret"],
             ] {
-                let mut request = Request::builder()
-                    .uri("https://example.test/api")
+                let mut request = Request::get("https://example.test/api")
                     .header("x-key", values[0])
                     .header("x-key", values[1]);
                 if include_other {
@@ -1166,8 +1028,7 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
         );
         let (response, _) = client
             .send_request(
-                Request::builder()
-                    .uri("https://example.test/api")
+                Request::get("https://example.test/api")
                     .header("x-key", "secret")
                     .body(())
                     .unwrap(),
@@ -1185,30 +1046,25 @@ async fn duplicate_route_headers_fail_before_upstream_io_and_keep_siblings_alive
 #[tokio::test]
 async fn retired_generation_does_not_wait_for_h2_preface() {
     let (generation, retired) = watch::channel(());
-    let http = runtime(
-        action(json!({"type":"serve-message", "status_code":200, "content":"ok"})),
-        Http2Config::default(),
-        Some(retired),
-    );
-    let target = Arc::new(TargetData {
-        tcp_nodelay: true,
-        tcp_keepalive: None,
-        action_data: TargetActionData::Http(Box::new(http)),
-    });
+    let mut http = runtime(message("ok"), Http2Config::default());
+    http.h2_admission.reload = retired;
+    let target = Arc::new(http);
     let (_peer, io) = UnixStream::pair().unwrap();
     let mut server = Task(tokio::spawn(handle(
         Box::new(io),
         "127.0.0.1:1".parse().unwrap(),
         target,
-        None,
+        vec![],
     )));
     tokio::task::yield_now().await;
     drop(generation);
-    assert!(tokio::time::timeout(Duration::from_secs(1), &mut server.0)
-        .await
-        .unwrap()
-        .unwrap()
-        .is_ok());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut server.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1243,22 +1099,10 @@ async fn cancelled_h2_sections_do_not_poison_reuse_or_siblings() {
             max_backend_connections: 2.try_into().unwrap(),
             ..Default::default()
         };
-        let (mut client, _driver, _server) = configured_frontend(runtime(
-            action(
-                json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}),
-            ),
-            config,
-            None,
-        ))
-        .await;
+        let (mut client, _driver, _server) =
+            configured_frontend(runtime(forward_to(addr, "http2"), config)).await;
         let (mut sibling, _) = client
-            .send_request(
-                Request::builder()
-                    .uri("http://example.test/sibling")
-                    .body(())
-                    .unwrap(),
-                true,
-            )
+            .send_request(get("http://example.test/sibling"), true)
             .unwrap();
         assert_eq!(
             std::future::poll_fn(|cx| sibling.poll_informational(cx))
@@ -1270,13 +1114,7 @@ async fn cancelled_h2_sections_do_not_poison_reuse_or_siblings() {
         );
         for _ in 0..4 {
             let (mut response, mut cancel) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/cancel")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/cancel"), true)
                 .unwrap();
             assert_eq!(
                 std::future::poll_fn(|cx| response.poll_informational(cx))
@@ -1306,28 +1144,53 @@ async fn cold_connect_waiters_share_an_absolute_setup_deadline() {
         let (listener, addr) = backend().await;
         let _backend = Task(tokio::spawn(async move {
             let mut sockets = Vec::new();
-            loop { sockets.push(listener.accept().await.unwrap().0); }
+            loop {
+                sockets.push(listener.accept().await.unwrap().0);
+            }
         }));
-        let config = Http2Config { connect_timeout_secs: 1.try_into().unwrap(), ..Default::default() };
-        let (mut client, _driver, _server) = configured_frontend(runtime(action(json!({"type":"forward", "upstream_protocol":"http2", "location":{"address":addr.to_string(), "client_tls":{"verify":false}}})), config, None)).await;
+        let config = Http2Config {
+            connect_timeout_secs: 1.try_into().unwrap(),
+            ..Default::default()
+        };
+        let (mut client, _driver, _server) = configured_frontend(runtime(
+            forward_to(
+                json!({"address":addr, "client_tls":{"verify":false}}),
+                "http2",
+            ),
+            config,
+        ))
+        .await;
         let start = tokio::time::Instant::now();
         let mut responses = Vec::new();
         for _ in 0..8 {
-            responses.push(client.send_request(Request::builder().uri("http://example.test/").body(()).unwrap(), true).unwrap().0);
+            responses.push(
+                client
+                    .send_request(get("http://example.test/"), true)
+                    .unwrap()
+                    .0,
+            );
         }
         tokio::time::timeout(Duration::from_secs(3), async {
-            for response in responses { assert_eq!(response.await.unwrap_err().reason(), Some(h2::Reason::INTERNAL_ERROR)); }
-        }).await.expect("slot waiters exceeded their connect deadline");
+            for response in responses {
+                assert_eq!(
+                    response.await.unwrap_err().reason(),
+                    Some(h2::Reason::INTERNAL_ERROR)
+                );
+            }
+        })
+        .await
+        .expect("slot waiters exceeded their connect deadline");
         assert!(start.elapsed() < Duration::from_secs(3));
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn h1_overload_writes_nothing() {
-    let mut context = testing_context();
-    context.backends = Arc::new(Semaphore::new(0));
-    let action =
-        action(json!({"type":"forward", "upstream_protocol":"http2", "location":"127.0.0.1:1"}));
+    let mut context = testing_context(Http2Config::default());
+    let target = Arc::get_mut(&mut context.target).unwrap();
+    target.h2_admission.backends = Semaphore::new(0);
+    let action = forward_action(forward_to("127.0.0.1:1", "http2"));
     let mut output = crate::http::bridge::H1Response::new(Vec::new(), http::Method::GET, false);
     let mut body = crate::http::bridge::H1Body::new(
         &b""[..],
@@ -1335,23 +1198,22 @@ async fn h1_overload_writes_nothing() {
         crate::http::bridge::Framing::Empty,
         65536,
     );
-    assert!(exchange::forward(
-        &context,
-        exchange::Plan {
-            action: &action,
-            base_path: "/",
-            request_id: "test"
-        },
-        Request::builder()
-            .uri("http://example.test/")
-            .body(())
-            .unwrap(),
-        &mut body,
-        &mut output,
-        false
-    )
-    .await
-    .is_err());
+    assert!(
+        exchange::forward(
+            &context,
+            exchange::Plan {
+                action: &action,
+                base_path: "/",
+                request_id: "test"
+            },
+            get("http://example.test/"),
+            &mut body,
+            &mut output,
+            false
+        )
+        .await
+        .is_err()
+    );
     assert!(output.body.io.is_empty());
 }
 
@@ -1391,8 +1253,9 @@ fn redirect_requires_path_boundary() {
             "/other.example/x/",
         ),
     ] {
-        let action =
-            action(json!({"type":"forward","location":"localhost:80","replacement_path":prefix}));
+        let action = forward_action(action(
+            json!({"type":"forward","location":"localhost:80","replacement_path":prefix}),
+        ));
         let plan = exchange::Plan {
             action: &action,
             base_path,
@@ -1409,17 +1272,10 @@ fn redirect_requires_path_boundary() {
 
 #[tokio::test(start_paused = true)]
 async fn h2_idle_timeout_restarts_after_a_running_request() {
-    let mut http = runtime(
-        action(json!({"type":"serve-message", "status_code":200, "content":"x".repeat(131072)})),
-        Http2Config::default(),
-        None,
-    );
+    let mut http = runtime(message(&"x".repeat(131072)), Http2Config::default());
     http.http_timeouts.keepalive_idle_timeout_secs = std::num::NonZeroU64::new(5);
     let (mut client, _driver, mut server) = configured_frontend(http).await;
-    let request = Request::builder()
-        .uri("http://example.test/")
-        .body(())
-        .unwrap();
+    let request = get("http://example.test/");
     let (response, _) = client.send_request(request, true).unwrap();
     let mut response = response.await.unwrap();
     let first = response.body_mut().data().await.unwrap().unwrap();

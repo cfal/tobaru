@@ -1,3 +1,7 @@
+//! Hostname validation and pattern matching.
+
+pub(crate) mod trie;
+
 /// Validates and normalizes a hostname pattern string.
 /// Strips a trailing dot (FQDN form) and rejects empty patterns,
 /// control characters, and empty labels (consecutive dots).

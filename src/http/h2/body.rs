@@ -1,5 +1,5 @@
 use super::h2_error;
-use crate::http::message::{invalid, BodyFrame, ReceiveBody, Respond, SendBody, CHUNK_SIZE};
+use crate::http::message::{BodyFrame, CHUNK_SIZE, ReceiveBody, Respond, SendBody, invalid};
 use bytes::Bytes;
 use http::{HeaderMap, Response};
 use parking_lot::Mutex;
@@ -69,38 +69,31 @@ impl H2Send {
     }
 }
 
-async fn send_data(
-    send: &mut h2::SendStream<Bytes>,
-    mut data: Bytes,
-    timeout: Option<std::num::NonZeroU64>,
-) -> io::Result<()> {
-    while !data.is_empty() {
-        send.reserve_capacity(data.len().min(CHUNK_SIZE));
-        let capacity = crate::tokio_util::with_timeout(
-            timeout,
-            "Upstream HTTP/2 body write capacity",
-            poll_fn(|cx| {
-                if send.capacity() > 0 {
-                    return Poll::Ready(Ok(send.capacity()));
-                }
-                match send.poll_capacity(cx) {
-                    Poll::Ready(Some(Ok(0))) | Poll::Pending => Poll::Pending,
-                    Poll::Ready(Some(result)) => Poll::Ready(result.map_err(h2_error)),
-                    Poll::Ready(None) => Poll::Ready(Err(invalid("HTTP/2 send stream closed"))),
-                }
-            }),
-        )
-        .await?;
-        let n = capacity.min(data.len()).min(CHUNK_SIZE);
-        send.send_data(data.split_to(n), false).map_err(h2_error)?;
-    }
-    send.reserve_capacity(0);
-    Ok(())
-}
-
 impl SendBody for H2Send {
-    async fn data(&mut self, data: Bytes) -> io::Result<()> {
-        send_data(&mut self.stream, data, self.timeout).await
+    async fn data(&mut self, mut data: Bytes) -> io::Result<()> {
+        let send = &mut self.stream;
+        while !data.is_empty() {
+            send.reserve_capacity(data.len().min(CHUNK_SIZE));
+            let capacity = crate::net::with_timeout(
+                self.timeout,
+                "Upstream HTTP/2 body write capacity",
+                poll_fn(|cx| {
+                    if send.capacity() > 0 {
+                        return Poll::Ready(Ok(send.capacity()));
+                    }
+                    match send.poll_capacity(cx) {
+                        Poll::Ready(Some(Ok(0))) | Poll::Pending => Poll::Pending,
+                        Poll::Ready(Some(result)) => Poll::Ready(result.map_err(h2_error)),
+                        Poll::Ready(None) => Poll::Ready(Err(invalid("HTTP/2 send stream closed"))),
+                    }
+                }),
+            )
+            .await?;
+            let n = capacity.min(data.len()).min(CHUNK_SIZE);
+            send.send_data(data.split_to(n), false).map_err(h2_error)?;
+        }
+        send.reserve_capacity(0);
+        Ok(())
     }
     async fn trailers(&mut self, trailers: HeaderMap) -> io::Result<()> {
         self.stream.send_trailers(trailers).map_err(h2_error)?;
@@ -218,7 +211,7 @@ impl SendBody for H2Response {
                         Poll::Ready(Some(Ok(n))) => n,
                         Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(h2_error(error))),
                         Poll::Ready(None) => {
-                            return Poll::Ready(Err(invalid("HTTP/2 stream closed")))
+                            return Poll::Ready(Err(invalid("HTTP/2 stream closed")));
                         }
                     }
                 };
@@ -253,11 +246,10 @@ impl SendBody for H2Response {
             stream: send,
             finished,
         } = &mut *state
+            && !*finished
         {
-            if !*finished {
-                send.send_data(Bytes::new(), true).map_err(h2_error)?;
-                *finished = true;
-            }
+            send.send_data(Bytes::new(), true).map_err(h2_error)?;
+            *finished = true;
         }
         Ok(())
     }

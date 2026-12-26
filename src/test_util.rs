@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,6 +16,66 @@ use tokio::task::JoinHandle;
 
 pub(crate) fn identity(name: &str) -> CertifiedKey<KeyPair> {
     rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap()
+}
+
+/// Returns the SHA-256 digest of a certificate without the code under test.
+pub(crate) fn fingerprint(certificate: &[u8]) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate)
+        .as_ref()
+        .to_vec()
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn tls_identity(identity: &CertifiedKey<KeyPair>) -> crate::tls::Identity {
+    (
+        vec![identity.cert.der().clone()],
+        identity.signing_key.serialize_der().try_into().unwrap(),
+    )
+}
+
+/// Returns a server configuration without client authentication.
+pub(crate) fn server_tls(
+    identity: &CertifiedKey<KeyPair>,
+    alpn_protocols: &[&str],
+) -> Arc<rustls::ServerConfig> {
+    let mut config = crate::tls::create_server_config(
+        tls_identity(identity),
+        BTreeSet::new(),
+        rustls::RootCertStore::empty(),
+    )
+    .unwrap();
+    config.alpn_protocols = alpn_protocols.iter().map(|&name| name.into()).collect();
+    Arc::new(config)
+}
+
+/// Returns a client configuration that accepts every certificate.
+pub(crate) fn client_tls(alpn_protocols: &[&str]) -> Arc<rustls::ClientConfig> {
+    let mut config = crate::tls::create_client_config(false, None, BTreeSet::new()).unwrap();
+    config.alpn_protocols = alpn_protocols.iter().map(|&name| name.into()).collect();
+    Arc::new(config)
+}
+
+/// Returns the ClientHello record of a client that asks for `localhost`.
+pub(crate) fn client_hello(alpn_protocols: &[&str]) -> Vec<u8> {
+    let name = "localhost".try_into().unwrap();
+    let mut tls = rustls::ClientConnection::new(client_tls(alpn_protocols), name).unwrap();
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello).unwrap();
+    hello
+}
+
+/// Splits a handshake message into TLS records of at most `size` bytes.
+pub(crate) fn records(handshake: &[u8], size: usize) -> Vec<u8> {
+    let mut wire = Vec::new();
+    for fragment in handshake.chunks(size) {
+        wire.extend([0x16, 3, 3]);
+        wire.extend((fragment.len() as u16).to_be_bytes());
+        wire.extend(fragment);
+    }
+    wire
 }
 
 pub(crate) struct Files(pub(crate) PathBuf);
@@ -41,6 +101,17 @@ impl Drop for Files {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+pub(crate) fn write_test_pems(files: &Files) -> (PathBuf, PathBuf, PathBuf) {
+    let unparsable = files.0.join("unparsable.pem");
+    std::fs::write(&unparsable, "not a PEM file").unwrap();
+    let first = identity("localhost");
+    let cert = files.0.join("cert.pem");
+    let key = files.0.join("key.pem");
+    std::fs::write(&cert, first.cert.pem()).unwrap();
+    std::fs::write(&key, first.signing_key.serialize_pem()).unwrap();
+    (unparsable, cert, key)
 }
 
 pub(crate) struct Task<T>(pub(crate) JoinHandle<T>);
@@ -73,9 +144,9 @@ pub(crate) fn closed_port() -> (TcpSocket, SocketAddr) {
 
 pub(crate) async fn pair() -> (TcpStream, TcpStream, SocketAddr) {
     let (listener, address) = listener().await;
-    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-    let (server, peer) = accepted.unwrap();
-    (client.unwrap(), server, peer)
+    let (client, (server, peer)) =
+        tokio::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+    (client, server, peer)
 }
 
 pub(crate) enum ReadStep {
@@ -214,7 +285,7 @@ impl AsyncWrite for ScriptedIo {
 }
 
 #[async_trait::async_trait]
-impl crate::async_stream::AsyncStream for ScriptedIo {
+impl crate::net::stream::AsyncStream for ScriptedIo {
     async fn try_shutdown(&mut self) -> io::Result<()> {
         if !self.shutdown_ends {
             std::future::pending::<()>().await;

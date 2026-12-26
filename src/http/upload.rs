@@ -71,10 +71,8 @@ impl Upload {
 
     pub async fn stopped(&self) {
         let mut phase = self.phase.subscribe();
-        loop {
-            if *phase.borrow_and_update() == Phase::Stopped {
-                return;
-            }
+        // Unlike `wait_for`, this reports a stopped upload at once, even if Tokio's budget is spent.
+        while *phase.borrow_and_update() != Phase::Stopped {
             if phase.changed().await.is_err() {
                 return;
             }
@@ -120,10 +118,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for StartedRead<'_, R> {
         let this = self.get_mut();
         let before = buffer.filled().len();
         let result = Pin::new(&mut *this.io).poll_read(cx, buffer);
-        if buffer.filled().len() > before {
-            if let Some(upload) = this.upload {
-                upload.started();
-            }
+        if buffer.filled().len() > before
+            && let Some(upload) = this.upload
+        {
+            upload.started();
         }
         result
     }
@@ -146,9 +144,11 @@ mod tests {
         let activity = Activity::new(10);
         let read = upload.read(&activity, std::future::pending());
         tokio::pin!(read);
-        assert!(tokio::time::timeout(Duration::from_secs(100), &mut read)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(100), &mut read)
+                .await
+                .is_err()
+        );
         upload.started();
         let start = tokio::time::Instant::now();
         assert_eq!(read.await.err().unwrap().kind(), io::ErrorKind::TimedOut);
