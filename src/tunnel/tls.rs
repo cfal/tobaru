@@ -67,6 +67,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn both_sides_refuse_a_certificate_without_a_configured_fingerprint() {
+        let files = crate::test_util::Files::new();
+        let (_, cert, key) = crate::test_util::write_test_pems(&files);
+        let (certs, _) =
+            read_identity("tls", cert.to_str().unwrap(), key.to_str().unwrap()).unwrap();
+        let pin: String = fingerprint(&certs[0])
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let other = "00".repeat(32);
+        for (client_pin, server_pin, accepted) in [
+            (&pin, &pin, true),
+            (&other, &pin, false),
+            (&pin, &other, false),
+        ] {
+            let server_config = json!({"tunnel_server": "edge", "address": "0.0.0.0:0",
+                "server_tls": {"cert": cert, "key": key},
+                "peers": {"home": {"client_fingerprints": [client_pin], "services": []}}});
+            let client_config = json!({"tunnel_client": "home", "server": "public.example:7443",
+                "services": {}, "client_tls": {"cert": cert, "key": key, "verify": false,
+                    "server_fingerprints": [server_pin]}});
+            let acceptor = tokio_rustls::TlsAcceptor::from(
+                server(&serde_json::from_value(server_config).unwrap()).unwrap(),
+            );
+            let connector = client(&serde_json::from_value(client_config).unwrap()).unwrap();
+            let (client_io, server_io) = tokio::io::duplex(65536);
+            // The client finishes a TLS 1.3 handshake before the server has checked it.
+            let (client, server) = tokio::join!(
+                connector.connect("localhost".try_into().unwrap(), client_io),
+                acceptor.accept(server_io)
+            );
+            assert_eq!(
+                client.is_ok() && server.is_ok(),
+                accepted,
+                "client pin {client_pin}, server pin {server_pin}"
+            );
+        }
+    }
+
     #[test]
     fn tls_file_errors_name_the_setting_and_path() {
         let missing = "/does/not/exist.pem";
