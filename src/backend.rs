@@ -8,8 +8,8 @@ use crate::net::destinations::Destinations;
 use crate::net::failure::log_detail;
 use crate::net::resolve_host;
 use crate::net::stream::{AsyncStream, EstablishedStream};
-use crate::tls::files::{read_client_identity, tls_pair_error};
-use crate::tls::get_dummy_server_name;
+use crate::tls::create_client_config;
+use crate::tls::files::{read_identity, tls_pair_error};
 use log::{debug, error};
 use rustls::pki_types::ServerName;
 use std::io;
@@ -79,51 +79,37 @@ impl Backend {
     ) -> io::Result<Self> {
         let (location, client_tls) = tcp_target_location.into_components();
 
-        let client_cert = if client_tls.has_client_cert() {
-            Some(read_client_identity(
-                client_tls.cert().unwrap(),
-                client_tls.key().unwrap(),
-            )?)
-        } else {
-            None
-        };
-
-        // Extract and convert ALPN protocols to bytes
-        let alpn_protocols: Vec<Vec<u8>> = client_tls
-            .alpn_protocols()
-            .clone()
-            .into_vec()
-            .into_iter()
-            .map(|s| s.into_bytes())
-            .collect();
-
-        let server_fingerprints: Vec<String> = client_tls.server_fingerprints().clone().into_vec();
-        parse_fingerprints("client_tls.server_fingerprints", &server_fingerprints)?;
-
-        // Determine if SNI should be enabled
-        // Only disable SNI when explicitly set to None (via YAML null)
-        let enable_sni = !matches!(client_tls.sni_hostname(), NoneOrOne::None);
+        let identity_files = client_tls.cert().zip(client_tls.key());
+        let identity = identity_files
+            .map(|(cert, key)| read_identity("client_tls", cert, key))
+            .transpose()?;
+        let server_fingerprints = parse_fingerprints(
+            "client_tls.server_fingerprints",
+            client_tls.server_fingerprints(),
+        )?;
 
         let tls_connector = if client_tls.is_enabled() {
-            let mut config = crate::tls::create_client_config_with_cert(
-                client_tls.should_verify(),
-                client_cert,
-                alpn_protocols,
-                enable_sni,
-                server_fingerprints,
-            )
-            .map_err(|e| match (client_tls.cert(), client_tls.key()) {
-                (Some(cert), Some(key)) => tls_pair_error("client_tls", cert, key)(e),
-                _ => e,
-            })?;
+            let mut config =
+                create_client_config(client_tls.should_verify(), identity, server_fingerprints)
+                    .map_err(|e| match identity_files {
+                        Some((cert, key)) => tls_pair_error("client_tls", cert, key)(e),
+                        None => e,
+                    })?;
+            // Only an explicit null disables SNI.
+            config.enable_sni = !matches!(client_tls.sni_hostname(), NoneOrOne::None);
+            config.alpn_protocols = client_tls
+                .alpn_protocols()
+                .iter()
+                .map(|protocol| protocol.as_bytes().to_vec())
+                .collect();
             let name = backend_server_name(&location, client_tls.sni_hostname())?;
             if protocol == Some(HttpProtocol::Http2) {
                 if !config.alpn_protocols.is_empty() && config.alpn_protocols != [b"h2".to_vec()] {
                     return Err(io::Error::other("HTTP/2 backend requires ALPN h2 only"));
                 }
-                Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec()];
+                config.alpn_protocols = vec![b"h2".to_vec()];
             }
-            Some((config.into(), name))
+            Some((Arc::new(config).into(), name))
         } else {
             None
         };
@@ -154,7 +140,7 @@ fn backend_server_name(
     let name = match (sni_hostname, location) {
         (NoneOrOne::One(name), _) => name,
         (_, Location::Address(addr)) => &addr.address,
-        (_, Location::Path(_)) => return Ok(get_dummy_server_name()),
+        (_, Location::Path(_)) => return Ok(ServerName::try_from("example.com").unwrap()),
         (_, Location::Tunnel(_)) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -301,8 +287,7 @@ pub(crate) async fn connect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::test_util::{Files, identity, write_test_pems};
-    use crate::tls::{create_server_config, load_private_key};
+    use crate::test_util::{Files, identity, server_tls, write_test_pems};
     use std::net::{IpAddr, Ipv6Addr};
     use tokio::time::timeout;
 
@@ -484,7 +469,7 @@ pub(crate) mod tests {
                 .tls_connector
                 .unwrap();
             assert_eq!(connector.config().enable_sni, sends_sni);
-            assert_eq!(name, get_dummy_server_name());
+            assert_eq!(name.to_str(), "example.com");
         }
     }
 
@@ -494,16 +479,7 @@ pub(crate) mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(identity.cert.der().clone()).unwrap();
         let roots = Arc::new(roots);
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
-            create_server_config(
-                vec![identity.cert.der().clone()],
-                &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-                vec![b"h2".to_vec()],
-                &[],
-                &[],
-            )
-            .unwrap(),
-        ));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity, &["h2"]));
         for (address, sni, matches_cert) in [
             ("backend.example:443", None, true),
             ("other.example:443", None, false),

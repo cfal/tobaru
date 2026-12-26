@@ -2,11 +2,14 @@ use super::*;
 use crate::backend::BackendFailure;
 use crate::config::{HttpProtocols, IpMask, TcpTargetLocation};
 use crate::net::destinations::Destinations;
-use crate::tcp::tls::{TlsTarget, build_rustls_configs};
-use crate::test_util::{ReadStep, ScriptedIo, closed_port, identity, listener, pair};
-use crate::tls::{load_certs, load_private_key};
+use crate::tcp::tls::TlsTarget;
+use crate::test_util::{
+    ReadStep, ScriptedIo, client_hello, client_tls, closed_port, identity, listener, pair, records,
+    tls_identity,
+};
+use crate::tls::create_server_config;
 use ip_network_table_deps_treebitmap::IpLookupTable;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,7 +50,7 @@ pub(in crate::tcp) fn raw_target(address: SocketAddr) -> Arc<Target> {
 
 pub(in crate::tcp) fn tls_target(address: SocketAddr) -> TlsTarget {
     let mut ip_lookup_table = IpLookupTable::new();
-    ip_lookup_table.insert(Ipv6Addr::UNSPECIFIED, 0, true);
+    ip_lookup_table.insert(Ipv6Addr::UNSPECIFIED, 0, ());
     TlsTarget {
         config_order: 0,
         handshake_timeout_secs: None,
@@ -204,27 +207,7 @@ async fn idle_plaintext_after_inspection_timeout_does_not_use_raw() {
 async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and_passthrough() {
     timeout(Duration::from_secs(5), async {
         for matching_tls in [false, true] {
-            let config = crate::tls::create_client_config_with_cert(
-                false,
-                None,
-                vec![b"h2".to_vec()],
-                true,
-                vec![],
-            )
-            .unwrap();
-            let mut tls = rustls::ClientConnection::new(
-                config,
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-            )
-            .unwrap();
-            let mut hello = Vec::new();
-            tls.write_tls(&mut hello).unwrap();
-            let mut wire = Vec::new();
-            for chunk in hello[5..].chunks(7) {
-                wire.extend([0x16, 3, 3]);
-                wire.extend((chunk.len() as u16).to_be_bytes());
-                wire.extend(chunk);
-            }
+            let mut wire = records(&client_hello()[5..], 7);
             wire.extend(b"following bytes");
             let (backend, address) = listener().await;
             let (mut client, server, peer) = pair().await;
@@ -241,13 +224,7 @@ async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and
             routes.insert_tls(&names, Arc::new(tls_target(address)));
             client.write_all(&wire).await.unwrap();
             client.shutdown().await.unwrap();
-            let proxy = process_tls_stream(
-                server,
-                &peer,
-                Ipv6Addr::LOCALHOST,
-                routes.ip_targets(Ipv6Addr::LOCALHOST),
-                &routes,
-            );
+            let proxy = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT);
             let upstream = async {
                 let (mut stream, _) = backend.accept().await.unwrap();
                 let mut received = Vec::new();
@@ -328,12 +305,7 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
 
         // Small records exhaust the wire buffer before this valid ClientHello
         // is complete; the remaining records and suffix must still be forwarded.
-        let mut wire = Vec::new();
-        for chunk in hello.chunks(8) {
-            wire.extend([0x16, 3, 3]);
-            wire.extend((chunk.len() as u16).to_be_bytes());
-            wire.extend(chunk);
-        }
+        let mut wire = records(&hello, 8);
         assert!(hello.len() < crate::tls::reader::TLS_BUFFER_MAX_LEN);
         assert!(wire.len() > crate::tls::reader::TLS_BUFFER_MAX_LEN);
         wire.extend(b"unread trailing bytes");
@@ -345,13 +317,7 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
             .insert_non_tls(&[IpMask::all()], raw_target(address))
             .unwrap();
         routes.insert_tls(&Default::default(), Arc::new(tls_target(address)));
-        let proxy = process_tls_stream(
-            server,
-            &peer,
-            Ipv6Addr::LOCALHOST,
-            routes.ip_targets(Ipv6Addr::LOCALHOST),
-            &routes,
-        );
+        let proxy = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT);
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
             let mut received = Vec::new();
@@ -374,32 +340,25 @@ async fn raw_fallback_replays_inspection_buffer_exhaustion_and_unread_trailing_b
     .unwrap();
 }
 
-pub(super) fn client_config() -> Arc<rustls::ClientConfig> {
-    crate::tls::create_client_config_with_cert(false, None, vec![b"h2".to_vec()], true, vec![])
-        .unwrap()
-}
-
 fn terminate_target(address: SocketAddr, require_client_cert: bool) -> TlsTarget {
     let identity = identity("localhost");
     let fingerprints = if require_client_cert {
-        vec!["00".repeat(32)]
+        BTreeSet::from([vec![0; 32]])
     } else {
-        vec![]
+        BTreeSet::new()
     };
-    let (alpn_tls_config, no_alpn_tls_config) = build_rustls_configs(
-        load_certs(identity.cert.pem().as_bytes()).unwrap(),
-        &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-        &serde_json::from_value(serde_json::json!(["h2"])).unwrap(),
-        &crate::config::NoneOrSome::Some(fingerprints),
-        &[],
+    let config = create_server_config(
+        tls_identity(&identity),
+        fingerprints,
+        rustls::RootCertStore::empty(),
     )
     .unwrap();
     let mut target = tls_target(address);
     target.handshake_timeout_secs = std::num::NonZeroU64::new(1);
-    target.tls_mode = TlsMode::Terminate {
-        alpn_tls_config,
-        no_alpn_tls_config,
-    };
+    target.tls_mode = TlsMode::terminate(
+        config,
+        &serde_json::from_value(serde_json::json!(["h2"])).unwrap(),
+    );
     target
 }
 
@@ -418,15 +377,9 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
                 Arc::new(terminate_target(closed_address, require_client_cert)),
             );
             let (client, server, peer) = pair().await;
-            let proxy = process_tls_stream(
-                server,
-                &peer,
-                Ipv6Addr::LOCALHOST,
-                routes.ip_targets(Ipv6Addr::LOCALHOST),
-                &routes,
-            );
+            let proxy = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT);
             let downstream = async {
-                let connector = tokio_rustls::TlsConnector::from(client_config());
+                let connector = tokio_rustls::TlsConnector::from(client_tls(&["h2"]));
                 let mut stream = connector
                     .connect(
                         rustls::pki_types::ServerName::try_from("localhost").unwrap(),
@@ -466,23 +419,12 @@ async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
         Arc::new(terminate_target(raw_address, false)),
     );
     let (mut client, server, peer) = pair().await;
-    let mut tls = rustls::ClientConnection::new(
-        client_config(),
-        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-    )
-    .unwrap();
-    let mut hello = Vec::new();
-    tls.write_tls(&mut hello).unwrap();
+    let hello = records(&client_hello()[5..], 7);
     client.write_all(&hello).await.unwrap();
-    let error = process_tls_stream(
-        server,
-        &peer,
-        Ipv6Addr::LOCALHOST,
-        routes.ip_targets(Ipv6Addr::LOCALHOST),
-        &routes,
-    )
-    .await
-    .unwrap_err();
+    let error = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(error.to_string(), "TLS handshake timed out");
     assert!(
         timeout(Duration::from_millis(10), raw_backend.accept())
@@ -501,23 +443,10 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
         .unwrap();
     routes.insert_tls(&Default::default(), Arc::new(tls_target(closed_address)));
     let (mut client, server, peer) = pair().await;
-    let mut tls = rustls::ClientConnection::new(
-        client_config(),
-        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-    )
-    .unwrap();
-    let mut hello = Vec::new();
-    tls.write_tls(&mut hello).unwrap();
-    client.write_all(&hello).await.unwrap();
+    client.write_all(&client_hello()).await.unwrap();
     let error = timeout(
         Duration::from_secs(5),
-        process_tls_stream(
-            server,
-            &peer,
-            Ipv6Addr::LOCALHOST,
-            routes.ip_targets(Ipv6Addr::LOCALHOST),
-            &routes,
-        ),
+        inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT),
     )
     .await
     .unwrap()
@@ -533,22 +462,7 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
 #[tokio::test]
 async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
     timeout(Duration::from_secs(5), async {
-        let config = crate::tls::create_client_config_with_cert(
-            false,
-            None,
-            vec![b"h2".to_vec()],
-            true,
-            vec![],
-        )
-        .unwrap();
-        let mut tls = rustls::ClientConnection::new(
-            config,
-            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut hello = Vec::new();
-        tls.write_tls(&mut hello).unwrap();
-        let mut initial_wire = hello;
+        let mut initial_wire = client_hello();
         initial_wire.extend_from_slice(b"sent together with ClientHello");
 
         let (backend, address) = listener().await;
@@ -558,13 +472,7 @@ async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
         routes.insert_tls(&names, Arc::new(tls_target(address)));
 
         client.write_all(&initial_wire).await.unwrap();
-        let proxy = process_tls_stream(
-            server,
-            &peer,
-            Ipv6Addr::LOCALHOST,
-            routes.ip_targets(Ipv6Addr::LOCALHOST),
-            &routes,
-        );
+        let proxy = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT);
 
         let upstream = async {
             let (mut stream, _) = backend.accept().await.unwrap();
@@ -646,7 +554,6 @@ async fn exchange(
         _ => address,
     };
     let (mut client, server, peer) = pair().await;
-    let ip = Ipv6Addr::LOCALHOST;
     let proxy = async {
         match route {
             RoutingMode::Direct => {
@@ -654,7 +561,7 @@ async fn exchange(
                     Box::new(server),
                     &peer,
                     raw_target(address),
-                    None,
+                    Vec::new(),
                     Transport::Plain,
                 )
                 .await
@@ -675,7 +582,7 @@ async fn exchange(
                 };
                 let names = serde_json::from_value(serde_json::json!(name)).unwrap();
                 routes.insert_tls(&names, Arc::new(tls_target(address)));
-                process_tls_stream(server, &peer, ip, routes.ip_targets(ip), &routes).await
+                inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT).await
             }
         }
     };
@@ -745,13 +652,7 @@ async fn exchange(
 
 #[tokio::test]
 async fn passthrough_and_raw_connections_end_the_same_way() {
-    let mut tls = rustls::ClientConnection::new(
-        client_config(),
-        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-    )
-    .unwrap();
-    let mut hello = Vec::new();
-    tls.write_tls(&mut hello).unwrap();
+    let hello = client_hello();
     // More than the proxy reads before it knows the route, so bytes are unread when it closes.
     let extra = crate::tls::reader::TLS_BUFFER_MAX_LEN + 32_768;
     let rows: [(_, _, &[u8]); 8] = [
@@ -793,7 +694,7 @@ async fn a_failed_replay_ends_the_client_with_eof() {
     let read = timeout(Duration::from_secs(10), async {
         source.readable().await.unwrap();
         target.ready(tokio::io::Interest::ERROR).await.unwrap();
-        relay(Box::new(source), Box::new(target), Some(b"hello".to_vec()))
+        relay(Box::new(source), Box::new(target), b"hello".to_vec())
             .await
             .unwrap_err();
         client.read(&mut [0]).await
@@ -834,11 +735,7 @@ async fn relay_shuts_both_sides_down_and_returns_the_first_error() {
             target = target.hanging_shutdown();
         }
         let start = tokio::time::Instant::now();
-        let forwarding = relay(
-            Box::new(source),
-            Box::new(target),
-            Some(b"ClientHello".to_vec()),
-        );
+        let forwarding = relay(Box::new(source), Box::new(target), b"ClientHello".to_vec());
         let result = timeout(SHUTDOWN_TIMEOUT + Duration::from_secs(1), forwarding)
             .await
             .expect("relay did not give up on the shutdowns");

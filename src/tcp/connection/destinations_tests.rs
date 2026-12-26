@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{Http2Config, HttpProtocol};
 use crate::http::h2::tests::{action, collect, h2_backend, is_proxy_reset, runtime};
 use crate::net::destinations::Destinations;
-use crate::test_util::{Task, checked, closed_port, listener, pair};
+use crate::test_util::{Task, checked, client_hello, closed_port, listener, pair};
 use bytes::Bytes;
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -300,17 +300,6 @@ async fn passthrough(destinations: [Site; 2], steps: &'static [Step]) {
     }
 }
 
-fn client_hello() -> Vec<u8> {
-    let mut tls = rustls::ClientConnection::new(
-        security_tests::client_config(),
-        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-    )
-    .unwrap();
-    let mut hello = Vec::new();
-    tls.write_tls(&mut hello).unwrap();
-    hello
-}
-
 /// How a client talks to the proxy.
 #[derive(Clone, Copy)]
 enum Protocol {
@@ -339,7 +328,14 @@ impl Client {
     async fn connect(protocol: Protocol, target: Arc<Target>) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         let proxy = Task(tokio::spawn(async move {
-            run_stream_action(Box::new(server), &PEER, target, None, Transport::Plain).await
+            run_stream_action(
+                Box::new(server),
+                &PEER,
+                target,
+                Vec::new(),
+                Transport::Plain,
+            )
+            .await
         }));
         let stream = match protocol {
             Protocol::Raw => Stream::Raw(client),

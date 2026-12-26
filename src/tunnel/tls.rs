@@ -5,11 +5,10 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 
 use super::protocol::{ALPN, invalid};
+use crate::config::process_fingerprints;
 use crate::config::tunnel::{TunnelClientConfig, TunnelServerConfig};
-use crate::tls::files::{read_client_identity, tls_error, tls_pair_error};
-use crate::tls::{
-    create_client_config_with_cert, create_server_config, load_certs, load_private_key,
-};
+use crate::tls::files::{read_identity, tls_pair_error};
+use crate::tls::{create_client_config, create_server_config, fingerprint};
 
 pub fn socket_options(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
@@ -24,33 +23,26 @@ pub fn server(config: &TunnelServerConfig) -> io::Result<Arc<rustls::ServerConfi
         .cloned()
         .collect();
     let tls = &config.server_tls;
-    Ok(Arc::new(
-        create_server_config(
-            load_certs(&std::fs::read(&tls.cert).map_err(tls_error("server_tls.cert", &tls.cert))?)
-                .map_err(tls_error("server_tls.cert", &tls.cert))?,
-            &load_private_key(
-                &std::fs::read(&tls.key).map_err(tls_error("server_tls.key", &tls.key))?,
-            )
-            .map_err(tls_error("server_tls.key", &tls.key))?,
-            vec![ALPN.to_vec()],
-            &pins,
-            &[],
-        )
-        .map_err(tls_pair_error("server_tls", &tls.cert, &tls.key))?,
-    ))
+    let mut server = create_server_config(
+        read_identity("server_tls", &tls.cert, &tls.key)?,
+        process_fingerprints(&pins)?,
+        rustls::RootCertStore::empty(),
+    )
+    .map_err(tls_pair_error("server_tls", &tls.cert, &tls.key))?;
+    server.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(server))
 }
 
 pub fn client(config: &TunnelClientConfig) -> io::Result<tokio_rustls::TlsConnector> {
     let tls = &config.client_tls;
-    Ok(create_client_config_with_cert(
-        config.client_tls.verify,
-        Some(read_client_identity(&tls.cert, &tls.key)?),
-        vec![ALPN.to_vec()],
-        true,
-        config.client_tls.server_fingerprints.clone(),
+    let mut client = create_client_config(
+        tls.verify,
+        Some(read_identity("client_tls", &tls.cert, &tls.key)?),
+        process_fingerprints(&tls.server_fingerprints)?,
     )
-    .map_err(tls_pair_error("client_tls", &tls.cert, &tls.key))?
-    .into())
+    .map_err(tls_pair_error("client_tls", &tls.cert, &tls.key))?;
+    client.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(client).into())
 }
 
 pub fn identity(connection: &rustls::ServerConnection) -> io::Result<Vec<u8>> {
@@ -59,11 +51,7 @@ pub fn identity(connection: &rustls::ServerConnection) -> io::Result<Vec<u8>> {
         .peer_certificates()
         .and_then(|chain| chain.first())
         .ok_or_else(invalid)?;
-    Ok(
-        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate.as_ref())
-            .as_ref()
-            .to_vec(),
-    )
+    Ok(fingerprint(certificate))
 }
 
 pub fn require_alpn(value: Option<&[u8]>) -> io::Result<()> {

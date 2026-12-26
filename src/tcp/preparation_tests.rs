@@ -3,7 +3,7 @@ use super::*;
 use serde_json::{Value, json};
 use std::io;
 
-async fn prepare(target: Value) -> io::Result<impl std::future::Future<Output = io::Result<()>>> {
+fn prepare(target: Value) -> io::Result<()> {
     prepare_tcp_server(
         ListenerSettings {
             address: "127.0.0.1:0".parse().unwrap(),
@@ -16,11 +16,11 @@ async fn prepare(target: Value) -> io::Result<impl std::future::Future<Output = 
         Arc::default(),
         &crate::tunnel::Registry::default(),
     )
-    .await
+    .map(drop)
 }
 
-#[tokio::test]
-async fn prepared_http_backends_reject_invalid_names_and_unbound_tunnels() {
+#[test]
+fn prepared_http_backends_reject_invalid_names_and_unbound_tunnels() {
     let tunnel = json!({"server":"hub","peer":"edge","service":"web"});
     for (location, message) in [
         (
@@ -41,18 +41,15 @@ async fn prepared_http_backends_reject_invalid_names_and_unbound_tunnels() {
             json!({"allowlist":"127.0.0.1/32","default_http_action":action}),
             json!({"allowlist":"127.0.0.1/32","default_http_action":"close","http_paths":{"/":{"http_action":action}}}),
         ] {
-            let error = prepare(target)
-                .await
-                .err()
-                .expect("invalid backend accepted");
+            let error = prepare(target).expect_err("invalid backend accepted");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(error.to_string(), message);
         }
     }
 }
 
-#[tokio::test]
-async fn http1_only_target_checks_http2_backend_limits() {
+#[test]
+fn http1_only_target_checks_http2_backend_limits() {
     let target = |limit: u32| {
         json!({
             "allowlist": "127.0.0.1/32",
@@ -63,17 +60,14 @@ async fn http1_only_target_checks_http2_backend_limits() {
             }
         })
     };
-    drop(prepare(target(65536)).await.unwrap());
-    let error = prepare(target(65537))
-        .await
-        .err()
-        .expect("invalid limit accepted");
+    prepare(target(65536)).unwrap();
+    let error = prepare(target(65537)).expect_err("invalid limit accepted");
     assert_eq!(error.kind(), std::io::ErrorKind::Other);
     assert_eq!(error.to_string(), "HTTP/2 limits exceed supported bounds");
 }
 
-#[tokio::test]
-async fn http2_backend_rejects_http1_alpn() {
+#[test]
+fn http2_backend_rejects_http1_alpn() {
     let error = prepare(json!({
         "allowlist": "127.0.0.1/32",
         "default_http_action": {
@@ -85,45 +79,45 @@ async fn http2_backend_rejects_http1_alpn() {
             }
         }
     }))
-    .await
-    .err()
-    .expect("HTTP/1.1 ALPN accepted for HTTP/2 backend");
+    .expect_err("HTTP/1.1 ALPN accepted for HTTP/2 backend");
     assert_eq!(error.to_string(), "HTTP/2 backend requires ALPN h2 only");
 }
 
-#[tokio::test]
-async fn unreadable_server_tls_files_reach_tcp_server_caller() {
+#[test]
+fn server_tls_file_errors_name_the_setting_and_path() {
     let files = crate::test_util::Files::new();
-    let (_, cert, key) = crate::test_util::write_test_pems(&files);
+    let (unparsable, cert, key) = crate::test_util::write_test_pems(&files);
     let missing = files.0.join("missing.pem");
-    let missing = missing.to_str().unwrap();
-    for (setting, server_tls) in [
-        ("cert", json!({"cert": missing, "key": key})),
-        ("key", json!({"cert": cert, "key": missing})),
-        (
-            "client_ca_certs[0]",
-            json!({"cert": cert, "key": key, "client_ca_certs": [missing]}),
-        ),
+    for (path, kind) in [
+        (missing.to_str().unwrap(), io::ErrorKind::NotFound),
+        (unparsable.to_str().unwrap(), io::ErrorKind::Other),
     ] {
-        let error = prepare(json!({
-            "allowlist": "127.0.0.1/32",
-            "location": "127.0.0.1:8080",
-            "server_tls": server_tls,
-        }))
-        .await
-        .err()
-        .expect("unreadable TLS file accepted");
-        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
-        assert!(
-            error.to_string().contains(&format!("server_tls.{setting}"))
-                && error.to_string().contains(missing),
-            "{error}"
-        );
+        for (setting, server_tls) in [
+            ("cert", json!({"cert": path, "key": key})),
+            ("key", json!({"cert": cert, "key": path})),
+            (
+                "client_ca_certs[0]",
+                json!({"cert": cert, "key": key, "client_ca_certs": [path]}),
+            ),
+        ] {
+            let error = prepare(json!({
+                "allowlist": "127.0.0.1/32",
+                "location": "127.0.0.1:8080",
+                "server_tls": server_tls,
+            }))
+            .expect_err("bad TLS file accepted");
+            assert_eq!(error.kind(), kind, "{error}");
+            let error = error.to_string();
+            assert!(
+                error.contains(&format!("server_tls.{setting}")) && error.contains(path),
+                "{error}"
+            );
+        }
     }
 }
 
-#[tokio::test]
-async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
+#[test]
+fn h2_local_validation_applies_to_default_and_explicit_protocols() {
     for (protocols, allowed) in [
         (None, true),
         (Some(json!(["http1", "http2"])), false),
@@ -140,6 +134,6 @@ async fn h2_local_validation_applies_to_default_and_explicit_protocols() {
         if let Some(protocols) = protocols {
             value["http_protocols"] = protocols;
         }
-        assert_eq!(prepare(value).await.is_ok(), allowed);
+        assert_eq!(prepare(value).is_ok(), allowed);
     }
 }

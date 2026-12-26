@@ -289,17 +289,6 @@ impl ClientTlsConfig {
         }
     }
 
-    pub fn has_client_cert(&self) -> bool {
-        matches!(
-            self,
-            ClientTlsConfig::Enabled {
-                key: Some(_),
-                cert: Some(_),
-                ..
-            }
-        )
-    }
-
     pub fn key(&self) -> Option<&String> {
         match self {
             ClientTlsConfig::Enabled { key, .. } => key.as_ref(),

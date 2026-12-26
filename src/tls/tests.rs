@@ -2,41 +2,24 @@
 
 use super::*;
 
-use crate::test_util::identity;
+use crate::test_util::{identity, tls_identity};
 use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn pem(identity: &CertifiedKey<KeyPair>) -> (Vec<u8>, Vec<u8>) {
-    (
-        identity.cert.pem().into_bytes(),
-        identity.signing_key.serialize_pem().into_bytes(),
-    )
-}
-
-fn fingerprint(identity: &CertifiedKey<KeyPair>) -> String {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der())
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
+fn pin(identity: &CertifiedKey<KeyPair>) -> BTreeSet<Vec<u8>> {
+    BTreeSet::from([fingerprint(identity.cert.der())])
 }
 
 fn server_config(
     identity: &CertifiedKey<KeyPair>,
-    fingerprints: &[String],
-    ca_certs: &[Vec<u8>],
+    fingerprints: BTreeSet<Vec<u8>>,
+    client_cas: RootCertStore,
 ) -> rustls::ServerConfig {
-    let (cert, key) = pem(identity);
-    create_server_config(
-        load_certs(&cert).unwrap(),
-        &load_private_key(&key).unwrap(),
-        vec![b"http/1.1".to_vec()],
-        fingerprints,
-        ca_certs,
-    )
-    .unwrap()
+    let mut config =
+        create_server_config(tls_identity(identity), fingerprints, client_cas).unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
 }
 
 async fn exchange(
@@ -83,15 +66,14 @@ async fn exchange(
 
 #[test]
 fn bundled_roots_exclude_distrusted_emsign_cas() {
-    let store = get_root_cert_store();
-    assert!(!store.is_empty());
+    assert!(!ROOTS.is_empty());
     for name in [
         "emSign ECC Root CA - G3",
         "emSign Root CA - C1",
         "emSign ECC Root CA - C3",
     ] {
         assert!(
-            store.roots.iter().all(|root| !root
+            ROOTS.roots.iter().all(|root| !root
                 .subject
                 .as_ref()
                 .windows(name.len())
@@ -141,33 +123,24 @@ fn rejects_malformed_certificate_pem() {
 
 #[test]
 fn tls_configuration_errors_are_recoverable() {
-    let first = identity("localhost");
-    let second = identity("localhost");
-    assert!(
-        create_server_config(
-            load_certs(first.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(second.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![],
-            &[],
-            &[],
-        )
-        .is_err()
-    );
-    assert!(create_client_config(false, None, vec!["abcd".into()]).is_err());
-    assert!(
-        create_client_config(
-            false,
-            Some((b"invalid".to_vec(), b"invalid".to_vec())),
-            vec![]
-        )
-        .is_err()
-    );
+    let mismatched = || {
+        let (certs, _) = tls_identity(&identity("localhost"));
+        let (_, private_key) = tls_identity(&identity("localhost"));
+        (certs, private_key)
+    };
+    assert!(create_server_config(mismatched(), BTreeSet::new(), RootCertStore::empty()).is_err());
+    assert!(create_client_config(false, Some(mismatched()), BTreeSet::new()).is_err());
 }
 
 #[test]
 fn terminated_tls_does_not_accept_unconsumed_early_data() {
     assert_eq!(
-        server_config(&identity("localhost"), &[], &[]).max_early_data_size,
+        server_config(
+            &identity("localhost"),
+            BTreeSet::new(),
+            RootCertStore::empty()
+        )
+        .max_early_data_size,
         0
     );
 }
@@ -175,32 +148,27 @@ fn terminated_tls_does_not_accept_unconsumed_early_data() {
 #[test]
 fn server_ca_validation_and_pin_are_both_required() {
     let server = identity("localhost");
-    let mut roots = rustls::RootCertStore::empty();
+    let mut roots = RootCertStore::empty();
     roots.add(server.cert.der().clone()).unwrap();
-    let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        get_crypto_provider(),
-    )
-    .build()
-    .unwrap();
-    let mut verifier = ServerFingerprintVerifier {
-        supported_algs: get_supported_algorithms(),
-        server_fingerprints: process_fingerprints(&[fingerprint(&server)]).unwrap(),
-        webpki_verifier: Some(Arc::into_inner(webpki_verifier).unwrap()),
-    };
-    let verify = |verifier: &ServerFingerprintVerifier, hostname| {
-        verifier.verify_server_cert(
+    let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), PROVIDER.clone())
+        .build()
+        .unwrap();
+    let verify = |fingerprints, hostname| {
+        ServerVerifier::Pinned {
+            fingerprints,
+            webpki: Some(webpki.clone()),
+        }
+        .verify_server_cert(
             server.cert.der(),
             &[],
             &ServerName::try_from(hostname).unwrap(),
             &[],
-            rustls::pki_types::UnixTime::now(),
+            UnixTime::now(),
         )
     };
-    assert!(verify(&verifier, "localhost").is_ok());
-    assert!(verify(&verifier, "wrong.example").is_err());
-    verifier.server_fingerprints = process_fingerprints(&["00".repeat(32)]).unwrap();
-    assert!(verify(&verifier, "localhost").is_err());
+    assert!(verify(pin(&server), "localhost").is_ok());
+    assert!(verify(pin(&server), "wrong.example").is_err());
+    assert!(verify(BTreeSet::from([vec![0; 32]]), "localhost").is_err());
 }
 
 #[tokio::test]
@@ -208,12 +176,13 @@ async fn server_verification_and_pinning() {
     let server = identity("localhost");
     for verify in [false, true] {
         for (pins, pin_matches) in [
-            (vec![], true),
-            (vec![fingerprint(&server)], true),
-            (vec!["00".repeat(32)], false),
+            (BTreeSet::new(), true),
+            (pin(&server), true),
+            (BTreeSet::from([vec![0; 32]]), false),
         ] {
             let client = create_client_config(verify, None, pins.clone()).unwrap();
-            let result = exchange(client, server_config(&server, &[], &[])).await;
+            let server = server_config(&server, BTreeSet::new(), RootCertStore::empty());
+            let result = exchange(client, server).await;
             assert_eq!(
                 result.is_ok(),
                 !verify && pin_matches,
@@ -232,7 +201,6 @@ async fn outbound_tls13_key_shares_and_retries() {
     use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 
     let server = identity("localhost");
-    let (cert, key) = pem(&server);
     for (group, expected) in [
         (X25519MLKEM768, Full),
         (SECP384R1, Full),
@@ -240,13 +208,14 @@ async fn outbound_tls13_key_shares_and_retries() {
     ] {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.kx_groups = vec![group];
+        let (certs, private_key) = tls_identity(&server);
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(load_certs(&cert).unwrap(), load_private_key(&key).unwrap())
+            .with_single_cert(certs, private_key)
             .unwrap();
-        let client = create_client_config(false, None, vec![fingerprint(&server)]).unwrap();
+        let client = create_client_config(false, None, pin(&server)).unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let (client_io, server_io) = tokio::io::duplex(65536);
@@ -272,16 +241,15 @@ async fn outbound_tls13_key_shares_and_retries() {
 #[tokio::test]
 async fn tls12_handshake_and_shutdown() {
     let server = identity("localhost");
-    let client = rustls::ClientConfig::builder_with_provider(get_crypto_provider())
+    let client = rustls::ClientConfig::builder_with_provider(PROVIDER.clone())
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(get_disabled_verifier())
+        .with_custom_certificate_verifier(Arc::new(ServerVerifier::Disabled))
         .with_no_client_auth();
+    let server = server_config(&server, BTreeSet::new(), RootCertStore::empty());
     assert_eq!(
-        exchange(client, server_config(&server, &[], &[]))
-            .await
-            .unwrap(),
+        exchange(client, server).await.unwrap(),
         rustls::ProtocolVersion::TLSv1_2
     );
 }
@@ -305,13 +273,18 @@ async fn client_auth_accepts_ca_or_pin_but_rejects_unknown_and_anonymous() {
     let pinned_client = identity("localhost");
     let unknown_client = identity("localhost");
     let server = identity("localhost");
-    let pins = vec![fingerprint(&pinned_client)];
-    let ca_certs = vec![ca_cert.pem().into_bytes()];
+    let pins = pin(&pinned_client);
+    let mut cas = RootCertStore::empty();
+    cas.add(ca_cert.der().clone()).unwrap();
 
-    for (pins, ca_certs, expected) in [
-        (pins.clone(), vec![], [false, true, false, false]),
-        (vec![], ca_certs.clone(), [true, false, false, false]),
-        (pins, ca_certs, [true, true, false, false]),
+    for (pins, cas, expected) in [
+        (
+            pins.clone(),
+            RootCertStore::empty(),
+            [false, true, false, false],
+        ),
+        (BTreeSet::new(), cas.clone(), [true, false, false, false]),
+        (pins, cas, [true, true, false, false]),
     ] {
         for (client_identity, accepted) in [
             Some(&ca_client),
@@ -322,14 +295,16 @@ async fn client_auth_accepts_ca_or_pin_but_rejects_unknown_and_anonymous() {
         .into_iter()
         .zip(expected)
         {
-            let client = create_client_config(false, client_identity.map(pem), vec![]).unwrap();
-            let result = exchange(client, server_config(&server, &pins, &ca_certs)).await;
+            let client =
+                create_client_config(false, client_identity.map(tls_identity), BTreeSet::new())
+                    .unwrap();
+            let result = exchange(client, server_config(&server, pins.clone(), cas.clone())).await;
             assert_eq!(
                 result.is_ok(),
                 accepted,
                 "pins={}, CAs={}, anonymous={}: {result:?}",
                 pins.len(),
-                ca_certs.len(),
+                cas.len(),
                 client_identity.is_none()
             );
         }

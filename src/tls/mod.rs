@@ -5,324 +5,217 @@ pub(crate) mod files;
 pub(crate) mod reader;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::io;
+use std::sync::{Arc, LazyLock};
 
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-
-use crate::config::process_fingerprints;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 #[cfg(test)]
 mod tests;
 
-fn get_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    static INSTANCE: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    INSTANCE
-        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .clone()
-}
+/// A certificate chain and its private key.
+pub type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
-fn get_supported_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
-    get_crypto_provider().signature_verification_algorithms
-}
+static PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
-fn get_root_cert_store() -> Arc<rustls::RootCertStore> {
-    static INSTANCE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
-    INSTANCE
-        .get_or_init(|| {
-            let root_store = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            Arc::new(root_store)
-        })
-        .clone()
-}
+static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+    Arc::new(RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    })
+});
 
-fn create_client_config(
+pub fn create_client_config(
     verify: bool,
-    client_cert: Option<(Vec<u8>, Vec<u8>)>,
-    server_fingerprints: Vec<String>,
-) -> std::io::Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(get_crypto_provider())
+    identity: Option<Identity>,
+    server_fingerprints: BTreeSet<Vec<u8>>,
+) -> io::Result<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(PROVIDER.clone())
         .with_safe_default_protocol_versions()
         .unwrap();
-
-    let builder = if verify {
-        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            get_root_cert_store(),
-            get_crypto_provider(),
-        )
-        .build()
-        .unwrap();
-        if !server_fingerprints.is_empty() {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
-                    supported_algs: get_supported_algorithms(),
-                    server_fingerprints: process_fingerprints(&server_fingerprints)?,
-                    webpki_verifier: Some(Arc::into_inner(webpki_verifier).unwrap()),
-                }))
-        } else {
-            builder.with_root_certificates(get_root_cert_store().clone())
-        }
-    } else if !server_fingerprints.is_empty() {
+    let builder = if !server_fingerprints.is_empty() {
+        let webpki = verify.then(|| {
+            WebPkiServerVerifier::builder_with_provider(ROOTS.clone(), PROVIDER.clone())
+                .build()
+                .unwrap()
+        });
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
-                supported_algs: get_supported_algorithms(),
-                server_fingerprints: process_fingerprints(&server_fingerprints)?,
-                webpki_verifier: None,
+            .with_custom_certificate_verifier(Arc::new(ServerVerifier::Pinned {
+                fingerprints: server_fingerprints,
+                webpki,
             }))
+    } else if verify {
+        builder.with_root_certificates(ROOTS.clone())
     } else {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(get_disabled_verifier())
+            .with_custom_certificate_verifier(Arc::new(ServerVerifier::Disabled))
     };
-
-    if let Some((cert_bytes, key_bytes)) = client_cert {
-        let certs = load_certs(&cert_bytes)?;
-        let private_key = load_private_key(&key_bytes)?;
-        builder
+    match identity {
+        Some((certs, private_key)) => builder
             .with_client_auth_cert(certs, private_key)
-            .map_err(std::io::Error::other)
-    } else {
-        Ok(builder.with_no_client_auth())
+            .map_err(io::Error::other),
+        None => Ok(builder.with_no_client_auth()),
     }
 }
 
-pub fn create_client_config_with_cert(
-    verify: bool,
-    client_cert: Option<(Vec<u8>, Vec<u8>)>,
-    alpn_protocols: Vec<Vec<u8>>,
-    enable_sni: bool,
-    server_fingerprints: Vec<String>,
-) -> std::io::Result<Arc<rustls::ClientConfig>> {
-    let mut config = create_client_config(verify, client_cert, server_fingerprints)?;
-    config.alpn_protocols = alpn_protocols;
-    config.enable_sni = enable_sni;
-    Ok(Arc::new(config))
-}
-
-#[derive(Debug)]
-pub struct DisabledVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl rustls::client::danger::ServerCertVerifier for DisabledVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
-}
-
-fn get_disabled_verifier() -> Arc<DisabledVerifier> {
-    static INSTANCE: OnceLock<Arc<DisabledVerifier>> = OnceLock::new();
-    INSTANCE
-        .get_or_init(|| {
-            Arc::new(DisabledVerifier {
-                supported_algs: get_supported_algorithms(),
-            })
-        })
-        .clone()
-}
-
-#[derive(Debug)]
-pub struct ServerFingerprintVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-    server_fingerprints: BTreeSet<Vec<u8>>,
-    webpki_verifier: Option<rustls::client::WebPkiServerVerifier>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for ServerFingerprintVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Some(ref webpki_verifier) = self.webpki_verifier {
-            let _ = webpki_verifier.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            )?;
-        }
-
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
-        let fingerprint_bytes = fingerprint.as_ref();
-
-        if self.server_fingerprints.contains(fingerprint_bytes) {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            let hex_fingerprint = fingerprint_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<String>>()
-                .join(":");
-
-            Err(rustls::Error::General(format!(
-                "unknown server fingerprint: {hex_fingerprint}"
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
-}
-
-pub fn load_certs(cert_bytes: &[u8]) -> std::io::Result<Vec<CertificateDer<'static>>> {
-    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_bytes)
-        .collect::<Result<_, _>>()
-        .map_err(std::io::Error::other)?;
-    if certs.is_empty() {
-        return Err(std::io::Error::other("No certs found"));
-    }
-    Ok(certs)
-}
-
-pub fn load_private_key(key_bytes: &[u8]) -> std::io::Result<PrivateKeyDer<'static>> {
-    PrivateKeyDer::from_pem_slice(key_bytes).map_err(std::io::Error::other)
-}
-
-#[derive(Debug)]
-struct AlwaysResolvesServerCert(Arc<rustls::sign::CertifiedKey>);
-
-impl rustls::server::ResolvesServerCert for AlwaysResolvesServerCert {
-    fn resolve(
-        &self,
-        _client_hello: rustls::server::ClientHello,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.0.clone())
-    }
-}
-
+/// Requires a client certificate if there are fingerprints or CAs to check it against.
 pub fn create_server_config(
-    certs: Vec<CertificateDer<'static>>,
-    private_key: &PrivateKeyDer<'static>,
-    alpn_protocols: Vec<Vec<u8>>,
-    client_fingerprints: &[String],
-    client_ca_certs: &[Vec<u8>],
-) -> std::io::Result<rustls::ServerConfig> {
-    let signing_key = get_crypto_provider()
-        .key_provider
-        .load_private_key(private_key.clone_key())
-        .map_err(std::io::Error::other)?;
-    let certified_key = Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key));
-    certified_key.keys_match().map_err(std::io::Error::other)?;
-
-    let webpki_verifier = if client_ca_certs.is_empty() {
+    (certs, private_key): Identity,
+    client_fingerprints: BTreeSet<Vec<u8>>,
+    client_cas: RootCertStore,
+) -> io::Result<rustls::ServerConfig> {
+    let builder = rustls::ServerConfig::builder_with_provider(PROVIDER.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap();
+    let webpki = if client_cas.is_empty() {
         None
     } else {
-        let mut store = rustls::RootCertStore::empty();
-        for ca_bytes in client_ca_certs {
-            for cert in load_certs(ca_bytes)? {
-                store.add(cert).map_err(std::io::Error::other)?;
-            }
-        }
         Some(
-            rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(store),
-                get_crypto_provider(),
-            )
-            .build()
-            .map_err(std::io::Error::other)?,
+            WebPkiClientVerifier::builder_with_provider(Arc::new(client_cas), PROVIDER.clone())
+                .build()
+                .map_err(io::Error::other)?,
         )
     };
-
-    let builder = rustls::ServerConfig::builder_with_provider(get_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap();
-
-    // Always wraps in ClientFingerprintVerifier even for CA-only auth, because
+    // Always wraps in ClientVerifier even for CA-only auth, because
     // WebPkiClientVerifier's root_hint_subjects() leaks CA names to unauthenticated clients.
-    let builder = if client_fingerprints.is_empty() && webpki_verifier.is_none() {
+    let builder = if client_fingerprints.is_empty() && webpki.is_none() {
         builder.with_no_client_auth()
     } else {
-        builder.with_client_cert_verifier(Arc::new(ClientFingerprintVerifier {
-            supported_algs: get_supported_algorithms(),
-            client_fingerprints: process_fingerprints(client_fingerprints)?,
-            webpki_verifier,
+        builder.with_client_cert_verifier(Arc::new(ClientVerifier {
+            fingerprints: client_fingerprints,
+            webpki,
         }))
     };
-
-    let mut config = builder.with_cert_resolver(Arc::new(AlwaysResolvesServerCert(certified_key)));
-    config.alpn_protocols = alpn_protocols;
+    let mut config = builder
+        .with_single_cert(certs, private_key)
+        .map_err(io::Error::other)?;
     // The stream adapter does not consume rustls's separate early-data buffer.
     config.max_early_data_size = 0;
     config.ignore_client_order = true;
     Ok(config)
 }
 
-pub fn get_dummy_server_name() -> ServerName<'static> {
-    static INSTANCE: OnceLock<ServerName<'static>> = OnceLock::new();
-    INSTANCE
-        .get_or_init(|| ServerName::try_from("example.com").unwrap().to_owned())
-        .clone()
+pub fn load_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)?;
+    if certs.is_empty() {
+        return Err(io::Error::other("No certs found"));
+    }
+    Ok(certs)
+}
+
+pub fn load_private_key(pem: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_slice(pem).map_err(io::Error::other)
+}
+
+/// Returns the SHA-256 fingerprint of a certificate.
+pub fn fingerprint(certificate: &CertificateDer<'_>) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate)
+        .as_ref()
+        .to_vec()
+}
+
+fn check_fingerprint(
+    certificate: &CertificateDer<'_>,
+    allowed: &BTreeSet<Vec<u8>>,
+    peer: &str,
+) -> Result<(), rustls::Error> {
+    let fingerprint = fingerprint(certificate);
+    if allowed.contains(&fingerprint) {
+        return Ok(());
+    }
+    let hex: Vec<_> = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
+    Err(rustls::Error::General(format!(
+        "unknown {peer} fingerprint: {}",
+        hex.join(":")
+    )))
+}
+
+#[derive(Debug)]
+enum ServerVerifier {
+    /// Accepts every certificate.
+    Disabled,
+    /// Accepts a listed fingerprint, with `webpki` only on a valid certificate.
+    Pinned {
+        fingerprints: BTreeSet<Vec<u8>>,
+        webpki: Option<Arc<WebPkiServerVerifier>>,
+    },
+}
+
+impl ServerCertVerifier for ServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Self::Pinned {
+            fingerprints,
+            webpki,
+        } = self
+        {
+            if let Some(webpki) = webpki {
+                webpki.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                )?;
+            }
+            check_fingerprint(end_entity, fingerprints, "server")?;
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &PROVIDER.signature_verification_algorithms;
+        verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &PROVIDER.signature_verification_algorithms;
+        verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        PROVIDER
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// Verifies client certificates via CA chain validation and/or SHA256 fingerprint.
 /// When both methods are configured, a certificate is accepted if either check passes.
 #[derive(Debug)]
-pub struct ClientFingerprintVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-    client_fingerprints: BTreeSet<Vec<u8>>,
-    webpki_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+struct ClientVerifier {
+    fingerprints: BTreeSet<Vec<u8>>,
+    webpki: Option<Arc<dyn ClientCertVerifier>>,
 }
 
-impl rustls::server::danger::ClientCertVerifier for ClientFingerprintVerifier {
+impl ClientCertVerifier for ClientVerifier {
     fn offer_client_auth(&self) -> bool {
         true
     }
@@ -340,54 +233,42 @@ impl rustls::server::danger::ClientCertVerifier for ClientFingerprintVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        if let Some(ref webpki_verifier) = self.webpki_verifier
-            && webpki_verifier
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let trusted = self.webpki.as_ref().is_some_and(|webpki| {
+            webpki
                 .verify_client_cert(end_entity, intermediates, now)
                 .is_ok()
-        {
-            return Ok(rustls::server::danger::ClientCertVerified::assertion());
+        });
+        if !trusted {
+            check_fingerprint(end_entity, &self.fingerprints, "client")?;
         }
-
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
-        let fingerprint_bytes = fingerprint.as_ref();
-
-        if self.client_fingerprints.contains(fingerprint_bytes) {
-            Ok(rustls::server::danger::ClientCertVerified::assertion())
-        } else {
-            let hex_fingerprint = fingerprint_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<String>>()
-                .join(":");
-
-            Err(rustls::Error::General(format!(
-                "unknown client fingerprint: {hex_fingerprint}"
-            )))
-        }
+        Ok(ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &PROVIDER.signature_verification_algorithms;
+        verify_tls12_signature(message, cert, dss, algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &PROVIDER.signature_verification_algorithms;
+        verify_tls13_signature(message, cert, dss, algorithms)
     }
 
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        PROVIDER
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }

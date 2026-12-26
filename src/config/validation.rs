@@ -296,7 +296,7 @@ mod tests {
             serde_json::from_value(json!({"alpn_protocols":["h2"]})).unwrap();
         HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
         assert_eq!(
-            tls.alpn_protocols.into_vec(),
+            tls.alpn_protocols.to_vec(),
             vec![AlpnValue::Specified("h2".into())]
         );
         for protocols in [
@@ -313,9 +313,9 @@ mod tests {
             ] {
                 let mut tls: ServerTlsConfig =
                     serde_json::from_value(json!({"alpn_protocols":alpn})).unwrap();
-                let before = tls.alpn_protocols.clone().into_vec();
+                let before = tls.alpn_protocols.to_vec();
                 HttpProtocols::resolve(protocols, Some(&mut tls)).unwrap();
-                assert_eq!(tls.alpn_protocols.into_vec(), before);
+                assert_eq!(tls.alpn_protocols.to_vec(), before);
             }
         }
     }

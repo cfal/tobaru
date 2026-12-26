@@ -62,16 +62,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NoneOrSome<T> {
     }
 }
 
-impl<T> NoneOrSome<T> {
-    pub fn into_vec(self) -> Vec<T> {
-        match self {
-            NoneOrSome::Unspecified | NoneOrSome::None => vec![],
-            NoneOrSome::One(item) => vec![item],
-            NoneOrSome::Some(v) => v,
-        }
-    }
-}
-
 impl<T> Deref for NoneOrSome<T> {
     type Target = [T];
 

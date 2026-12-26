@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -10,10 +10,8 @@ use super::broker::{Endpoint, Peer, Session};
 use super::protocol::{ALPN, Id, Message};
 use super::state::Gate;
 use super::stream::ServerIo;
-use crate::test_util::identity;
-use crate::tls::{
-    create_client_config_with_cert, create_server_config, load_certs, load_private_key,
-};
+use crate::test_util::{identity, tls_identity};
+use crate::tls::{create_client_config, create_server_config};
 
 /// Waits up to five seconds of real time for sockets, while the paused clock stands still.
 pub async fn settle<T>(future: impl Future<Output = T>) -> Option<T> {
@@ -87,33 +85,20 @@ pub struct Tls {
 impl Tls {
     pub fn new() -> Self {
         let identity = identity("localhost");
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der().as_ref())
-                .as_ref()
-                .to_vec();
-        let pin: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
-        let cert = identity.cert.pem().into_bytes();
-        let key = identity.signing_key.serialize_pem().into_bytes();
+        let fingerprint = crate::tls::fingerprint(identity.cert.der());
+        let pins = BTreeSet::from([fingerprint.clone()]);
+        let mut server = create_server_config(
+            tls_identity(&identity),
+            pins.clone(),
+            rustls::RootCertStore::empty(),
+        )
+        .unwrap();
+        server.alpn_protocols = vec![ALPN.to_vec()];
+        let mut client = create_client_config(false, Some(tls_identity(&identity)), pins).unwrap();
+        client.alpn_protocols = vec![ALPN.to_vec()];
         Self {
-            server: Arc::new(
-                create_server_config(
-                    load_certs(&cert).unwrap(),
-                    &load_private_key(&key).unwrap(),
-                    vec![ALPN.to_vec()],
-                    std::slice::from_ref(&pin),
-                    &[],
-                )
-                .unwrap(),
-            ),
-            connector: create_client_config_with_cert(
-                false,
-                Some((cert, key)),
-                vec![ALPN.to_vec()],
-                true,
-                vec![pin],
-            )
-            .unwrap()
-            .into(),
+            server: Arc::new(server),
+            connector: Arc::new(client).into(),
             fingerprint,
         }
     }

@@ -13,7 +13,10 @@ use tokio::net::UnixStream;
 use crate::config::HttpValueMatch;
 use crate::http::h2::tests::action;
 use crate::http::target::{Action, Route};
-use crate::test_util::{Files, Task, checked, closed_port, identity, listener as backend};
+use crate::test_util::{
+    Files, Task, checked, client_tls, closed_port, identity, listener as backend, server_tls,
+    tls_identity,
+};
 
 impl Task<std::io::Result<()>> {
     async fn finish(mut self) {
@@ -1328,15 +1331,8 @@ async fn surplus_beyond_the_reader_buffer_is_not_reused() {
 #[tokio::test]
 async fn idle_data_and_closure_retire_tcp_unix_and_tls_backends_before_the_next_head() {
     checked(async {
-        use crate::tls::{create_server_config, load_certs, load_private_key};
-        use std::sync::Arc;
         let files = Files::new();
-        let identity = identity("localhost");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
-            load_certs(identity.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![b"http/1.1".to_vec()], &[], &[],
-        ).unwrap()));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity("localhost"), &["http/1.1"]));
         for transport in ["tcp", "unix", "tls"] {
             for send_data in [false, true] {
                 let (tcp, address) = backend().await;
@@ -1429,16 +1425,8 @@ async fn early_eof_delimited_rejection_receives_request_eof() {
 #[tokio::test]
 async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
     checked(async {
-        use crate::tls::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
-        use std::sync::Arc;
-
-        let identity = identity("localhost");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
-            load_certs(identity.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![b"http/1.1".to_vec()], &[], &[],
-        ).unwrap()));
-        let connector = tokio_rustls::TlsConnector::from(create_client_config_with_cert(false, None, vec![b"http/1.1".to_vec()], true, vec![]).unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity("localhost"), &["http/1.1"]));
+        let connector = tokio_rustls::TlsConnector::from(client_tls(&["http/1.1"]));
         let (client_io, server_io) = tokio::io::duplex(4096);
         let (client_tls, server_tls) = tokio::join!(
             connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client_io),
@@ -1629,22 +1617,21 @@ impl<T: AsyncRead + tokio::io::AsyncWrite + Unpin + Send> WireStream for T {}
 async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
     checked(async {
         use crate::net::stream::AsyncStream;
-        use crate::tls::{create_client_config_with_cert, create_server_config, load_certs, load_private_key};
+        use crate::tls::{create_client_config, create_server_config, fingerprint};
         use std::sync::Arc;
         let files = Files::new();
         let identity = identity("localhost");
-        let cert = identity.cert.pem().into_bytes();
-        let key = identity.signing_key.serialize_pem().into_bytes();
-        let pin: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, identity.cert.der())
-            .as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
-        std::fs::write(files.0.join("cert.pem"), &cert).unwrap();
-        std::fs::write(files.0.join("key.pem"), &key).unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(create_server_config(
-            load_certs(&cert).unwrap(), &load_private_key(&key).unwrap(), vec![b"http/1.1".to_vec()], std::slice::from_ref(&pin), &[],
-        ).unwrap()));
-        let connector = tokio_rustls::TlsConnector::from(create_client_config_with_cert(
-            false, Some((cert, key)), vec![b"http/1.1".to_vec()], true, vec![pin.clone()],
-        ).unwrap());
+        let fingerprint = fingerprint(identity.cert.der());
+        let pin: String = fingerprint.iter().map(|byte| format!("{byte:02x}")).collect();
+        let pins = std::collections::BTreeSet::from([fingerprint]);
+        std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
+        std::fs::write(files.0.join("key.pem"), identity.signing_key.serialize_pem()).unwrap();
+        let mut server = create_server_config(tls_identity(&identity), pins.clone(), rustls::RootCertStore::empty()).unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut client = create_client_config(false, Some(tls_identity(&identity)), pins).unwrap();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         for frontend_tls in [false, true] {
             for backend_tls in [false, true] {
                 for unix in [false, true] {
@@ -1748,27 +1735,9 @@ fn shutdown_target(
 #[tokio::test]
 async fn unanswered_requests_share_tcp_and_tls_shutdown() {
     use crate::net::stream::AsyncStream;
-    use crate::tls::{
-        create_client_config_with_cert, create_server_config, load_certs, load_private_key,
-    };
-    use std::sync::Arc;
     let matrix = async {
-        let identity = identity("localhost");
-        let cert = identity.cert.pem().into_bytes();
-        let key = identity.signing_key.serialize_pem().into_bytes();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
-            create_server_config(
-                load_certs(&cert).unwrap(),
-                &load_private_key(&key).unwrap(),
-                vec![],
-                &[],
-                &[],
-            )
-            .unwrap(),
-        ));
-        let connector = tokio_rustls::TlsConnector::from(
-            create_client_config_with_cert(false, None, vec![], true, vec![]).unwrap(),
-        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(&identity("localhost"), &[]));
+        let connector = tokio_rustls::TlsConnector::from(client_tls(&[]));
         let (_dead, addr) = closed_port();
         let (_stalled, stall_addr) = backend().await;
         let files = Files::new();

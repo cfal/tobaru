@@ -1,6 +1,6 @@
 //! Malformed inputs must reach the decoder, not a validating client API.
 use super::*;
-use crate::test_util::{closed_port, identity};
+use crate::test_util::{closed_port, identity, server_tls};
 use futures::FutureExt;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1159,14 +1159,8 @@ async fn invalid_upload_after_early_success_half_closes_h1_without_losing_respon
             peer.headers(1, &request(&[]), false).await;
             let (io, _) = listener.accept().await.unwrap();
             let mut io: Box<dyn crate::net::stream::AsyncStream> = if tls {
-                use crate::tls::{create_server_config, load_certs, load_private_key};
-                let identity = identity("localhost");
-                let config = create_server_config(
-                    load_certs(identity.cert.pem().as_bytes()).unwrap(),
-                    &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-                    vec![b"http/1.1".to_vec()], &[], &[],
-                ).unwrap();
-                Box::new(tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(io).await.unwrap())
+                let config = server_tls(&identity("localhost"), &["http/1.1"]);
+                Box::new(tokio_rustls::TlsAcceptor::from(config).accept(io).await.unwrap())
             } else {
                 Box::new(io)
             };

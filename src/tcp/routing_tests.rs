@@ -3,9 +3,8 @@ use super::routing::{AlpnMatch, SelectedTarget};
 use super::tls::{TlsMode, parse_alpn_config};
 use super::*;
 use crate::config::{HttpProtocols, NoneOrSome, SniValue};
-use crate::test_util::identity;
+use crate::test_util::{identity, server_tls};
 use crate::tls::client_hello::ParsedClientHello;
-use crate::tls::{create_server_config, load_certs, load_private_key};
 use ip_network_table_deps_treebitmap::IpLookupTable;
 use std::net::Ipv6Addr;
 
@@ -22,7 +21,7 @@ fn tls_target(order: usize, allowlist: &[&str], protocols: &[&str]) -> TlsTarget
     let (allow_no_alpn, allow_any_alpn, alpn_protocols) = parse_alpn_config(&config);
     let mut ip_lookup_table = IpLookupTable::new();
     for IpMask(address, prefix_len) in masks(allowlist) {
-        ip_lookup_table.insert(address, prefix_len, true);
+        ip_lookup_table.insert(address, prefix_len, ());
     }
     TlsTarget {
         config_order: order,
@@ -536,17 +535,7 @@ fn overlapping_sni_targets_keep_all_slot_candidates() {
 
 #[test]
 fn termination_and_passthrough_have_equal_priority() {
-    let identity = identity("localhost");
-    let config = Arc::new(
-        create_server_config(
-            load_certs(identity.cert.pem().as_bytes()).unwrap(),
-            &load_private_key(identity.signing_key.serialize_pem().as_bytes()).unwrap(),
-            vec![],
-            &[],
-            &[],
-        )
-        .unwrap(),
-    );
+    let config = server_tls(&identity("localhost"), &[]);
     for terminate_first in [true, false] {
         let mut routes = RoutingTable::default();
         let mut first = None;

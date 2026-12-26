@@ -1,5 +1,9 @@
 //! Loading TLS certificates and keys with setting and path error context.
 
+use rustls::pki_types::CertificateDer;
+
+use super::{Identity, load_certs, load_private_key};
+
 pub(crate) fn tls_error<'a>(
     setting: &'a str,
     path: &'a str,
@@ -7,12 +11,22 @@ pub(crate) fn tls_error<'a>(
     move |error| std::io::Error::new(error.kind(), format!("{setting} ({path}): {error}"))
 }
 
-pub(crate) fn read_client_identity(cert: &str, key: &str) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
-    let cert_bytes = std::fs::read(cert).map_err(tls_error("client_tls.cert", cert))?;
-    crate::tls::load_certs(&cert_bytes).map_err(tls_error("client_tls.cert", cert))?;
-    let key_bytes = std::fs::read(key).map_err(tls_error("client_tls.key", key))?;
-    crate::tls::load_private_key(&key_bytes).map_err(tls_error("client_tls.key", key))?;
-    Ok((cert_bytes, key_bytes))
+pub(crate) fn read_certs(
+    setting: &str,
+    path: &str,
+) -> std::io::Result<Vec<CertificateDer<'static>>> {
+    std::fs::read(path)
+        .and_then(|pem| load_certs(&pem))
+        .map_err(tls_error(setting, path))
+}
+
+/// Reads the files that the settings `cert` and `key` of `block` name.
+pub(crate) fn read_identity(block: &str, cert: &str, key: &str) -> std::io::Result<Identity> {
+    let certs = read_certs(&format!("{block}.cert"), cert)?;
+    let private_key = std::fs::read(key)
+        .and_then(|pem| load_private_key(&pem))
+        .map_err(tls_error(&format!("{block}.key"), key))?;
+    Ok((certs, private_key))
 }
 
 pub(crate) fn tls_pair_error<'a>(

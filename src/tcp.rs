@@ -39,7 +39,7 @@ pub(crate) struct ListenerSettings {
 }
 
 /// Adds the target to `routes` and returns its allowlist for the firewall.
-async fn prepare_target(
+fn prepare_target(
     routes: &mut RoutingTable,
     server_address: SocketAddr,
     config_order: usize,
@@ -87,8 +87,7 @@ async fn prepare_target(
             config_order,
             &allowlist,
             target_data,
-        )
-        .await?;
+        )?;
         routes.insert_tls(&tls_config.sni_hostnames, Arc::new(target));
     } else {
         routes.insert_non_tls(&allowlist, target_data)?;
@@ -96,7 +95,7 @@ async fn prepare_target(
     Ok(allowlist)
 }
 
-pub(crate) async fn prepare_tcp_server(
+pub(crate) fn prepare_tcp_server(
     settings: ListenerSettings,
     target_configs: Vec<TcpTargetConfig>,
     admission: Arc<Counter>,
@@ -121,8 +120,7 @@ pub(crate) async fn prepare_tcp_server(
             target_config,
             tunnels,
             &retired,
-        )
-        .await?;
+        )?;
         iptable_masks.extend(allowlist);
     }
 
@@ -177,7 +175,14 @@ pub(crate) async fn prepare_tcp_server(
             tokio::spawn(async move {
                 let _permit = permit;
                 let result = if let Some(target) = ip_targets.direct_target() {
-                    run_stream_action(Box::new(stream), &addr, target, None, Transport::Plain).await
+                    run_stream_action(
+                        Box::new(stream),
+                        &addr,
+                        target,
+                        Vec::new(),
+                        Transport::Plain,
+                    )
+                    .await
                 } else {
                     process_tls_stream(stream, &addr, ip, ip_targets, &routes).await
                 };

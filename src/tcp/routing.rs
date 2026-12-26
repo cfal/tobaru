@@ -13,7 +13,7 @@ use crate::tls::client_hello::ParsedClientHello;
 pub(super) struct RoutingTable {
     non_tls: IpLookupTable<Ipv6Addr, Arc<Target>>,
     raw: IpLookupTable<Ipv6Addr, Arc<Target>>,
-    tls: IpLookupTable<Ipv6Addr, bool>,
+    tls: IpLookupTable<Ipv6Addr, ()>,
     sni: DomainTrie<Vec<Arc<TlsTarget>>>,
     no_sni: Vec<Arc<TlsTarget>>,
 }
@@ -36,17 +36,13 @@ impl IpTargets {
 
     pub fn direct_target(&self) -> Option<Arc<Target>> {
         let candidate = self.non_tls.as_ref()?;
-        if matches!(candidate.target.as_ref(), Target::Raw { .. }) {
-            if self
+        let direct = match candidate.target.as_ref() {
+            Target::Raw { .. } => self
                 .tls_prefix_len
-                .is_none_or(|prefix_len| candidate.prefix_len > prefix_len)
-            {
-                return Some(candidate.target.clone());
-            }
-        } else if self.tls_prefix_len.is_none() && self.raw.is_none() {
-            return Some(candidate.target.clone());
-        }
-        None
+                .is_none_or(|prefix_len| candidate.prefix_len > prefix_len),
+            Target::Http(_) => self.tls_prefix_len.is_none() && self.raw.is_none(),
+        };
+        direct.then(|| candidate.target.clone())
     }
 
     pub fn fallback(&self, starts_with_tls: bool) -> Option<Arc<Target>> {
@@ -136,7 +132,7 @@ impl RoutingTable {
 
     pub fn insert_tls(&mut self, hostnames: &NoneOrSome<SniValue>, target: Arc<TlsTarget>) {
         for (address, prefix_len, _) in target.ip_lookup_table.iter() {
-            self.tls.insert(address, prefix_len, true);
+            self.tls.insert(address, prefix_len, ());
         }
         if hostnames.is_empty() {
             self.sni.entry_or_default("*").push(target.clone());
