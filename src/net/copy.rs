@@ -10,7 +10,7 @@
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::coop;
 
-use std::future::Future;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -23,20 +23,17 @@ struct CopyBuffer {
     need_flush: bool,
     start_index: usize,
     cache_length: usize,
-    size: usize,
     buf: Box<[u8]>,
 }
 
 impl CopyBuffer {
     pub fn new(size: usize, need_initial_flush: bool) -> Self {
-        let buf = vec![0; size];
         Self {
             read_done: false,
             need_flush: need_initial_flush,
             start_index: 0,
             cache_length: 0,
-            size,
-            buf: buf.into_boxed_slice(),
+            buf: vec![0; size].into_boxed_slice(),
         }
     }
 
@@ -51,17 +48,18 @@ impl CopyBuffer {
         W: AsyncWrite + ?Sized,
     {
         let coop = ready!(coop::poll_proceed(cx));
+        let size = self.buf.len();
 
         loop {
             let mut read_pending = false;
             let mut write_pending = false;
 
-            while !self.read_done && self.cache_length < self.size {
-                let unused_start_index = (self.start_index + self.cache_length) % self.size;
+            while !self.read_done && self.cache_length < size {
+                let unused_start_index = (self.start_index + self.cache_length) % size;
                 let unused_end_index_exclusive = if unused_start_index < self.start_index {
                     self.start_index
                 } else {
-                    self.size
+                    size
                 };
 
                 let me = &mut *self;
@@ -92,7 +90,7 @@ impl CopyBuffer {
             while self.cache_length > 0 {
                 let used_start_index = self.start_index;
                 let used_end_index_exclusive =
-                    std::cmp::min(self.start_index + self.cache_length, self.size);
+                    std::cmp::min(self.start_index + self.cache_length, size);
 
                 let me = &mut *self;
                 match writer
@@ -111,7 +109,7 @@ impl CopyBuffer {
                             if self.cache_length == 0 {
                                 self.start_index = 0;
                             } else {
-                                self.start_index = (self.start_index + written) % self.size;
+                                self.start_index = (self.start_index + written) % size;
                             }
                             self.need_flush = true;
                             coop.made_progress();
@@ -149,15 +147,6 @@ enum TransferState {
     Done,
 }
 
-struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
-    a: &'a mut A,
-    b: &'a mut B,
-    a_buf: CopyBuffer,
-    b_buf: CopyBuffer,
-    a_to_b: TransferState,
-    b_to_a: TransferState,
-}
-
 fn transfer_one_direction<A, B>(
     cx: &mut Context<'_>,
     state: &mut TransferState,
@@ -183,35 +172,6 @@ where
                 *state = TransferState::Done;
             }
             TransferState::Done => return Poll::Ready(Ok(())),
-        }
-    }
-}
-
-impl<A, B> Future for CopyBidirectional<'_, A, B>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-{
-    type Output = io::Result<()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Unpack self into mut refs to each field to avoid borrow check issues.
-        let CopyBidirectional {
-            a,
-            b,
-            a_buf,
-            b_buf,
-            a_to_b,
-            b_to_a,
-        } = &mut *self;
-
-        let a_to_b = transfer_one_direction(cx, a_to_b, &mut *a_buf, &mut *a, &mut *b);
-        let b_to_a = transfer_one_direction(cx, b_to_a, &mut *b_buf, &mut *b, &mut *a);
-
-        match (a_to_b, b_to_a) {
-            (Poll::Ready(Err(e)), _) | (_, Poll::Ready(Err(e))) => Poll::Ready(Err(e)),
-            (Poll::Ready(Ok(())), Poll::Ready(Ok(()))) => Poll::Ready(Ok(())),
-            _ => Poll::Pending,
         }
     }
 }
@@ -272,17 +232,23 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    CopyBidirectional {
-        a,
-        b,
-        // this is correctly reversed - CopyBuffer will copy from a (reader) to b (writer) using
-        // a_buf, which means that the need_flush signal is for the writer (b), and vice versa for
-        // b_buf.
-        a_buf: CopyBuffer::new(a_to_b_buf_size, b_need_initial_flush),
-        b_buf: CopyBuffer::new(b_to_a_buf_size, a_need_initial_flush),
-        a_to_b: TransferState::Running,
-        b_to_a: TransferState::Running,
-    }
+    // this is correctly reversed - CopyBuffer will copy from a (reader) to b (writer) using
+    // a_buf, which means that the need_flush signal is for the writer (b), and vice versa for
+    // b_buf.
+    let mut a_buf = CopyBuffer::new(a_to_b_buf_size, b_need_initial_flush);
+    let mut b_buf = CopyBuffer::new(b_to_a_buf_size, a_need_initial_flush);
+    let mut a_to_b = TransferState::Running;
+    let mut b_to_a = TransferState::Running;
+    poll_fn(|cx| {
+        let a_to_b = transfer_one_direction(cx, &mut a_to_b, &mut a_buf, a, b);
+        let b_to_a = transfer_one_direction(cx, &mut b_to_a, &mut b_buf, b, a);
+
+        match (a_to_b, b_to_a) {
+            (Poll::Ready(Err(e)), _) | (_, Poll::Ready(Err(e))) => Poll::Ready(Err(e)),
+            (Poll::Ready(Ok(())), Poll::Ready(Ok(()))) => Poll::Ready(Ok(())),
+            _ => Poll::Pending,
+        }
+    })
     .await
 }
 
