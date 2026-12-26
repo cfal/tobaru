@@ -127,7 +127,7 @@ impl Store {
             }
             let runtime = Arc::new(server::Server {
                 address: server.address,
-                tls: tls::server(server)?,
+                tls: tls::server(&server.server_tls, identities.keys().cloned().collect())?,
                 gate: gate.clone(),
                 endpoint,
                 identities,

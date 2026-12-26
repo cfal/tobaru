@@ -18,6 +18,17 @@ pub(crate) fn identity(name: &str) -> CertifiedKey<KeyPair> {
     rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap()
 }
 
+/// Returns the SHA-256 digest of a certificate without the code under test.
+pub(crate) fn fingerprint(certificate: &[u8]) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate)
+        .as_ref()
+        .to_vec()
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub(crate) fn tls_identity(identity: &CertifiedKey<KeyPair>) -> crate::tls::Identity {
     (
         vec![identity.cert.der().clone()],
@@ -47,10 +58,10 @@ pub(crate) fn client_tls(alpn_protocols: &[&str]) -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
-/// Returns the ClientHello record of a client that asks for `localhost` and offers `h2`.
-pub(crate) fn client_hello() -> Vec<u8> {
+/// Returns the ClientHello record of a client that asks for `localhost`.
+pub(crate) fn client_hello(alpn_protocols: &[&str]) -> Vec<u8> {
     let name = "localhost".try_into().unwrap();
-    let mut tls = rustls::ClientConnection::new(client_tls(&["h2"]), name).unwrap();
+    let mut tls = rustls::ClientConnection::new(client_tls(alpn_protocols), name).unwrap();
     let mut hello = Vec::new();
     tls.write_tls(&mut hello).unwrap();
     hello

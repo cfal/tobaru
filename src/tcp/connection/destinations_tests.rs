@@ -279,7 +279,7 @@ async fn passthrough(destinations: [Site; 2], steps: &'static [Step]) {
     let mut routes = RoutingTable::default();
     routes.insert_tls(&Default::default(), Arc::new(tls));
     let routes = Arc::new(routes);
-    let hello = client_hello();
+    let hello = client_hello(&["h2"]);
     for &step in steps {
         let (mut client, server, peer) = pair().await;
         let _ = client.write_all(&hello).await;

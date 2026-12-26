@@ -13,8 +13,8 @@ use crate::config::HttpValueMatch;
 use crate::http::h2::tests::{action, forward_to, message, route, runtime};
 use crate::http::target::{Action, Route};
 use crate::test_util::{
-    Files, Task, checked, client_tls, closed_port, identity, listener as backend, server_tls,
-    tls_identity,
+    Files, Task, checked, client_tls, closed_port, fingerprint, hex, identity, listener as backend,
+    server_tls, tls_identity,
 };
 
 impl Task<std::io::Result<()>> {
@@ -1594,12 +1594,12 @@ impl<T: AsyncRead + tokio::io::AsyncWrite + Unpin + Send> WireStream for T {}
 async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
     checked(async {
         use crate::net::stream::AsyncStream;
-        use crate::tls::{create_client_config, create_server_config, fingerprint};
+        use crate::tls::{create_client_config, create_server_config};
         use std::sync::Arc;
         let files = Files::new();
         let identity = identity("localhost");
         let fingerprint = fingerprint(identity.cert.der());
-        let pin: String = fingerprint.iter().map(|byte| format!("{byte:02x}")).collect();
+        let pin = hex(&fingerprint);
         let pins = std::collections::BTreeSet::from([fingerprint]);
         std::fs::write(files.0.join("cert.pem"), identity.cert.pem()).unwrap();
         std::fs::write(files.0.join("key.pem"), identity.signing_key.serialize_pem()).unwrap();

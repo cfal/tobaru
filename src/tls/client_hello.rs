@@ -207,7 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_rustls_client_hello_can_be_fragmented_at_any_header_byte() {
-        let wire = client_hello();
+        let wire = client_hello(&["h2"]);
         let payload = &wire[5..];
         assert_eq!(
             u16::from_be_bytes([wire[3], wire[4]]) as usize,

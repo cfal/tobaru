@@ -207,7 +207,7 @@ async fn idle_plaintext_after_inspection_timeout_does_not_use_raw() {
 async fn fragmented_tls_replays_original_records_and_following_bytes_for_raw_and_passthrough() {
     timeout(Duration::from_secs(5), async {
         for matching_tls in [false, true] {
-            let mut wire = records(&client_hello()[5..], 7);
+            let mut wire = records(&client_hello(&["h2"])[5..], 7);
             wire.extend(b"following bytes");
             let (backend, address) = listener().await;
             let (mut client, server, peer) = pair().await;
@@ -409,28 +409,29 @@ async fn selected_tls_authentication_and_backend_failures_never_use_raw_fallback
 
 #[tokio::test(start_paused = true)]
 async fn selected_tls_handshake_timeout_never_uses_raw_fallback() {
-    let (raw_backend, raw_address) = listener().await;
-    let mut routes = RoutingTable::default();
-    routes
-        .insert_non_tls(&[IpMask::all()], raw_target(raw_address))
-        .unwrap();
-    routes.insert_tls(
-        &Default::default(),
-        Arc::new(terminate_target(raw_address, false)),
-    );
-    let (mut client, server, peer) = pair().await;
-    let hello = records(&client_hello()[5..], 7);
-    client.write_all(&hello).await.unwrap();
-    let error = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(error.to_string(), "TLS handshake timed out");
-    assert!(
-        timeout(Duration::from_millis(10), raw_backend.accept())
+    let fragmented = records(&client_hello(&[])[5..], 7);
+    for (hello, offers_alpn) in [(client_hello(&["h2"]), true), (fragmented, false)] {
+        let (raw_backend, raw_address) = listener().await;
+        let mut routes = RoutingTable::default();
+        routes
+            .insert_non_tls(&[IpMask::all()], raw_target(raw_address))
+            .unwrap();
+        let mut target = terminate_target(raw_address, false);
+        target.allow_no_alpn = !offers_alpn;
+        routes.insert_tls(&Default::default(), Arc::new(target));
+        let (mut client, server, peer) = pair().await;
+        client.write_all(&hello).await.unwrap();
+        let error = inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT)
             .await
-            .is_err()
-    );
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "TLS handshake timed out");
+        assert!(
+            timeout(Duration::from_millis(10), raw_backend.accept())
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]
@@ -443,7 +444,7 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
         .unwrap();
     routes.insert_tls(&Default::default(), Arc::new(tls_target(closed_address)));
     let (mut client, server, peer) = pair().await;
-    client.write_all(&client_hello()).await.unwrap();
+    client.write_all(&client_hello(&["h2"])).await.unwrap();
     let error = timeout(
         Duration::from_secs(5),
         inspect(server, &peer, &routes, CLIENT_HELLO_TIMEOUT),
@@ -462,7 +463,7 @@ async fn selected_passthrough_backend_failure_never_uses_raw_fallback() {
 #[tokio::test]
 async fn passthrough_replays_coalesced_bytes_then_streams_live_data() {
     timeout(Duration::from_secs(5), async {
-        let mut initial_wire = client_hello();
+        let mut initial_wire = client_hello(&["h2"]);
         initial_wire.extend_from_slice(b"sent together with ClientHello");
 
         let (backend, address) = listener().await;
@@ -652,7 +653,7 @@ async fn exchange(
 
 #[tokio::test]
 async fn passthrough_and_raw_connections_end_the_same_way() {
-    let hello = client_hello();
+    let hello = client_hello(&["h2"]);
     // More than the proxy reads before it knows the route, so bytes are unread when it closes.
     let extra = crate::tls::reader::TLS_BUFFER_MAX_LEN + 32_768;
     let rows: [(_, _, &[u8]); 8] = [

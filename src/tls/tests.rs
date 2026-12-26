@@ -2,13 +2,13 @@
 
 use super::*;
 
-use crate::test_util::{identity, tls_identity};
+use crate::test_util::{self, identity, tls_identity};
 use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn pin(identity: &CertifiedKey<KeyPair>) -> BTreeSet<Vec<u8>> {
-    BTreeSet::from([fingerprint(identity.cert.der())])
+    BTreeSet::from([test_util::fingerprint(identity.cert.der())])
 }
 
 fn server_config(

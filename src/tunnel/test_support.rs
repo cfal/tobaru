@@ -10,7 +10,7 @@ use super::broker::{Endpoint, Peer, Session};
 use super::protocol::{ALPN, Id, Message};
 use super::state::Gate;
 use super::stream::ServerIo;
-use crate::test_util::{identity, tls_identity};
+use crate::test_util::{fingerprint, identity, tls_identity};
 use crate::tls::{create_client_config, create_server_config};
 
 /// Waits up to five seconds of real time for sockets, while the paused clock stands still.
@@ -94,7 +94,7 @@ pub struct Tls {
 impl Tls {
     pub fn new() -> Self {
         let identity = identity("localhost");
-        let fingerprint = crate::tls::fingerprint(identity.cert.der());
+        let fingerprint = fingerprint(identity.cert.der());
         let pins = BTreeSet::from([fingerprint.clone()]);
         let mut server = create_server_config(
             tls_identity(&identity),

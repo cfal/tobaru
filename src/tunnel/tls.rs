@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +7,7 @@ use tokio::net::TcpStream;
 
 use super::protocol::{ALPN, invalid};
 use crate::config::process_fingerprints;
-use crate::config::tunnel::{TunnelClientConfig, TunnelServerConfig};
+use crate::config::tunnel::{TunnelClientConfig, TunnelServerTls};
 use crate::tls::files::{read_identity, tls_pair_error};
 use crate::tls::{create_client_config, create_server_config, fingerprint};
 
@@ -15,17 +16,13 @@ pub fn socket_options(stream: &TcpStream) -> io::Result<()> {
     crate::net::socket::set_tcp_keepalive(stream, Duration::from_secs(20), Duration::from_secs(10))
 }
 
-pub fn server(config: &TunnelServerConfig) -> io::Result<Arc<rustls::ServerConfig>> {
-    let pins: Vec<_> = config
-        .peers
-        .values()
-        .flat_map(|peer| &peer.client_fingerprints)
-        .cloned()
-        .collect();
-    let tls = &config.server_tls;
+pub fn server(
+    tls: &TunnelServerTls,
+    client_fingerprints: BTreeSet<Vec<u8>>,
+) -> io::Result<Arc<rustls::ServerConfig>> {
     let mut server = create_server_config(
         read_identity("server_tls", &tls.cert, &tls.key)?,
-        process_fingerprints(&pins)?,
+        client_fingerprints,
         rustls::RootCertStore::empty(),
     )
     .map_err(tls_pair_error("server_tls", &tls.cert, &tls.key))?;
@@ -65,32 +62,28 @@ pub fn require_alpn(value: Option<&[u8]>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util;
     use serde_json::json;
 
     #[tokio::test]
     async fn both_sides_refuse_a_certificate_without_a_configured_fingerprint() {
-        let files = crate::test_util::Files::new();
-        let (_, cert, key) = crate::test_util::write_test_pems(&files);
+        let files = test_util::Files::new();
+        let (_, cert, key) = test_util::write_test_pems(&files);
         let (certs, _) =
             read_identity("tls", cert.to_str().unwrap(), key.to_str().unwrap()).unwrap();
-        let pin: String = fingerprint(&certs[0])
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let other = "00".repeat(32);
+        let pin = test_util::fingerprint(&certs[0]);
+        let other = vec![0; 32];
         for (client_pin, server_pin, accepted) in [
             (&pin, &pin, true),
             (&other, &pin, false),
             (&pin, &other, false),
         ] {
-            let server_config = json!({"tunnel_server": "edge", "address": "0.0.0.0:0",
-                "server_tls": {"cert": cert, "key": key},
-                "peers": {"home": {"client_fingerprints": [client_pin], "services": []}}});
+            let server_tls = serde_json::from_value(json!({"cert": cert, "key": key})).unwrap();
             let client_config = json!({"tunnel_client": "home", "server": "public.example:7443",
                 "services": {}, "client_tls": {"cert": cert, "key": key, "verify": false,
-                    "server_fingerprints": [server_pin]}});
+                    "server_fingerprints": [test_util::hex(server_pin)]}});
             let acceptor = tokio_rustls::TlsAcceptor::from(
-                server(&serde_json::from_value(server_config).unwrap()).unwrap(),
+                server(&server_tls, BTreeSet::from([client_pin.clone()])).unwrap(),
             );
             let connector = client(&serde_json::from_value(client_config).unwrap()).unwrap();
             let (client_io, server_io) = tokio::io::duplex(65536);
@@ -102,7 +95,7 @@ mod tests {
             assert_eq!(
                 client.is_ok() && server.is_ok(),
                 accepted,
-                "client pin {client_pin}, server pin {server_pin}"
+                "client pin {client_pin:?}, server pin {server_pin:?}"
             );
         }
     }
@@ -110,14 +103,17 @@ mod tests {
     #[test]
     fn tls_file_errors_name_the_setting_and_path() {
         let missing = "/does/not/exist.pem";
-        let server_config = json!({"tunnel_server": "edge", "address": "0.0.0.0:0",
-                "server_tls": {"cert": missing, "key": missing}, "peers": {}});
+        let server_tls = json!({"cert": missing, "key": missing});
         let client_config = json!({"tunnel_client": "home", "server": "public.example:7443",
             "services": {}, "client_tls": {"cert": missing, "key": missing}});
         for (setting, error) in [
             (
                 "server_tls.cert",
-                server(&serde_json::from_value(server_config).unwrap()).err(),
+                server(
+                    &serde_json::from_value(server_tls).unwrap(),
+                    BTreeSet::new(),
+                )
+                .err(),
             ),
             (
                 "client_tls.cert",
