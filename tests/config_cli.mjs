@@ -27,10 +27,7 @@ try {
   }
 
   const configPath = join(root, 'config.json');
-  const cert = join(root, 'cert.pem');
-  const key = join(root, 'key.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
-    '-out', cert, '-days', '1', '-subj', '/CN=localhost'], { stdio: 'ignore', timeout: 10_000 });
+  const { certPath: cert, keyPath: key } = smoke.certificate();
 
   function checkStrictConfig() {
     const target = { allowlist: 'all', location: 'localhost:80' };

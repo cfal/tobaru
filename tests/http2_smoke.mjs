@@ -4,11 +4,10 @@ import https from 'node:https';
 import http2 from 'node:http2';
 import net from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { buffer, text } from 'node:stream/consumers';
 import { Smoke, startupRetry } from './smoke/lib.mjs';
 
 const smoke = new Smoke('tobaru-h2-smoke-');
@@ -62,10 +61,8 @@ async function checkPrivateRoutes(port, deadAddress) {
         : net.connect(options));
       const headers = keys.map(key => `X-Key: ${key}\r\n`).join('');
       socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n${headers}Connection: close\r\n\r\n`);
-      const chunks = [];
-      for await (const chunk of socket) chunks.push(chunk);
+      const reply = await buffer(socket);
       assert(socket.readableEnded, 'expected EOF');
-      const reply = Buffer.concat(chunks);
       if (index === 0) {
         assert.match(reply.toString(), /^HTTP\/1\.1 200 .*answer/s);
       } else {
@@ -130,11 +127,8 @@ function h1Get(port, options = {}) {
       hostname: '127.0.0.1', port, path: '/', servername: 'localhost',
       ALPNProtocols: ['http/1.1'], rejectUnauthorized: false, agent: false, signal, ...options,
     }, response => {
-      const chunks = [];
       const alpn = response.socket.alpnProtocol;
-      response.on('data', chunk => chunks.push(chunk));
-      response.on('end', () => resolve({ response, alpn, body: Buffer.concat(chunks).toString() }));
-      response.on('error', reject);
+      text(response).then(body => resolve({ response, alpn, body }), reject);
     });
     request.on('error', reject);
   });
@@ -152,18 +146,12 @@ function h1ToH2Upload(port, payload, chunked) {
         ...(chunked ? { 'transfer-encoding': 'chunked', trailer: 'x-upload' } : { 'content-length': payload.length }),
       },
     }, response => {
-      const chunks = [];
-      response.on('data', chunk => chunks.push(chunk));
-      response.on('error', reject);
-      response.on('end', () => {
-        try {
-          assert.equal(response.statusCode, 200);
-          assert.deepEqual(information, [100, 103]);
-          assert.deepEqual(Buffer.concat(chunks), payload);
-          assert.equal(response.trailers['x-finished'], 'yes');
-          resolve();
-        } catch (error) { reject(error); }
-      });
+      buffer(response).then(body => {
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(information, [100, 103]);
+        assert.deepEqual(body, payload);
+        assert.equal(response.trailers['x-finished'], 'yes');
+      }).then(resolve, reject);
     });
     request.on('error', reject);
     request.on('information', response => information.push(response.statusCode));
@@ -179,10 +167,7 @@ function h1ToH2Upload(port, payload, chunked) {
 function clearH1Get(port, method = 'GET', path = '/') {
   return new Promise((resolve, reject) => {
     const request = http.request({ hostname: '127.0.0.1', port, method, path, agent: false, signal }, response => {
-      const chunks = [];
-      response.on('data', chunk => chunks.push(chunk));
-      response.on('end', () => resolve(Buffer.concat(chunks).toString()));
-      response.on('error', reject);
+      text(response).then(resolve, reject);
     });
     request.on('error', reject);
     request.end();
@@ -244,15 +229,8 @@ async function exactLimitTrailers(session) {
 }
 
 try {
-  const keyPath = join(directory, 'key.pem');
-  const certPath = join(directory, 'cert.pem');
-  const generated = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-    '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=localhost',
-    '-addext', 'basicConstraints=CA:FALSE', '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
-  assert.equal(generated.status, 0, generated.stderr);
-  const cert = readFileSync(certPath);
-  const key = readFileSync(keyPath);
-  const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '');
+  const { certPath, keyPath, cert, key, pin } = smoke.certificate();
+  const fingerprint = pin.replaceAll(':', '');
   // A classical-only backend must still negotiate mTLS with a hybrid-preferring client.
   const backend = http2.createSecureServer({
     key, cert, ca: cert, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3', ecdhCurve: 'P-384',
@@ -535,9 +513,7 @@ try {
     assert.equal(await clearH1Get(clearPort, method), 'clear h2');
   }
   async function closeDuringDetection(prefix) {
-    const socket = smoke.track(net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: clearPort, signal }));
-    await once(socket, 'connect', { signal });
-    const address = `${socket.localAddress}:${socket.localPort}`;
+    const [socket, address] = await smoke.connect(clearPort);
     socket.resume();
     socket.end(prefix);
     await once(socket, 'close', { signal });
@@ -575,10 +551,9 @@ try {
         let extra = malformed ? 'Host: secret-header-value\r\n' : '';
         if (repeat) extra = 'X-Key: secret-header-value\r\nX-Key: secret-header-value\r\n';
         socket.write(`GET ${url} HTTP/1.1\r\nHost: example.test\r\n${extra}Connection: close\r\n\r\n`);
-        const chunks = [];
-        for await (const chunk of socket) chunks.push(chunk);
-        if (name === 'ok' || name === 'partial') assert.match(Buffer.concat(chunks).toString(), /HTTP\/1.1 200/);
-        else assert.equal(chunks.length, 0);
+        const reply = await text(socket);
+        if (name === 'ok' || name === 'partial') assert.match(reply, /HTTP\/1.1 200/);
+        else assert.equal(reply, '');
       } else {
         const headers = malformed ? { ':authority': 'example.test', host: 'secret-header-value' } : {};
         if (repeat) headers['x-key'] = ['secret-header-value', 'secret-header-value'];
@@ -592,9 +567,7 @@ try {
   }
   const preface = Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0])]);
   async function rawH2(frame, timeout = false) {
-    const socket = smoke.track(net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: clearPort, signal }));
-    await once(socket, 'connect', { signal });
-    const address = `${socket.localAddress}:${socket.localPort}`;
+    const [socket, address] = await smoke.connect(clearPort);
     socket.resume();
     socket.write(Buffer.concat([preface, frame]));
     if (!timeout) socket.end();
@@ -602,9 +575,7 @@ try {
     return address;
   }
   // A PING round trip lets the server accept the POST before the truncated DATA frame.
-  const post = smoke.track(net.connect({ localAddress: smoke.logAddress(), host: '127.0.0.1', port: clearPort, signal }));
-  await once(post, 'connect', { signal });
-  const postClient = `${post.localAddress}:${post.localPort}`;
+  const [post, postClient] = await smoke.connect(clearPort);
   const ping = Buffer.from([0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
   const ack = Buffer.from(ping);
   ack[4] = 1;
@@ -645,7 +616,7 @@ try {
   await smoke.wait(child, 'GET /log-end, GET /log-stalled/ and connection ended logs', logs =>
     logs.includes('GET /log-end ') && logs.includes('GET /log-stalled/ ') && logs.includes(leavingLine), 'logs');
   for (const address of incomplete) {
-    const lines = child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
+    const lines = smoke.entries(child, address);
     const requests = lines.filter(line => line.includes('[http]'));
     assert.equal(requests.length, address === postClient ? 1 : 0, lines.join('\n'));
     if (address === postClient) assert.match(requests[0], / INFO .* POST \/ \[/);
@@ -663,9 +634,8 @@ try {
   }
   assert.match(child.logs, / WARN .* GET \/untrusted\/ \[no answer: cannot reach .*invalid peer certificate: UnknownIssuer/);
   assert.doesNotMatch(child.logs, /secret-query-value|secret-header-value| ERROR /);
-  const entries = address => child.logs.split('\n').filter(line => / (INFO|WARN|ERROR) /.test(line) && line.includes(address));
-  for (const address of [idleClient, clearIdle]) assert.deepEqual(entries(address), [], address);
-  const partial = entries(partialPrefix);
+  for (const address of [idleClient, clearIdle]) assert.deepEqual(smoke.entries(child, address), [], address);
+  const partial = smoke.entries(child, partialPrefix);
   assert.equal(partial.length, 1, partial.join('\n'));
   assert.match(partial[0], / INFO /);
   assert(partial[0].endsWith(`[http] ${partialPrefix} - - [no answer: Incomplete HTTP protocol prefix]`), partial[0]);

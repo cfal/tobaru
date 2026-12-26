@@ -119,8 +119,8 @@ specific routes and competing catch-alls, source-IP/SNI/ALPN precedence,
 absent SNI/ALPN, fallback across wildcard patterns, plaintext HTTP isolation,
 immediate server-first raw overrides, configuration-order ties, and terminal
 client-authentication failures. A dead backend must produce one warning naming
-its address exactly once for raw TCP, HTTP/1 and HTTP/2.
-The Rust tests additionally exercise fragmented
+the client and, exactly once, the backend address for raw TCP, TLS passthrough,
+HTTP/1 and HTTP/2. The Rust tests additionally exercise fragmented
 and malformed ClientHellos, byte-exact replay after inspection timeouts, IPv6
 precedence, and handshake/backend failures without fallback.
 Raw replay coverage includes inspection-buffer exhaustion with unread trailing
