@@ -181,42 +181,23 @@ fn repeated_keys_are_rejected_in_yaml_and_json_at_every_depth() {
 
 #[test]
 fn every_tracked_example_parses() {
-    for (name, text) in [
-        (
-            "bookmarks.yml",
-            include_str!("../../examples/bookmarks.yml"),
-        ),
-        (
-            "first-config.yml",
-            include_str!("../../examples/first-config.yml"),
-        ),
-        (
-            "host_header_routing.yml",
-            include_str!("../../examples/host_header_routing.yml"),
-        ),
-        (
-            "reverse_tunnel_client.yml",
-            include_str!("../../examples/reverse_tunnel_client.yml"),
-        ),
-        (
-            "reverse_tunnel_public.yml",
-            include_str!("../../examples/reverse_tunnel_public.yml"),
-        ),
-        (
-            "sni_passthrough.yml",
-            include_str!("../../examples/sni_passthrough.yml"),
-        ),
-        (
-            "wildcard_sni.yml",
-            include_str!("../../examples/wildcard_sni.yml"),
-        ),
-    ] {
+    let mut parsed = 0;
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "yml") {
+            continue;
+        }
+        let name = path.display().to_string();
         // The public tunnel example shows a placeholder where a fingerprint belongs.
-        let text = text.replace("<home-agent certificate SHA-256>", &"ab".repeat(32));
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("<home-agent certificate SHA-256>", &"ab".repeat(32));
         let configs =
-            deserialize_configs(text, name).unwrap_or_else(|error| panic!("{name}: {error}"));
+            deserialize_configs(text, &name).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(!configs.is_empty(), "{name}");
+        parsed += 1;
     }
+    assert!(parsed > 0);
 }
 
 #[tokio::test]
@@ -371,6 +352,13 @@ fn comma_separated_json_entries_remain_supported() {
     );
 }
 
+/// Returns the error for a config that must be rejected.
+fn rejected(yaml: String) -> String {
+    deserialize_configs(yaml, "config.yml")
+        .unwrap_err()
+        .to_string()
+}
+
 #[test]
 fn yaml_errors_point_at_the_offending_key() {
     for (key, expected) in [
@@ -378,9 +366,7 @@ fn yaml_errors_point_at_the_offending_key() {
         ("<<", "YAML merge keys are not supported"),
     ] {
         let input = format!("- address: localhost:80\n  target: {{}}\n  {key}: value\n");
-        let message = deserialize_configs(input, "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(input);
         assert!(
             message.contains(expected) && message.contains("line 3 column 3"),
             "{message}"
@@ -411,9 +397,7 @@ fn positional_lists_cannot_bypass_mapping_checks() {
         ),
     ];
     for (entry, path) in cases {
-        let message = deserialize_configs(format!("- {entry}"), "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(format!("- {entry}"));
         assert!(
             message.contains(path) && message.contains("expected a mapping"),
             "{message}"
@@ -427,9 +411,7 @@ fn only_named_transports_are_accepted() {
         let text = format!(
             "- address: 127.0.0.1:80\n  transport: {transport}\n  target: {{allowlist: all, location: 'localhost:80', typo: true}}"
         );
-        let message = deserialize_configs(text, "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(text);
         assert!(
             message.contains("invalid `transport` in 127.0.0.1:80; expected `tcp` or `udp`"),
             "{transport}: {message}"
@@ -447,9 +429,7 @@ fn invalid_route_protocol_names_the_route() {
         let config = json!([{"address": "127.0.0.1:80", "target": {
             "allowlist": "all", "default_http_action": "close", "http_paths": {"/api": entries}
         }}]);
-        let message = deserialize_configs(config.to_string(), "config.yml")
-            .unwrap_err()
-            .to_string();
+        let message = rejected(config.to_string());
         let expected = format!(
             "http_paths[\"/api\"]{index}.http_action.upstream_protocol: unknown variant `bad`"
         );
@@ -472,12 +452,7 @@ fn invalid_http_protocol_values_keep_serde_errors() {
         ),
     ];
     for (entry, setting, expected) in cases {
-        let message = deserialize_configs(
-            format!("- {{address: '127.0.0.1:80', {entry}}}"),
-            "config.yml",
-        )
-        .unwrap_err()
-        .to_string();
+        let message = rejected(format!("- {{address: '127.0.0.1:80', {entry}}}"));
         assert!(
             message.contains(setting) && message.contains(expected),
             "{message}"
@@ -490,9 +465,7 @@ fn key_errors_are_bounded() {
     let keys = (0..23)
         .map(|i| format!("  bad{i}: true\n"))
         .collect::<String>();
-    let message = deserialize_configs(format!("- address: localhost:80\n{keys}"), "config.yml")
-        .unwrap_err()
-        .to_string();
+    let message = rejected(format!("- address: localhost:80\n{keys}"));
     assert_eq!(message.matches("unknown key").count(), 20);
     assert!(message.ends_with("; and 3 more"), "{message}");
 }

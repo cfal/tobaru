@@ -31,31 +31,19 @@ impl<'de> Deserialize<'de> for SniValue {
 mod tests {
     use super::*;
 
-    fn deser(s: &str) -> Result<SniValue, String> {
-        serde_json::from_value::<SniValue>(serde_json::Value::String(s.to_string()))
-            .map_err(|e| e.to_string())
-    }
-
     #[test]
-    fn none_variant() {
-        assert_eq!(deser("none").unwrap(), SniValue::None);
-    }
-
-    #[test]
-    fn any_variant() {
-        assert_eq!(deser("any").unwrap(), SniValue::Any);
-    }
-
-    #[test]
-    fn specified_normalizes_and_wraps() {
-        assert_eq!(
-            deser("example.com.").unwrap(),
-            SniValue::Specified("example.com".into())
-        );
-    }
-
-    #[test]
-    fn specified_rejects_invalid() {
-        assert!(deser("example..com").is_err());
+    fn names_are_normalized_and_validated() {
+        for (text, expected) in [
+            ("none", Some(SniValue::None)),
+            ("any", Some(SniValue::Any)),
+            (
+                "example.com.",
+                Some(SniValue::Specified("example.com".into())),
+            ),
+            ("example..com", None),
+        ] {
+            let parsed = serde_json::from_value(serde_json::json!(text)).ok();
+            assert_eq!(parsed, expected, "{text}");
+        }
     }
 }

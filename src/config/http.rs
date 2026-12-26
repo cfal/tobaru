@@ -395,200 +395,66 @@ pub struct HttpHeaderPatch {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
-    fn deser_path_config(yaml: &str) -> HttpPathConfig {
-        serde_yaml::from_str(yaml).unwrap()
-    }
-
-    fn get_header<'a>(config: &'a HttpPathConfig, key: &str) -> &'a HttpValueMatch {
-        config.required_request_headers.get(key).unwrap()
-    }
-
-    fn host_yaml(host_value: &str) -> String {
-        format!(
-            "required_request_headers:\n  host: {}\nhttp_action:\n  type: close\n",
-            host_value
-        )
-    }
-
-    /// Deserializes a config with a single host header value and returns the match.
-    fn deser_host(host_value: &str) -> HttpValueMatch {
-        let c: HttpPathConfig = serde_yaml::from_str(&host_yaml(host_value)).unwrap();
-        c.required_request_headers.get("host").unwrap().clone()
-    }
-
-    /// Asserts that a host header value is rejected during deserialization.
-    fn assert_host_rejected(host_value: &str) {
-        assert!(
-            serde_yaml::from_str::<HttpPathConfig>(&host_yaml(host_value)).is_err(),
-            "expected rejection for host: {}",
-            host_value
-        );
+    /// Returns the parsed headers in order, as `Debug` writes them.
+    fn headers(yaml: &str) -> Result<String, serde_yaml::Error> {
+        serde_yaml::from_str::<HttpPathConfig>(&format!("{yaml}\nhttp_action: close"))
+            .map(|config| format!("{:?}", BTreeMap::from_iter(config.required_request_headers)))
     }
 
     #[test]
-    fn host_string_becomes_hostnames() {
-        let m = deser_host("example.com");
-        assert!(matches!(m, HttpValueMatch::Hostnames(v) if v == ["example.com"]));
+    fn required_headers_have_lowercase_names_and_normalized_hosts() {
+        assert_eq!(headers("").unwrap(), "{}");
+        for (yaml, expected) in [
+            ("host: example.com", r#""host": Hostnames(["example.com"])"#),
+            ("Host: example.com", r#""host": Hostnames(["example.com"])"#),
+            (
+                "host: example.com.",
+                r#""host": Hostnames(["example.com"])"#,
+            ),
+            (
+                "host: '*.example.com.'",
+                r#""host": Hostnames(["*.example.com"])"#,
+            ),
+            (
+                "host: [a.com, '*.b.com']",
+                r#""host": Hostnames(["a.com", "*.b.com"])"#,
+            ),
+            (
+                "host: [a.com, '*.a.com', .a.com, '*']",
+                r#""host": Hostnames(["a.com", "*.a.com", ".a.com", "*"])"#,
+            ),
+            ("host: ~", r#""host": Any"#),
+            ("x-custom: foo", r#""x-custom": Single("foo")"#),
+            (
+                "x-custom: [foo, bar]",
+                r#""x-custom": Multiple(["foo", "bar"])"#,
+            ),
+            (
+                "X-Custom: foo, Accept-Language: en",
+                r#""accept-language": Single("en"), "x-custom": Single("foo")"#,
+            ),
+        ] {
+            let parsed = headers(&format!("required_request_headers: {{{yaml}}}")).unwrap();
+            assert_eq!(parsed, format!("{{{expected}}}"), "{yaml}");
+        }
     }
 
     #[test]
-    fn host_list_becomes_hostnames() {
-        let c = deser_path_config(
-            r#"
-            required_request_headers:
-              host:
-                - a.com
-                - "*.b.com"
-            http_action:
-              type: close
-            "#,
-        );
-        let m = get_header(&c, "host");
-        assert!(matches!(m, HttpValueMatch::Hostnames(v) if v == &["a.com", "*.b.com"]));
-    }
-
-    #[test]
-    fn host_null_stays_any() {
-        let m = deser_host("~");
-        assert!(matches!(m, HttpValueMatch::Any));
-    }
-
-    #[test]
-    fn host_key_is_case_insensitive() {
-        let c = deser_path_config(
-            r#"
-            required_request_headers:
-              Host: example.com
-            http_action:
-              type: close
-            "#,
-        );
-        // Key should be lowercased
-        assert!(c.required_request_headers.contains_key("host"));
-        assert!(!c.required_request_headers.contains_key("Host"));
-        let m = get_header(&c, "host");
-        assert!(matches!(m, HttpValueMatch::Hostnames(v) if v == &["example.com"]));
-    }
-
-    #[test]
-    fn non_host_key_stays_single() {
-        let c = deser_path_config(
-            r#"
-            required_request_headers:
-              x-custom: foo
-            http_action:
-              type: close
-            "#,
-        );
-        let m = get_header(&c, "x-custom");
-        assert!(matches!(m, HttpValueMatch::Single(v) if v == "foo"));
-    }
-
-    #[test]
-    fn non_host_key_stays_multiple() {
-        let c = deser_path_config(
-            r#"
-            required_request_headers:
-              x-custom:
-                - foo
-                - bar
-            http_action:
-              type: close
-            "#,
-        );
-        let m = get_header(&c, "x-custom");
-        assert!(matches!(m, HttpValueMatch::Multiple(v) if v == &["foo", "bar"]));
-    }
-
-    #[test]
-    fn all_keys_lowercased() {
-        let c = deser_path_config(
-            r#"
-            required_request_headers:
-              X-Custom: foo
-              Accept-Language: en
-            http_action:
-              type: close
-            "#,
-        );
-        assert!(c.required_request_headers.contains_key("x-custom"));
-        assert!(c.required_request_headers.contains_key("accept-language"));
-        assert!(!c.required_request_headers.contains_key("X-Custom"));
-        assert!(!c.required_request_headers.contains_key("Accept-Language"));
-    }
-
-    #[test]
-    fn missing_headers_is_empty() {
-        let c = deser_path_config(
-            r#"
-            http_action:
-              type: close
-            "#,
-        );
-        assert!(c.required_request_headers.is_empty());
-    }
-
-    // Hostname pattern validation in deserialize_required_headers
-
-    #[test]
-    fn host_trailing_dot_normalized() {
-        let m = deser_host("\"example.com.\"");
-        assert!(matches!(m, HttpValueMatch::Hostnames(v) if v == ["example.com"]));
-    }
-
-    #[test]
-    fn host_empty_string_rejected() {
-        assert_host_rejected("\"\"");
-    }
-
-    #[test]
-    fn host_consecutive_dots_rejected() {
-        assert_host_rejected("\"example..com\"");
-    }
-
-    #[test]
-    fn host_star_dot_rejected() {
-        assert_host_rejected("\"*.\"");
-    }
-
-    #[test]
-    fn host_bare_dot_rejected() {
-        assert_host_rejected("\".\"");
-    }
-
-    #[test]
-    fn host_control_char_rejected() {
-        assert_host_rejected(&format!("\"example{}.com\"", '\x01'));
-    }
-
-    #[test]
-    fn host_list_with_bad_entry_rejected() {
-        assert_host_rejected("\n    - good.com\n    - \"bad..com\"");
-    }
-
-    #[test]
-    fn host_wildcard_trailing_dot_normalized() {
-        let m = deser_host("\"*.example.com.\"");
-        assert!(matches!(m, HttpValueMatch::Hostnames(v) if v == ["*.example.com"]));
-    }
-
-    #[test]
-    fn host_valid_patterns_still_accepted() {
-        let c = deser_path_config(
-            r#"
-            required_request_headers:
-              host:
-                - example.com
-                - "*.example.com"
-                - ".example.com"
-                - "*"
-            http_action:
-              type: close
-            "#,
-        );
-        let m = get_header(&c, "host");
-        assert!(matches!(m, HttpValueMatch::Hostnames(v) if v.len() == 4));
+    fn invalid_host_patterns_are_rejected() {
+        for host in [
+            "''",
+            "example..com",
+            "'*.'",
+            "'.'",
+            r#""example\x01.com""#,
+            "[good.com, bad..com]",
+        ] {
+            let error = headers(&format!("required_request_headers: {{host: {host}}}"));
+            assert!(error.is_err(), "{host}");
+        }
     }
 }
