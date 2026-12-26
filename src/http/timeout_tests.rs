@@ -1,4 +1,6 @@
+use super::h2::tests::{action, forward_to, message, runtime, testing_context};
 use super::*;
+use crate::config::HttpTimeouts;
 use std::io::ErrorKind;
 use tokio::time::{Duration, sleep};
 
@@ -9,51 +11,46 @@ impl crate::net::stream::AsyncStream for tokio::io::DuplexStream {
     }
 }
 
-fn session<'a>(
-    stream: tokio::io::DuplexStream,
-    addr: &'a std::net::SocketAddr,
-    timeouts: HttpTimeouts,
-) -> Session<'a> {
+fn session<'a>(stream: tokio::io::DuplexStream, timeouts: HttpTimeouts) -> Session<'a> {
+    let mut h2 = testing_context(Default::default());
+    std::sync::Arc::get_mut(&mut h2.target)
+        .unwrap()
+        .http_timeouts = timeouts;
     Session {
         access: Default::default(),
-        h2: super::h2::tests::testing_context(),
+        h2,
         tls: false,
         stream: super::ResponseStream::new(Box::new(stream)),
         reader: Some(line_reader::LineReader::new()),
         cached_target: None,
-        addr,
-        timeouts,
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn local_body_deadline_includes_chunk_trailers_and_does_not_reset() {
     for action in [
-        serde_json::json!({"type":"serve-message", "status_code":200}),
-        serde_json::json!({"type":"serve-directory", "path":"."}),
+        message(""),
+        action(serde_json::json!({"type":"serve-directory", "path":"."})),
     ] {
+        let http = runtime(action, Default::default());
         for body in [
             "Content-Length: 100\r\n\r\nx",
             "Transfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: ",
         ] {
             let (mut client, stream) = tokio::io::duplex(4096);
-            let addr = "127.0.0.1:1".parse().unwrap();
             let mut session = session(
                 stream,
-                &addr,
                 HttpTimeouts {
                     local_body_timeout_secs: std::num::NonZeroU64::new(1),
                     ..Default::default()
                 },
             );
-            let action = super::h2::tests::action(action.clone());
             client
                 .write_all(format!("GET / HTTP/1.1\r\nHost: a.test\r\n{body}").as_bytes())
                 .await
                 .unwrap();
             let data = session.read_request(false).await.unwrap();
-            let paths = Trie::new();
-            let request = Request::new(data, "test#1".into(), &paths, &action).unwrap();
+            let request = Request::new(data, "test#1".into(), &http).unwrap();
             let (result, ()) = tokio::join!(session.dispatch(request), async {
                 sleep(Duration::from_millis(600)).await;
                 client.write_all(b"x").await.unwrap();
@@ -70,25 +67,20 @@ async fn local_body_deadline_includes_chunk_trailers_and_does_not_reset() {
 async fn local_body_deadline_allows_completion_and_can_be_disabled() {
     for seconds in [None, std::num::NonZeroU64::new(3)] {
         let (mut client, stream) = tokio::io::duplex(4096);
-        let addr = "127.0.0.1:1".parse().unwrap();
         let mut session = session(
             stream,
-            &addr,
             HttpTimeouts {
                 local_body_timeout_secs: seconds,
                 ..Default::default()
             },
         );
-        let action = super::h2::tests::action(serde_json::json!({
-            "type": "serve-message", "status_code": 200
-        }));
+        let http = runtime(message(""), Default::default());
         client
             .write_all(b"GET / HTTP/1.1\r\nContent-Length: 1\r\n\r\n")
             .await
             .unwrap();
         let data = session.read_request(false).await.unwrap();
-        let paths = Trie::new();
-        let request = Request::new(data, "test#1".into(), &paths, &action).unwrap();
+        let request = Request::new(data, "test#1".into(), &http).unwrap();
         let (result, ()) = tokio::join!(session.dispatch(request), async {
             sleep(Duration::from_secs(2)).await;
             client.write_all(b"x").await.unwrap();
@@ -100,10 +92,8 @@ async fn local_body_deadline_allows_completion_and_can_be_disabled() {
 #[tokio::test(start_paused = true)]
 async fn request_header_deadline_does_not_reset_on_partial_progress() {
     let (mut client, stream) = tokio::io::duplex(4096);
-    let addr = "127.0.0.1:1".parse().unwrap();
     let mut session = session(
         stream,
-        &addr,
         HttpTimeouts {
             request_header_timeout_secs: crate::config::NoneOrOne::One(
                 std::num::NonZeroU64::new(1).unwrap(),
@@ -124,10 +114,8 @@ async fn request_header_deadline_does_not_reset_on_partial_progress() {
 #[tokio::test(start_paused = true)]
 async fn keepalive_idle_and_header_deadlines_are_separate() {
     let (mut client, stream) = tokio::io::duplex(4096);
-    let addr = "127.0.0.1:1".parse().unwrap();
     let mut session = session(
         stream,
-        &addr,
         HttpTimeouts {
             request_header_timeout_secs: crate::config::NoneOrOne::One(
                 std::num::NonZeroU64::new(1).unwrap(),
@@ -152,8 +140,7 @@ async fn keepalive_idle_and_header_deadlines_are_separate() {
 async fn default_frontend_header_and_idle_timeouts_are_finite() {
     for (keepalive, seconds) in [(false, 10), (true, 60)] {
         let (_client, stream) = tokio::io::duplex(4096);
-        let addr = "127.0.0.1:1".parse().unwrap();
-        let mut session = session(stream, &addr, HttpTimeouts::default());
+        let mut session = session(stream, HttpTimeouts::default());
         let start = tokio::time::Instant::now();
         assert_eq!(
             session.read_request(keepalive).await.err().unwrap().kind(),
@@ -166,10 +153,8 @@ async fn default_frontend_header_and_idle_timeouts_are_finite() {
 #[tokio::test(start_paused = true)]
 async fn explicit_null_timeouts_allow_delayed_headers() {
     let (mut client, stream) = tokio::io::duplex(4096);
-    let addr = "127.0.0.1:1".parse().unwrap();
     let mut session = session(
         stream,
-        &addr,
         serde_json::from_value(serde_json::json!({
             "request_header_timeout_secs":null, "keepalive_idle_timeout_secs":null
         }))
@@ -187,20 +172,19 @@ async fn forwarding_times_out_response_headers_but_not_the_body() {
     for send_headers in [false, true] {
         let (mut client, stream) = tokio::io::duplex(4096);
         let (upstream, mut server) = tokio::io::duplex(4096);
-        let addr = "127.0.0.1:1".parse().unwrap();
-        let action = super::h2::tests::action(serde_json::json!({
-            "type":"forward", "location":"127.0.0.1:1"
-        }));
+        let http = runtime(forward_to("127.0.0.1:1", "http1"), Default::default());
         let mut session = session(
             stream,
-            &addr,
             HttpTimeouts {
                 response_header_timeout_secs: std::num::NonZeroU64::new(1),
                 ..Default::default()
             },
         );
+        let Action::Forward(cached) = &http.default_http_action else {
+            unreachable!()
+        };
         session.cached_target = Some(CachedTarget {
-            action: &action,
+            action: cached,
             stream: Box::new(upstream),
             reader: line_reader::LineReader::new(),
         });
@@ -209,9 +193,8 @@ async fn forwarding_times_out_response_headers_but_not_the_body() {
             .await
             .unwrap();
         let data = session.read_request(false).await.unwrap();
-        let paths = Trie::new();
-        let request = Request::new(data, "test#1".into(), &paths, &action).unwrap();
-        let (result, ()) = tokio::join!(session.forward(request), async {
+        let request = Request::new(data, "test#1".into(), &http).unwrap();
+        let (result, ()) = tokio::join!(session.dispatch(request), async {
             let mut bytes = [0; 512];
             assert!(server.read(&mut bytes).await.unwrap() > 0);
             if send_headers {

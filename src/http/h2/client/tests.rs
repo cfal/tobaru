@@ -1,21 +1,16 @@
 use super::super::Context;
 use super::super::tests::{
-    action, collect, configured_frontend, h2_backend, head, is_proxy_reset, runtime,
-    shared_frontend, testing_context,
+    action, collect, configured_frontend, forward_action, forward_to, get, h2_backend, head,
+    is_proxy_reset, route, runtime, testing_context,
 };
 use super::*;
+use crate::config::Http2Config;
+use crate::http::target::Action;
 use crate::test_util::{Task, checked, listener as backend};
-use http::{Request, Response};
+use http::Response;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncWriteExt;
-
-fn upstream_request() -> Request<()> {
-    Request::builder()
-        .uri("http://example.test/")
-        .body(())
-        .unwrap()
-}
 
 async fn finish_upstream(open: OpenRequest) {
     let OpenRequest { response, .. } = open;
@@ -24,21 +19,30 @@ async fn finish_upstream(open: OpenRequest) {
     assert!(collect(response.into_body()).await.0.is_empty());
 }
 
-fn upstream(addr: std::net::SocketAddr) -> Action {
-    action(json!({"type":"forward", "location":addr.to_string(), "upstream_protocol":"http2"}))
+fn upstream(addr: std::net::SocketAddr) -> Forward {
+    forward_action(forward_to(addr, "http2"))
 }
 
 fn limited(limit: usize) -> Context {
-    let mut context = testing_context();
-    context.config.max_backend_connections = limit.try_into().unwrap();
-    context.physical_backends = Arc::new(Semaphore::new(limit));
-    context
+    testing_context(Http2Config {
+        max_backend_connections: limit.try_into().unwrap(),
+        ..Default::default()
+    })
 }
 
-async fn open(context: &Context, action: &Action) -> std::io::Result<OpenRequest> {
+/// Builds the context of another client connection to the same target.
+fn sibling(context: &Context) -> Context {
+    Context::new(context.addr, context.target.clone())
+}
+
+fn physical(context: &Context) -> &Arc<Semaphore> {
+    &context.target.h2_admission.physical_backends
+}
+
+async fn open(context: &Context, action: &Forward) -> std::io::Result<OpenRequest> {
     context
         .clients
-        .open(action, upstream_request(), true, context)
+        .open(action, get("http://example.test/"), true, context)
         .await
 }
 
@@ -55,7 +59,7 @@ async fn responding_backend() -> (std::net::SocketAddr, Arc<AtomicUsize>, Task<(
     .await
 }
 
-fn refused(context: &Context, action: &Action) -> std::io::Error {
+fn refused(context: &Context, action: &Forward) -> std::io::Error {
     use futures::FutureExt;
     match open(context, action).now_or_never() {
         Some(Err(error)) => error,
@@ -89,8 +93,7 @@ async fn empty_upstream_action_eviction_does_not_wait_for_a_permit() {
             assert!(open(&context, &upstream(dead)).await.is_err());
         }
         let (addr, _, _backend) = responding_backend().await;
-        let mut other = limited(1);
-        other.physical_backends = context.physical_backends.clone();
+        let other = sibling(&context);
         let _running = open(&other, &upstream(addr)).await.unwrap();
         let error = refused(&context, &upstream(dead));
         assert_eq!(error.to_string(), "max_backend_connections reached");
@@ -109,8 +112,7 @@ async fn unhealthy_upstream_action_does_not_wait_for_a_permit() {
         assert!(request.response.await.is_err());
 
         let (addr, _, _backend) = responding_backend().await;
-        let mut other = limited(1);
-        other.physical_backends = context.physical_backends.clone();
+        let other = sibling(&context);
         let _running = open(&other, &upstream(addr)).await.unwrap();
         let error = refused(&context, &existing);
         assert_eq!(error.to_string(), "max_backend_connections reached");
@@ -138,8 +140,7 @@ async fn idle_upstream_actions_allow_two_new_actions_together() {
 async fn upstream_shared_limit_skips_ended_driver() {
     checked(async {
         let a = limited(31);
-        let mut b = limited(31);
-        b.physical_backends = a.physical_backends.clone();
+        let b = sibling(&a);
         let (dead, _, driver) = h2_backend(|_, _| std::future::pending()).await;
         let request = open(&a, &upstream(dead)).await.unwrap();
         drop(driver);
@@ -148,7 +149,7 @@ async fn upstream_shared_limit_skips_ended_driver() {
         let (addr, _, _backend) = responding_backend().await;
         idle(&a, addr, 15).await;
         idle(&b, addr, 16).await;
-        assert_eq!(a.physical_backends.available_permits(), 0);
+        assert_eq!(physical(&a).available_permits(), 0);
         tokio::join!(idle(&a, addr, 1), idle(&b, addr, 1));
     })
     .await;
@@ -158,8 +159,7 @@ async fn upstream_shared_limit_skips_ended_driver() {
 async fn upstream_shared_limit_skips_failed_connect() {
     checked(async {
         let a = limited(15);
-        let mut b = limited(15);
-        b.physical_backends = a.physical_backends.clone();
+        let b = sibling(&a);
         let (_closed, dead) = crate::test_util::closed_port();
         for _ in 0..2 {
             let error = open(&a, &upstream(dead)).await.err().unwrap();
@@ -184,7 +184,7 @@ async fn upstream_aborted_driver_releases_connection_and_allows_retry() {
         let request = open(&context, &action).await.unwrap();
         request._client.driver.abort();
         assert!(request.response.await.is_err());
-        assert_eq!(context.physical_backends.available_permits(), 1);
+        assert_eq!(physical(&context).available_permits(), 1);
         finish_upstream(open(&context, &action).await.unwrap()).await;
     })
     .await;
@@ -203,7 +203,7 @@ async fn upstream_cancelled_connect_releases_permits() {
                 while tokio::task::consume_budget().now_or_never().is_some() {}
             }
             assert!(open(&context, &upstream(pending)).now_or_never().is_none());
-            assert_eq!(context.physical_backends.available_permits(), 1);
+            assert_eq!(physical(&context).available_permits(), 1);
             assert_eq!(context.clients.live.available_permits(), 1);
             idle(&context, addr, 1).await;
         }
@@ -256,10 +256,10 @@ async fn upstream_unhealthy_connection_drains_while_replaced() {
         let first = open(&context, &action).await.unwrap();
         first._client.healthy.store(false, Ordering::Release);
         let second = open(&context, &action).await.unwrap();
-        assert_eq!(context.physical_backends.available_permits(), 0);
+        assert_eq!(physical(&context).available_permits(), 0);
         tokio::join!(finish_upstream(first), finish_upstream(second));
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        assert_eq!(context.physical_backends.available_permits(), 1);
+        assert_eq!(physical(&context).available_permits(), 1);
     })
     .await;
 }
@@ -271,7 +271,7 @@ async fn upstream_eviction_transfers_permits_past_waiter() {
         for count in [1, 16] {
             let context = limited(count);
             idle(&context, addr, count).await;
-            let mut other = std::pin::pin!(context.physical_backends.clone().acquire_owned());
+            let mut other = std::pin::pin!(physical(&context).clone().acquire_owned());
             assert!(futures::poll!(&mut other).is_pending());
             idle(&context, addr, 2).await;
             assert!(futures::poll!(&mut other).is_pending());
@@ -289,7 +289,7 @@ async fn upstream_unhealthy_idle_replacement_keeps_permits_past_waiter() {
         let first = open(&context, &action).await.unwrap();
         first._client.healthy.store(false, Ordering::Release);
         finish_upstream(first).await;
-        let mut other = std::pin::pin!(context.physical_backends.clone().acquire_owned());
+        let mut other = std::pin::pin!(physical(&context).clone().acquire_owned());
         assert!(futures::poll!(&mut other).is_pending());
         finish_upstream(open(&context, &action).await.unwrap()).await;
         assert!(futures::poll!(&mut other).is_pending());
@@ -308,12 +308,9 @@ async fn upstream_h1_skips_empty_entries_and_keeps_permit_past_waiter() {
         }
         let (addr, _, _backend) = responding_backend().await;
         idle(&context, addr, 1).await;
-        let mut other = std::pin::pin!(context.physical_backends.clone().acquire_owned());
+        let mut other = std::pin::pin!(physical(&context).clone().acquire_owned());
         assert!(futures::poll!(&mut other).is_pending());
-        let _permit = context
-            .clients
-            .acquire_h1(&context.physical_backends)
-            .unwrap();
+        let _permit = context.clients.acquire_h1(physical(&context)).unwrap();
         assert!(futures::poll!(&mut other).is_pending());
         assert_eq!(context.clients.live.available_permits(), 16);
     })
@@ -325,23 +322,21 @@ async fn upstream_h1_reclaims_idle_h2_connection() {
     checked(async {
         let (addr, count, _backend) = responding_backend().await;
         let (listener, h1) = backend().await;
-        let mut other = limited(1);
-        let mut http = runtime(upstream(addr), other.config, None);
-        other.physical_backends = http.h2_admission.physical_backends.clone();
-        http.path_configs.insert(
-            "/h1".into(),
-            vec![crate::http::target::Route {
-                required_request_headers: Default::default(),
-                http_action: action(json!({"type":"forward","location":h1.to_string()})),
-            }],
-        );
+        let config = Http2Config {
+            max_backend_connections: 1.try_into().unwrap(),
+            ..Default::default()
+        };
+        let mut http = runtime(Action::Forward(upstream(addr)), config);
+        http.path_configs
+            .insert("/h1".into(), vec![route(forward_to(h1, "http1"))]);
+        let http = Arc::new(http);
+        let other = Context::new("127.0.0.1:1".parse().unwrap(), http.clone());
         let (mut client, _driver, _proxy) = configured_frontend(http).await;
-        let (response, _) = client.send_request(upstream_request(), true).unwrap();
-        assert_eq!(response.await.unwrap().status(), 200);
-        let request = Request::builder()
-            .uri("http://example.test/h1")
-            .body(())
+        let (response, _) = client
+            .send_request(get("http://example.test/"), true)
             .unwrap();
+        assert_eq!(response.await.unwrap().status(), 200);
+        let request = get("http://example.test/h1");
         let (response, _) = client.send_request(request, true).unwrap();
         let (mut io, _) = listener.accept().await.unwrap();
         head(&mut io).await;
@@ -353,7 +348,9 @@ async fn upstream_h1_reclaims_idle_h2_connection() {
         let response = response.await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(collect(response.into_body()).await.0, b"h1");
-        let (response, _) = client.send_request(upstream_request(), true).unwrap();
+        let (response, _) = client
+            .send_request(get("http://example.test/"), true)
+            .unwrap();
         assert_eq!(response.await.unwrap().status(), 200);
         assert_eq!(count.load(Ordering::SeqCst), 2);
     })
@@ -362,7 +359,6 @@ async fn upstream_h1_reclaims_idle_h2_connection() {
 
 #[tokio::test]
 async fn a_request_to_an_h1_backend_refused_by_the_physical_limit_keeps_the_turn() {
-    use crate::config::Http2Config;
     checked(async {
         let (listener, addr) = backend().await;
         let _responder = Task(tokio::spawn(async move {
@@ -379,7 +375,6 @@ async fn a_request_to_an_h1_backend_refused_by_the_physical_limit_keeps_the_turn
                 max_backend_connections: 1.try_into().unwrap(),
                 ..Default::default()
             },
-            None,
         );
         // Takes the only permit for a physical connection and leaves the exchange limit
         // free, so that the check before the destination refuses the request.
@@ -391,13 +386,17 @@ async fn a_request_to_an_h1_backend_refused_by_the_physical_limit_keeps_the_turn
             .await
             .unwrap();
         let target = Arc::new(http);
-        let (mut client, _driver, _proxy) = shared_frontend(target.clone()).await;
-        let (response, _) = client.send_request(upstream_request(), true).unwrap();
+        let (mut client, _driver, _proxy) = configured_frontend(target.clone()).await;
+        let (response, _) = client
+            .send_request(get("http://example.test/"), true)
+            .unwrap();
         assert!(is_proxy_reset(&response.await.unwrap_err()));
         drop(physical);
         // An unanswered request ends its connection, so the next one comes from a new client.
-        let (mut client, _driver, _proxy) = shared_frontend(target).await;
-        let (response, _) = client.send_request(upstream_request(), true).unwrap();
+        let (mut client, _driver, _proxy) = configured_frontend(target).await;
+        let (response, _) = client
+            .send_request(get("http://example.test/"), true)
+            .unwrap();
         assert_eq!(response.await.unwrap().status(), 200);
     })
     .await;

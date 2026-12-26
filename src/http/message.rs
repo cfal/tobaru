@@ -532,15 +532,10 @@ mod tests {
             ("http://[::1]:81/", "[::1]:81", true),
             ("http://a/", "a:bad", false),
         ] {
-            let mut request = Request::builder()
-                .uri(uri)
-                .header("host", host)
-                .body(())
-                .unwrap();
+            let mut request = Request::get(uri).header("host", host).body(()).unwrap();
             assert_eq!(normalize_request(&mut request, 65536).is_ok(), valid);
         }
-        let mut request = Request::builder()
-            .uri("http://a/")
+        let mut request = Request::get("http://a/")
             .header("host", "a")
             .header("host", "a")
             .body(())

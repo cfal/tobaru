@@ -71,10 +71,8 @@ impl Upload {
 
     pub async fn stopped(&self) {
         let mut phase = self.phase.subscribe();
-        loop {
-            if *phase.borrow_and_update() == Phase::Stopped {
-                return;
-            }
+        // Unlike `wait_for`, this reports a stopped upload at once, even if Tokio's budget is spent.
+        while *phase.borrow_and_update() != Phase::Stopped {
             if phase.changed().await.is_err() {
                 return;
             }

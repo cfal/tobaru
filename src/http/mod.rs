@@ -31,12 +31,11 @@ mod session_tests;
 mod timeout_tests;
 
 use access::Access;
-use radix_trie::Trie;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::config::{HttpProtocol, HttpTimeouts};
-use crate::http::target::{Action, HttpTarget, Route};
+use crate::config::HttpProtocol;
+use crate::http::target::{Action, Forward, HttpTarget};
 use crate::net::copy::copy_bidirectional;
 use crate::net::failure::{idle_end, reported};
 use crate::net::stream::{AsyncStream, ResponseStream};
@@ -45,7 +44,7 @@ use header_map::HeaderMap;
 use routing::find_matching_action;
 
 struct CachedTarget<'a> {
-    action: &'a Action,
+    action: &'a Forward,
     stream: Box<dyn AsyncStream>,
     reader: line_reader::LineReader,
 }
@@ -57,8 +56,6 @@ struct Session<'a> {
     stream: ResponseStream,
     reader: Option<line_reader::LineReader>,
     cached_target: Option<CachedTarget<'a>>,
-    addr: &'a std::net::SocketAddr,
-    timeouts: HttpTimeouts,
 }
 
 enum Outcome {
@@ -80,8 +77,7 @@ impl<'a> Request<'a> {
     fn new(
         data: http_parser::ParsedHttpData,
         id: String,
-        path_configs: &'a Trie<String, Vec<Route>>,
-        default_action: &'a Action,
+        http: &'a HttpTarget,
     ) -> std::io::Result<Self> {
         if data.headers().header_values("host").count() > 1 {
             return Err(std::io::Error::other(
@@ -108,8 +104,7 @@ impl<'a> Request<'a> {
         let verb = verb.to_ascii_uppercase();
         let request_path = request_path.to_owned();
 
-        let (base_path, path_action) =
-            find_matching_action(path_configs, default_action, &request_path, &data)?;
+        let (base_path, path_action) = find_matching_action(http, &request_path, &data)?;
 
         Ok(Self {
             data,
@@ -132,10 +127,11 @@ impl<'a> Session<'a> {
             .reader
             .take()
             .expect("continued session must retain its reader");
+        let timeouts = self.h2.target.http_timeouts;
         let request = async {
             if keepalive && reader.unparsed_data().is_empty() {
                 let read = with_timeout(
-                    self.timeouts.keepalive_idle_timeout_secs,
+                    timeouts.keepalive_idle_timeout_secs,
                     "HTTP keepalive idle",
                     reader.read_more(&mut self.stream),
                 )
@@ -148,7 +144,7 @@ impl<'a> Session<'a> {
                 }
             }
             with_timeout(
-                self.timeouts
+                timeouts
                     .request_header_timeout_secs
                     .resolve(std::num::NonZeroU64::new(10)),
                 "HTTP request headers",
@@ -185,9 +181,12 @@ impl<'a> Session<'a> {
                 self.access.outcome = "close".into();
                 Ok(Outcome::Close)
             }
-            Action::ServeMessage { .. } => self.serve_message(request).await,
-            Action::ServeDirectory { .. } => self.serve_directory(request).await,
-            Action::Forward { .. } => self.forward(request).await,
+            Action::ServeMessage(config) => self.serve_message(request, config).await,
+            Action::ServeDirectory(config) => self.serve_directory(request, config).await,
+            Action::Forward(action) => match action.upstream_protocol {
+                HttpProtocol::Http1 => self.forward(request, action).await,
+                HttpProtocol::Http2 => self.forward_h2(request, action).await,
+            },
         }
     }
 }
@@ -202,7 +201,7 @@ pub(crate) async fn handle(
     mut stream: Box<dyn AsyncStream>,
     http: &std::sync::Arc<HttpTarget>,
     addr: &std::net::SocketAddr,
-    mut initial: Option<Vec<u8>>,
+    mut initial: Vec<u8>,
     transport: Transport<'_>,
 ) -> std::io::Result<()> {
     let protocols = http.http_protocols;
@@ -214,11 +213,10 @@ pub(crate) async fn handle(
                 .http_timeouts
                 .request_header_timeout_secs
                 .resolve(Some(http.http2.header_timeout_secs));
-            let timeout = seconds.map(|seconds| std::time::Duration::from_secs(seconds.get()));
-            match detect::protocol(&mut stream, &mut initial, timeout).await {
+            match detect::protocol(&mut stream, &mut initial, seconds).await {
                 Ok(protocol) => protocol,
                 Err(error) => {
-                    if initial.as_ref().is_none_or(Vec::is_empty) && idle_end(&error) {
+                    if initial.is_empty() && idle_end(&error) {
                         log::debug!("{addr} idle HTTP connection ended");
                     } else {
                         Access::default().finish(addr, false, Some(&error));
@@ -251,24 +249,19 @@ pub(crate) async fn handle(
 }
 
 async fn handle_http_stream(
-    http: &HttpTarget,
+    http: &std::sync::Arc<HttpTarget>,
     stream: Box<dyn AsyncStream>,
     addr: &std::net::SocketAddr,
-    initial_data: Option<Vec<u8>>,
+    initial: Vec<u8>,
     tls: bool,
 ) -> std::io::Result<()> {
     let mut session = Session {
         access: Access::default(),
-        h2: h2::Context::new(*addr, http),
+        h2: h2::Context::new(*addr, http.clone()),
         tls,
         stream: ResponseStream::new(stream),
-        reader: Some(initial_data.map_or_else(
-            line_reader::LineReader::new,
-            line_reader::LineReader::new_with_data,
-        )),
+        reader: Some(line_reader::LineReader::new_with_data(initial)),
         cached_target: None,
-        addr,
-        timeouts: http.http_timeouts,
     };
     let stream_id = format!("{:x}", rand::rng().random::<u64>());
     let mut iteration = 0usize;
@@ -292,12 +285,7 @@ async fn handle_http_stream(
                 }
             };
             let result = async {
-                let request = Request::new(
-                    data,
-                    format!("{}#{}", stream_id, iteration),
-                    &http.path_configs,
-                    &http.default_http_action,
-                )?;
+                let request = Request::new(data, format!("{}#{}", stream_id, iteration), http)?;
                 session.dispatch(request).await
             }
             .await;

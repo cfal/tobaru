@@ -189,7 +189,7 @@ async fn wire_harness_distinguishes_success_reset_and_connection_closure() {
 }
 
 async fn raw_frontend(action: Action) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
-    raw_target(runtime(action, Http2Config::default(), None)).await
+    raw_target(runtime(action, Http2Config::default())).await
 }
 
 async fn raw_target(http: HttpTarget) -> (Peer<UnixStream>, Task<std::io::Result<()>>) {
@@ -199,7 +199,7 @@ async fn raw_target(http: HttpTarget) -> (Peer<UnixStream>, Task<std::io::Result
         Box::new(proxy),
         "127.0.0.1:1".parse().unwrap(),
         target,
-        None,
+        vec![],
     )));
     let mut peer = Peer(client);
     peer.0.write_all(PREFACE).await.unwrap();
@@ -217,7 +217,7 @@ enum Rejection {
 async fn rejects_head(name: &str, fields: Fields, end: bool, expected: Rejection) {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(json!({"type":"forward", "location":addr.to_string()}))).await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         peer.headers(1, &fields, end).await;
         let frame=tokio::select! {
             biased;
@@ -395,10 +395,8 @@ async fn request_header_limit_is_inclusive_and_oversize_never_sends_headers() {
                 ..Default::default()
             };
             let (mut peer, _server) = raw_target(runtime(
-                action(json!({"type":"forward", "location":addr.to_string()})),
-                config,
-                None,
-            ))
+                forward_to(addr, "http1"),
+                config))
             .await;
             let value = large_request_value(1024, over);
             peer.headers(1, &request(&[(b"x-large", &value)]), true)
@@ -450,12 +448,7 @@ async fn oversized_request_resets_close_connection_after_1024() {
             max_header_list_size: std::num::NonZeroU32::new(1024).unwrap(),
             ..Default::default()
         };
-        let (mut peer, mut server) = raw_target(runtime(
-            action(json!({"type":"forward", "location":addr.to_string()})),
-            config,
-            None,
-        ))
-        .await;
+        let (mut peer, mut server) = raw_target(runtime(forward_to(addr, "http1"), config)).await;
         peer.headers(1, &request(&[]), true).await;
         let (mut running, _) = listener.accept().await.unwrap();
         assert_h1_head(&head(&mut running).await, false);
@@ -493,10 +486,7 @@ async fn rejected_request_heads_do_not_affect_forwarded_siblings() {
     ] {
         checked(async {
             let (listener, addr) = backend().await;
-            let (mut peer, _server) = raw_frontend(action(
-                json!({"type":"forward", "location":addr.to_string()}),
-            ))
-            .await;
+            let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
             forwarded_sibling(&mut peer, &listener, 1).await;
             peer.headers(3, &fields, false).await;
             tokio::select! {
@@ -510,10 +500,7 @@ async fn rejected_request_heads_do_not_affect_forwarded_siblings() {
     }
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         forwarded_sibling(&mut peer, &listener, 1).await;
         let mut oversized = block(&request(&[(b"x-large", &vec![b'a'; 66000])]));
         let mut indexed = block(&vec![field(b"x-indexed", b"kept")]);
@@ -586,10 +573,7 @@ async fn data_cannot_escape_chunks_and_each_exchange_gets_a_new_h1_socket() {
     checked(async {
         let payload = b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: other\r\n\r\n";
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         let fields = request(&[
             (b"content-length", payload.len().to_string().as_bytes()),
             (b"content-length", payload.len().to_string().as_bytes()),
@@ -660,10 +644,7 @@ async fn incomplete_upload(
 ) {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         forwarded_sibling(&mut peer, &listener, 1).await;
         peer.headers(3, &fields, false).await;
         let (mut io, _) = listener.accept().await.unwrap();
@@ -808,10 +789,7 @@ async fn request_trailer_limit_is_inclusive_and_preserves_all_fields() {
     for over in [false, true] {
         checked(async {
             let (listener, addr) = backend().await;
-            let (mut peer, _server) = raw_frontend(action(
-                json!({"type":"forward", "location":addr.to_string()}),
-            ))
-            .await;
+            let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
             forwarded_sibling(&mut peer, &listener, 1).await;
             peer.headers(3, &request(&[]), false).await;
             let (mut io, _) = listener.accept().await.unwrap();
@@ -851,10 +829,7 @@ async fn request_trailer_limit_is_inclusive_and_preserves_all_fields() {
 async fn rejected_trailers_preserve_hpack_state_for_forwarded_siblings() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         forwarded_sibling(&mut peer, &listener, 1).await;
         peer.headers(3, &request(&[]), false).await;
         let (mut first, _) = listener.accept().await.unwrap();
@@ -884,10 +859,7 @@ async fn rejected_trailers_preserve_hpack_state_for_forwarded_siblings() {
 async fn trailers_without_end_stream_never_complete_h1_framing() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         peer.headers(1, &request(&[]), false).await;
         let (mut io, _) = listener.accept().await.unwrap();
         let _ = head(&mut io).await;
@@ -910,10 +882,7 @@ async fn headers_after_request_end_stream_preserve_connection_error() {
     ] {
         checked(async {
             let (listener, addr) = backend().await;
-            let (mut peer, _server) = raw_frontend(action(
-                json!({"type":"forward", "location":addr.to_string()}),
-            ))
-            .await;
+            let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
             peer.headers(1, &request(&[]), true).await;
             let (mut io, _) = listener.accept().await.unwrap();
             assert_h1_head(&head(&mut io).await, false);
@@ -940,10 +909,7 @@ async fn headers_after_request_end_stream_preserve_connection_error() {
 async fn data_after_end_stream_cannot_append_to_an_h1_request() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         peer.headers(1, &request(&[]), true).await;
         let (mut io, _) = listener.accept().await.unwrap();
         assert_h1_head(&head(&mut io).await, false);
@@ -968,10 +934,7 @@ async fn data_after_end_stream_cannot_append_to_an_h1_request() {
 async fn fragmented_hpack_preserves_h1_framing() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, _server) = raw_frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, _server) = raw_frontend(forward_to(addr, "http1")).await;
         let fields = block(&request(&[(b"content-length", b"0")]));
         for split in 0..=fields.len() {
             let stream = split as u32 * 2 + 1;
@@ -1044,30 +1007,15 @@ async fn malformed_h1_responses_fail_only_their_exchange() {
     for &(name, wire) in cases {
         checked(async {
             let (listener, addr) = backend().await;
-            let (mut client, _driver, _server) = frontend(action(
-                json!({"type":"forward", "location":addr.to_string()}),
-            ))
-            .await;
+            let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
             let (bad, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/bad")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/bad"), true)
                 .unwrap();
             let (mut io, _) = listener.accept().await.unwrap();
             assert!(head(&mut io).await.starts_with(b"GET /bad "));
             // Keep a forwarded sibling active while the malformed response is decoded.
             let (good, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/good")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/good"), true)
                 .unwrap();
             let (mut sibling, _) = listener.accept().await.unwrap();
             assert!(head(&mut sibling).await.starts_with(b"GET /good "));
@@ -1093,9 +1041,9 @@ async fn malformed_h1_responses_fail_only_their_exchange() {
 async fn surplus_h1_response_bytes_cannot_become_another_response() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut client, _driver, _server) = frontend(action(json!({"type":"forward", "location":addr.to_string()}))).await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
         for first in [true, false] {
-            let (response, _) = client.send_request(Request::builder().uri("http://example.test/").body(()).unwrap(), true).unwrap();
+            let (response, _) = client.send_request(get("http://example.test/"), true).unwrap();
             let (mut io, _) = listener.accept().await.unwrap();
             let _ = head(&mut io).await;
             let wire = if first {
@@ -1132,7 +1080,7 @@ async fn framing_and_hop_patches_cannot_bypass_validation() {
                 result = peer.ended(1) => assert_eq!(result,Ending::Reset(2)),
             }
             let (mut client, _driver, _server) = frontend(action(json!({"type":"forward", "location":addr.to_string(), "response_header_patch":{"overwrite_headers":{name:value}}}))).await;
-            let (response, _) = client.send_request(Request::builder().uri("http://example.test/").body(()).unwrap(), true).unwrap();
+            let (response, _) = client.send_request(get("http://example.test/"), true).unwrap();
             let (mut io, _) = listener.accept().await.unwrap();
             let _ = head(&mut io).await;
             io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
@@ -1152,10 +1100,7 @@ async fn invalid_upload_after_early_success_half_closes_h1_without_losing_respon
             } else {
                 json!(addr.to_string())
             };
-            let (mut peer, _server) = raw_frontend(action(
-                json!({"type":"forward", "location":location}),
-            ))
-            .await;
+            let (mut peer, _server) = raw_frontend(forward_to(location, "http1")).await;
             peer.headers(1, &request(&[]), false).await;
             let (io, _) = listener.accept().await.unwrap();
             let mut io: Box<dyn crate::net::stream::AsyncStream> = if tls {
@@ -1194,17 +1139,10 @@ async fn invalid_upload_after_early_success_half_closes_h1_without_losing_respon
 async fn early_success_still_allows_duplex_upload_to_h1() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut client, _driver, _server) = frontend(action(
-            json!({"type":"forward", "location":addr.to_string()}),
-        ))
-        .await;
+        let (mut client, _driver, _server) = frontend(forward_to(addr, "http1")).await;
         let (response, mut upload) = client
             .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("http://example.test/")
-                    .body(())
-                    .unwrap(),
+                Request::post("http://example.test/").body(()).unwrap(),
                 false,
             )
             .unwrap();
@@ -1243,21 +1181,13 @@ async fn stalled_early_responses_release_backend_admission() {
                 body_progress_timeout_secs: 1.try_into().unwrap(),
                 ..Default::default()
             };
-            let mut runtime = runtime(
-                action(json!({"type":"forward", "location":addr.to_string()})),
-                config,
-                None,
-            );
+            let mut runtime = runtime(forward_to(addr, "http1"), config);
             runtime.http_timeouts.upstream_body_progress_timeout_secs =
                 std::num::NonZeroU64::new(1);
             let (mut client, _driver, _server) = configured_frontend(runtime).await;
             let (response, _upload) = client
                 .send_request(
-                    Request::builder()
-                        .method("POST")
-                        .uri("http://example.test/")
-                        .body(())
-                        .unwrap(),
+                    Request::post("http://example.test/").body(()).unwrap(),
                     false,
                 )
                 .unwrap();
@@ -1280,13 +1210,7 @@ async fn stalled_early_responses_release_backend_admission() {
             }
             assert_eq!(io.read(&mut [0; 1]).await.unwrap(), 0);
             let (next, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/"), true)
                 .unwrap();
             let (mut io, _) = listener.accept().await.unwrap();
             let _ = head(&mut io).await;
@@ -1319,16 +1243,14 @@ async fn upstream_goaway_never_replays_or_discards_completed_responses() {
             checked(async {
                 let (listener, addr) = backend().await;
                 let http = runtime(
-                    action(json!({"type":"forward", "upstream_protocol":"http2", "location":addr.to_string()})),
-                    Http2Config::default(),
-                    None,
-                );
+                    forward_to(addr, "http2"),
+                    Http2Config::default());
                 let (reset_tx, reset_rx) = tokio::sync::oneshot::channel();
                 let mut frontend = Task(tokio::spawn(async move {
                     if h2_ingress {
                         let (mut client, _driver, _server) = configured_frontend(http).await;
                         let (response, _) = client.send_request(
-                            Request::builder().uri("http://example.test/once").body(()).unwrap(),
+                            get("http://example.test/once"),
                             true,
                         ).unwrap();
                         reset_rx.await.unwrap();
@@ -1408,18 +1330,9 @@ async fn upstream_h2_trailers_enforce_validation_and_inclusive_limit() {
     for (name, trailers) in cases {
         checked(async {
             let (listener, addr) = backend().await;
-            let (mut client, _driver, _server) = frontend(action(
-                json!({"type":"forward", "upstream_protocol":"http2", "location":addr.to_string()}),
-            ))
-            .await;
+            let (mut client, _driver, _server) = frontend(forward_to(addr, "http2")).await;
             let (response, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/"), true)
                 .unwrap();
             let (mut io, _) = listener.accept().await.unwrap();
             let mut preface = [0; 24];
@@ -1455,13 +1368,7 @@ async fn upstream_h2_trailers_enforce_validation_and_inclusive_limit() {
                 );
             }
             let (sibling, _) = client
-                .send_request(
-                    Request::builder()
-                        .uri("http://example.test/")
-                        .body(())
-                        .unwrap(),
-                    true,
-                )
+                .send_request(get("http://example.test/"), true)
                 .unwrap();
             let next = loop {
                 let frame = backend.read().await.unwrap();
@@ -1499,37 +1406,25 @@ async fn unanswered_requests_share_reset_and_goaway() {
     checked(async {
         let (_dead, addr) = closed_port();
         let (_stalled, stall_addr) = backend().await;
-        for (case, value) in [
-            ("miss", json!("close")),
-            ("host", json!({"type":"serve-message","status_code":200})),
+        for (case, default) in [
+            ("miss", Action::CloseConnection),
+            ("host", message("")),
+            ("duplicate", message("")),
             (
-                "duplicate",
-                json!({"type":"serve-message","status_code":200}),
+                "static",
+                action(json!({"type":"serve-directory","path":"."})),
             ),
-            ("static", json!({"type":"serve-directory","path":"."})),
-            (
-                "timeout",
-                json!({"type":"forward","location":stall_addr.to_string()}),
-            ),
-            (
-                "limit",
-                json!({"type":"forward","location":stall_addr.to_string()}),
-            ),
-            (
-                "http1",
-                json!({"type":"forward","location":addr.to_string()}),
-            ),
-            (
-                "http2",
-                json!({"type":"forward","location":addr.to_string(),"upstream_protocol":"http2"}),
-            ),
+            ("timeout", forward_to(stall_addr, "http1")),
+            ("limit", forward_to(stall_addr, "http1")),
+            ("http1", forward_to(addr, "http1")),
+            ("http2", forward_to(addr, "http2")),
             (
                 "patch",
-                json!({"type":"forward","location":addr.to_string(),
-                "request_header_patch":{"overwrite_headers":{"connection":"bad"}}}),
+                action(json!({"type":"forward","location":addr.to_string(),
+                "request_header_patch":{"overwrite_headers":{"connection":"bad"}}})),
             ),
         ] {
-            let mut http = runtime(action(value), Http2Config::default(), None);
+            let mut http = runtime(default, Http2Config::default());
             let mut fields = request(&[]);
             fields[0].1 = b"GET".to_vec();
             match case {
@@ -1553,14 +1448,14 @@ async fn unanswered_requests_share_reset_and_goaway() {
                                 key.into(),
                                 rule,
                             )]),
-                            http_action: action(json!({"type":"serve-message","status_code":200})),
+                            http_action: message(""),
                         }],
                     );
                 }
                 "timeout" => {
                     http.http_timeouts.response_header_timeout_secs = std::num::NonZeroU64::new(1)
                 }
-                "limit" => http.h2_admission.backends.close(),
+                "limit" => http.h2_admission.backends = Semaphore::new(0),
                 _ => {}
             }
             let (mut peer, server) = raw_target(http).await;
@@ -1603,14 +1498,9 @@ async fn ordinary_miss_after_oversized_request_shares_reset_and_goaway() {
 }
 
 fn page_target() -> HttpTarget {
-    let mut http = runtime(action(json!("close")), Http2Config::default(), None);
-    http.path_configs.insert(
-        "/ok".into(),
-        vec![crate::http::target::Route {
-            required_request_headers: Default::default(),
-            http_action: action(json!({"type":"serve-message","status_code":200,"content":"ok"})),
-        }],
-    );
+    let mut http = runtime(action(json!("close")), Http2Config::default());
+    http.path_configs
+        .insert("/ok".into(), vec![route(message("ok"))]);
     http
 }
 
@@ -1648,8 +1538,7 @@ async fn abort_before_first_poll_logs_the_accepted_request_once() {
             &mut tasks,
             request,
             response,
-            Arc::new(testing_context()),
-            target,
+            Arc::new(Context::new("127.0.0.1:1".parse().unwrap(), target)),
             Arc::new(AtomicBool::new(false)),
         );
         // The current-thread runtime cannot poll the spawned task before this abort.
@@ -1767,12 +1656,7 @@ async fn unanswered_admission_is_cumulative_until_goaway() {
                 drain_timeout_secs: 1.try_into().unwrap(),
                 ..Default::default()
             };
-            let (mut peer, server) = raw_target(runtime(
-                action(json!({"type":"forward","location":addr.to_string()})),
-                config,
-                None,
-            ))
-            .await;
+            let (mut peer, server) = raw_target(runtime(forward_to(addr, "http1"), config)).await;
             let mut batch = Peer(std::io::Cursor::new(Vec::new()));
             for id in [1, 3, 5] {
                 if mode == "batch" {
@@ -1842,10 +1726,7 @@ async fn unanswered_admission_is_cumulative_until_goaway() {
 async fn informational_head_does_not_prevent_unanswered_drain() {
     checked(async {
         let (listener, addr) = backend().await;
-        let (mut peer, server) = raw_frontend(action(
-            json!({"type":"forward","location":addr.to_string()}),
-        ))
-        .await;
+        let (mut peer, server) = raw_frontend(forward_to(addr, "http1")).await;
         peer.headers(1, &request(&[]), true).await;
         let (mut io, _) = listener.accept().await.unwrap();
         head(&mut io).await;
@@ -1921,10 +1802,8 @@ async fn h2_connect_timeout_names_the_http2_backend() {
 
 async fn connect_timeout(protocol: &str) {
     let (listener, address) = backend().await;
-    let action = action(json!({
-        "type": "forward", "upstream_protocol": protocol,
-        "location": {"address": address.to_string(), "client_tls": {"verify": false}}
-    }));
+    let location = json!({"address":address, "client_tls":{"verify":false}});
+    let action = forward_action(forward_to(location, protocol));
     let (client, server) = UnixStream::pair().unwrap();
     let mut peer = Peer(client);
     peer.0.write_all(PREFACE).await.unwrap();
@@ -1934,11 +1813,13 @@ async fn connect_timeout(protocol: &str) {
     let (request, response) = connection.accept().await.unwrap().unwrap();
     let (parts, body) = request.into_parts();
     let mut request = Request::from_parts(parts, ());
-    let mut context = testing_context();
-    context.config.connect_timeout_secs = 2.try_into().unwrap();
+    let context = testing_context(Http2Config {
+        connect_timeout_secs: 2.try_into().unwrap(),
+        ..Default::default()
+    });
     message::normalize_request(
         &mut request,
-        context.config.max_header_list_size.get() as usize,
+        context.target.http2.max_header_list_size.get() as usize,
     )
     .unwrap();
     let plan = exchange::Plan {

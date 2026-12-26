@@ -226,7 +226,7 @@ mod tests {
     }
     use super::*;
     use crate::config::HttpPathAction;
-    use crate::http::target::Action;
+    use crate::http::target::{Action, Forward};
 
     #[test]
     fn repeated_fields_keep_order_and_patches_replace_case_insensitively() {
@@ -293,11 +293,11 @@ response_header_patch:
 ",
         )
         .unwrap();
-        let Action::Forward {
+        let Action::Forward(Forward {
             request_header_patch,
             response_header_patch,
             ..
-        } = Action::prepare(
+        }) = Action::prepare(
             config,
             crate::backend::tests::TEST_OPTIONS,
             &crate::tunnel::Registry::default(),
@@ -332,11 +332,11 @@ response_header_patch:
             let config: HttpPathAction =
                 serde_yaml::from_str(&format!("type: forward\nlocation: 127.0.0.1:9001\n{extra}"))
                     .unwrap();
-            let Action::Forward {
+            let Action::Forward(Forward {
                 request_header_patch,
                 response_header_patch,
                 ..
-            } = Action::prepare(
+            }) = Action::prepare(
                 config,
                 crate::backend::tests::TEST_OPTIONS,
                 &crate::tunnel::Registry::default(),

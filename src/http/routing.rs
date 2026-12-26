@@ -3,17 +3,16 @@ use super::http_parser;
 use super::string_util::path_prefix_matches;
 use crate::config::HttpValueMatch;
 use crate::hostname::{matches_host_header, strip_host_port, validate_host_header};
-use crate::http::target::{Action, Route};
-use radix_trie::{Trie, TrieCommon};
+use crate::http::target::{Action, HttpTarget};
+use radix_trie::TrieCommon;
 use std::collections::HashMap;
 
 pub(super) fn find_matching_action<'a>(
-    path_configs: &'a Trie<String, Vec<Route>>,
-    default_action: &'a Action,
+    http: &'a HttpTarget,
     request_path: &str,
     request_data: &http_parser::ParsedHttpData,
 ) -> std::io::Result<(&'a str, &'a Action)> {
-    find_matching_headers(path_configs, default_action, request_path, |key| {
+    find_matching_headers(http, request_path, |key| {
         single_required_header(
             key,
             request_data
@@ -26,40 +25,36 @@ pub(super) fn find_matching_action<'a>(
 }
 
 pub(super) fn find_matching_headers<'a, 'h>(
-    path_configs: &'a Trie<String, Vec<Route>>,
-    default_action: &'a Action,
+    http: &'a HttpTarget,
     request_path: &str,
     header: impl Fn(&str) -> std::io::Result<Option<&'h str>>,
 ) -> std::io::Result<(&'a str, &'a Action)> {
     let request_path = request_path
         .split_once('?')
         .map_or(request_path, |(path, _)| path);
-    let mut lookup_path;
+    let lookup_path;
     let mut lookup = if request_path.ends_with('/') {
         request_path
     } else {
-        lookup_path = String::with_capacity(request_path.len() + 1);
-        lookup_path.push_str(request_path);
-        lookup_path.push('/');
+        lookup_path = format!("{request_path}/");
         &lookup_path
     };
-    while let Some(candidate) = path_configs.get_ancestor(lookup) {
+    while let Some(candidate) = http.path_configs.get_ancestor(lookup) {
         let route_path = candidate.key().unwrap();
         if !path_prefix_matches(request_path, route_path) {
             // A byte-prefix sibling must not hide a valid parent route.
             lookup = &route_path[..=route_path.rfind('/').unwrap()];
             continue;
         }
-        for path_config in candidate.value().unwrap().iter() {
-            if !has_required_headers(&header, &path_config.required_request_headers)? {
-                continue;
+        for route in candidate.value().unwrap() {
+            if has_required_headers(&header, &route.required_request_headers)? {
+                return Ok((route_path, &route.http_action));
             }
-            return Ok((route_path, &path_config.http_action));
         }
         break;
     }
 
-    Ok(("/", default_action))
+    Ok(("/", &http.default_http_action))
 }
 
 pub(super) fn single_required_header<'h>(
@@ -91,7 +86,7 @@ fn has_required_headers<'h>(
 
 /// Checks whether a header value matches an `HttpValueMatch` rule.
 /// For `Hostnames`, validates and strips the port before matching.
-pub fn matches_http_value(rule: &HttpValueMatch, value: Option<&str>) -> std::io::Result<bool> {
+fn matches_http_value(rule: &HttpValueMatch, value: Option<&str>) -> std::io::Result<bool> {
     match rule {
         HttpValueMatch::Any => Ok(value.is_some()),
         HttpValueMatch::Single(allowed) => Ok(value.is_some_and(|v| v == allowed)),
@@ -158,155 +153,108 @@ mod tests {
     }
 
     #[test]
-    fn any_variant() {
-        let m = HttpValueMatch::Any;
-        assert!(matches_http_value(&m, Some("anything")).unwrap());
-        assert!(!matches_http_value(&m, None).unwrap());
-    }
-
-    #[test]
-    fn single_variant() {
-        let m = HttpValueMatch::Single("exact-value".into());
-        assert!(matches_http_value(&m, Some("exact-value")).unwrap());
-        assert!(!matches_http_value(&m, Some("other")).unwrap());
-        assert!(!matches_http_value(&m, None).unwrap());
-    }
-
-    #[test]
-    fn multiple_variant() {
-        let m = HttpValueMatch::Multiple(vec!["a".into(), "b".into()]);
-        assert!(matches_http_value(&m, Some("a")).unwrap());
-        assert!(matches_http_value(&m, Some("b")).unwrap());
-        assert!(!matches_http_value(&m, Some("c")).unwrap());
-        assert!(!matches_http_value(&m, None).unwrap());
-    }
-
-    #[test]
-    fn single_exact_pattern() {
-        let m = HttpValueMatch::Hostnames(vec!["example.com".into()]);
-        assert!(matches_http_value(&m, Some("example.com")).unwrap());
-        assert!(matches_http_value(&m, Some("example.com:8080")).unwrap());
-        assert!(!matches_http_value(&m, Some("other.com")).unwrap());
-    }
-
-    #[test]
-    fn wildcard_pattern() {
-        let m = HttpValueMatch::Hostnames(vec!["*.example.com".into()]);
-        assert!(matches_http_value(&m, Some("foo.example.com")).unwrap());
-        assert!(matches_http_value(&m, Some("foo.example.com:443")).unwrap());
-        assert!(!matches_http_value(&m, Some("example.com")).unwrap());
-    }
-
-    #[test]
-    fn multiple_patterns() {
-        let m = HttpValueMatch::Hostnames(vec![
-            "api.example.com".into(),
-            "*.internal.example.com".into(),
-        ]);
-        assert!(matches_http_value(&m, Some("api.example.com")).unwrap());
-        assert!(matches_http_value(&m, Some("foo.internal.example.com")).unwrap());
-        assert!(!matches_http_value(&m, Some("other.example.com")).unwrap());
-    }
-
-    #[test]
-    fn none_value() {
-        let m = HttpValueMatch::Hostnames(vec!["example.com".into()]);
-        assert!(!matches_http_value(&m, None).unwrap());
-    }
-
-    #[test]
-    fn case_insensitive_with_port_stripping() {
-        let m = HttpValueMatch::Hostnames(vec!["example.com".into()]);
-        assert!(matches_http_value(&m, Some("EXAMPLE.COM")).unwrap());
-        assert!(matches_http_value(&m, Some("EXAMPLE.COM:8080")).unwrap());
-        assert!(matches_http_value(&m, Some("Example.Com:443")).unwrap());
-    }
-
-    #[test]
-    fn trailing_dot_rejected() {
-        let m = HttpValueMatch::Hostnames(vec!["example.com".into()]);
-        assert!(matches_http_value(&m, Some("example.com.")).is_err());
-        assert!(matches_http_value(&m, Some("example.com.:8080")).is_err());
-    }
-
-    #[test]
-    fn wildcard_case_and_trailing_dot_rejected() {
-        let m = HttpValueMatch::Hostnames(vec!["*.example.com".into()]);
-        assert!(matches_http_value(&m, Some("FOO.EXAMPLE.COM")).unwrap());
-        assert!(matches_http_value(&m, Some("foo.example.com.")).is_err());
-        assert!(matches_http_value(&m, Some("FOO.EXAMPLE.COM.:443")).is_err());
-    }
-
-    #[test]
-    fn empty_host_header() {
-        let m = HttpValueMatch::Hostnames(vec!["example.com".into()]);
-        assert!(matches_http_value(&m, Some("")).is_err());
-    }
-
-    #[test]
-    fn wildcard_hosts_do_not_accept_malformed_authorities() {
-        let rule = HttpValueMatch::Hostnames(vec!["*".into()]);
-        for host in [
-            "::1",
-            "[::1",
-            "[::1]:abc",
-            "[::1]suffix:443",
-            "host:65536",
-            "host:abc",
+    fn header_rules_match_missing_and_present_values() {
+        let single = HttpValueMatch::Single("exact-value".into());
+        let multiple = HttpValueMatch::Multiple(vec!["a".into(), "b".into()]);
+        for (rule, value, expected) in [
+            (&HttpValueMatch::Any, Some("anything"), true),
+            (&HttpValueMatch::Any, None, false),
+            (&single, Some("exact-value"), true),
+            (&single, Some("other"), false),
+            (&single, None, false),
+            (&multiple, Some("a"), true),
+            (&multiple, Some("b"), true),
+            (&multiple, Some("c"), false),
+            (&multiple, None, false),
         ] {
-            assert!(matches_http_value(&rule, Some(host)).is_err(), "{host}");
+            assert_eq!(
+                matches_http_value(rule, value).unwrap(),
+                expected,
+                "{rule:?} {value:?}"
+            );
         }
-        for host in ["[::1]", "[::1]:443", "example.com", "example.com:443"] {
-            assert!(matches_http_value(&rule, Some(host)).unwrap(), "{host}");
+    }
+
+    #[test]
+    fn host_rules_strip_ports_and_refuse_malformed_authorities() {
+        let two = &["api.example.com", "*.internal.example.com"][..];
+        // None stands for a refused Host value.
+        for (patterns, host, expected) in [
+            (&["example.com"][..], "example.com", Some(true)),
+            (&["example.com"], "example.com:8080", Some(true)),
+            (&["example.com"], "other.com", Some(false)),
+            (&["example.com"], "EXAMPLE.COM", Some(true)),
+            (&["example.com"], "EXAMPLE.COM:8080", Some(true)),
+            (&["example.com"], "Example.Com:443", Some(true)),
+            (&["example.com"], "example.com.", None),
+            (&["example.com"], "example.com.:8080", None),
+            (&["example.com"], "", None),
+            (&["example.com"], "[::1]", Some(false)),
+            (&["example.com"], "[::1]:8080", Some(false)),
+            (&["*.example.com"], "foo.example.com", Some(true)),
+            (&["*.example.com"], "foo.example.com:443", Some(true)),
+            (&["*.example.com"], "example.com", Some(false)),
+            (&["*.example.com"], "FOO.EXAMPLE.COM", Some(true)),
+            (&["*.example.com"], "foo.example.com.", None),
+            (&["*.example.com"], "FOO.EXAMPLE.COM.:443", None),
+            (two, "api.example.com", Some(true)),
+            (two, "foo.internal.example.com", Some(true)),
+            (two, "other.example.com", Some(false)),
+            (&["192.168.1.1"], "192.168.1.1", Some(true)),
+            (&["192.168.1.1"], "192.168.1.1:8080", Some(true)),
+            (&["192.168.1.1"], "10.0.0.1", Some(false)),
+            (&["*"], "::1", None),
+            (&["*"], "[::1", None),
+            (&["*"], "[::1]:abc", None),
+            (&["*"], "[::1]suffix:443", None),
+            (&["*"], "host:65536", None),
+            (&["*"], "host:abc", None),
+            (&["*"], "[::1]", Some(true)),
+            (&["*"], "[::1]:443", Some(true)),
+            (&["*"], "example.com", Some(true)),
+            (&["*"], "example.com:443", Some(true)),
+            (&[], "example.com", Some(false)),
+        ] {
+            let rule = HttpValueMatch::Hostnames(patterns.iter().map(|&p| p.into()).collect());
+            assert_eq!(
+                matches_http_value(&rule, Some(host)).ok(),
+                expected,
+                "{patterns:?} {host}"
+            );
+            assert!(!matches_http_value(&rule, None).unwrap());
         }
     }
 
     #[test]
-    fn wildcard_through_deserialization() {
-        let m = deser_host("\"*.example.com\"");
-        assert!(matches_http_value(&m, Some("foo.example.com")).unwrap());
-        assert!(matches_http_value(&m, Some("foo.example.com:8080")).unwrap());
-        assert!(!matches_http_value(&m, Some("example.com")).unwrap());
-        assert!(!matches_http_value(&m, Some("other.com")).unwrap());
-    }
-
-    #[test]
-    fn dot_shorthand_through_deserialization() {
-        let m = deser_host("\".example.com\"");
-        assert!(matches!(m, HttpValueMatch::Hostnames(ref v) if v == &[".example.com"]));
-        assert!(matches_http_value(&m, Some("example.com")).unwrap());
-        assert!(matches_http_value(&m, Some("foo.example.com")).unwrap());
-        assert!(!matches_http_value(&m, Some("other.com")).unwrap());
-    }
-
-    #[test]
-    fn catch_all_through_deserialization() {
-        let m = deser_host("\"*\"");
-        assert!(matches!(m, HttpValueMatch::Hostnames(ref v) if v == &["*"]));
-        assert!(matches_http_value(&m, Some("anything.example.com")).unwrap());
-        assert!(matches_http_value(&m, Some("localhost")).unwrap());
-    }
-
-    #[test]
-    fn empty_patterns_list() {
-        let m = HttpValueMatch::Hostnames(vec![]);
-        assert!(!matches_http_value(&m, Some("example.com")).unwrap());
-        assert!(!matches_http_value(&m, None).unwrap());
-    }
-
-    #[test]
-    fn bracketed_ipv6_with_hostname_pattern() {
-        let m = HttpValueMatch::Hostnames(vec!["example.com".into()]);
-        assert!(!matches_http_value(&m, Some("[::1]")).unwrap());
-        assert!(!matches_http_value(&m, Some("[::1]:8080")).unwrap());
-    }
-
-    #[test]
-    fn ipv4_pattern_with_port_stripping() {
-        let m = HttpValueMatch::Hostnames(vec!["192.168.1.1".into()]);
-        assert!(matches_http_value(&m, Some("192.168.1.1")).unwrap());
-        assert!(matches_http_value(&m, Some("192.168.1.1:8080")).unwrap());
-        assert!(!matches_http_value(&m, Some("10.0.0.1")).unwrap());
+    fn host_patterns_survive_deserialization() {
+        for (pattern, matching, other) in [
+            (
+                "*.example.com",
+                &["foo.example.com", "foo.example.com:8080"][..],
+                &["example.com", "other.com"][..],
+            ),
+            (
+                ".example.com",
+                &["example.com", "foo.example.com"],
+                &["other.com"],
+            ),
+            ("*", &["anything.example.com", "localhost"], &[]),
+        ] {
+            let rule = deser_host(&format!("\"{pattern}\""));
+            assert!(matches!(&rule, HttpValueMatch::Hostnames(v) if v == &[pattern]));
+            for host in matching {
+                assert!(
+                    matches_http_value(&rule, Some(host)).unwrap(),
+                    "{pattern} {host}"
+                );
+            }
+            for host in other {
+                assert!(
+                    !matches_http_value(&rule, Some(host)).unwrap(),
+                    "{pattern} {host}"
+                );
+            }
+        }
     }
 
     /// Deserializes a host header value through the config pipeline.

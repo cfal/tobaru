@@ -1,16 +1,11 @@
-use super::h2::tests::action;
+use super::h2::tests::{forward_action, forward_to};
 use super::*;
 use crate::test_util::{ReadStep, ScriptedIo};
-use serde_json::json;
 
-fn session<'a>(action: &'a Action, frontend: ScriptedIo, backend: ScriptedIo) -> Session<'a> {
-    static ADDRESS: std::net::SocketAddr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-        std::net::Ipv4Addr::LOCALHOST,
-        12345,
-    ));
+fn session<'a>(action: &'a Forward, frontend: ScriptedIo, backend: ScriptedIo) -> Session<'a> {
     Session {
         access: Default::default(),
-        h2: super::h2::tests::testing_context(),
+        h2: super::h2::tests::testing_context(Default::default()),
         tls: false,
         stream: super::ResponseStream::new(Box::new(frontend)),
         reader: Some(line_reader::LineReader::new()),
@@ -19,14 +14,12 @@ fn session<'a>(action: &'a Action, frontend: ScriptedIo, backend: ScriptedIo) ->
             stream: Box::new(backend),
             reader: line_reader::LineReader::new(),
         }),
-        addr: &ADDRESS,
-        timeouts: HttpTimeouts::default(),
     }
 }
 
 #[tokio::test]
 async fn idle_event_wins_when_both_sides_are_ready() {
-    let action = action(json!("close"));
+    let action = forward_action(forward_to("127.0.0.1:1", "http1"));
     for event in [
         ReadStep::Data(b"unsolicited".to_vec()),
         ReadStep::Eof,
@@ -46,7 +39,7 @@ async fn idle_event_wins_when_both_sides_are_ready() {
 
 #[tokio::test]
 async fn a_quiet_backend_survives_frontend_progress() {
-    let action = action(json!("close"));
+    let action = forward_action(forward_to("127.0.0.1:1", "http1"));
     let frontend = ScriptedIo::new([ReadStep::Data(b"GET / HTTP/1.1\r\n\r\n".to_vec())]);
     let mut session = session(&action, frontend, ScriptedIo::new([ReadStep::Pending]));
     session.read_request(false).await.unwrap();
@@ -55,7 +48,7 @@ async fn a_quiet_backend_survives_frontend_progress() {
 
 #[tokio::test]
 async fn backend_retirement_keeps_a_partially_parsed_frontend_head_and_body() {
-    let action = action(json!("close"));
+    let action = forward_action(forward_to("127.0.0.1:1", "http1"));
     let frontend = ScriptedIo::new([
         ReadStep::Data(b"POST /second HTTP/1.1\r\nHost: a.".to_vec()),
         ReadStep::Pending,

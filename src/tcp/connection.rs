@@ -228,7 +228,7 @@ pub(super) async fn run_stream_action(
             relay(source_stream, target_stream, initial_data).await
         }
         Target::Http(http) => {
-            crate::http::handle(source_stream, http, addr, Some(initial_data), transport).await
+            crate::http::handle(source_stream, http, addr, initial_data, transport).await
         }
     }
 }

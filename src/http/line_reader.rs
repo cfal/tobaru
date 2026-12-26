@@ -11,37 +11,19 @@ pub struct LineReader {
 
 impl LineReader {
     pub fn new() -> Self {
-        Self {
-            buf: vec![0; BUFFER_SIZE].into_boxed_slice(),
-            start_offset: 0usize,
-            end_offset: 0usize,
-        }
+        Self::new_with_data(Vec::new())
     }
 
-    /// Create a LineReader pre-populated with initial data.
-    /// This is used when we've already buffered some data (e.g., from a failed TLS parse)
-    /// and need to parse it as HTTP. The data buffer is consumed directly without cloning.
-    /// If the data is smaller than BUFFER_SIZE, it will be extended to BUFFER_SIZE to allow
-    /// reading additional data from the stream. If larger, the data buffer itself is used
-    /// as-is (allowing larger initial buffers when needed).
-    pub fn new_with_data(mut data: Vec<u8>) -> Self {
-        let data_len = data.len();
-
-        if data_len < BUFFER_SIZE {
-            // Extend the buffer to BUFFER_SIZE to allow reading more data
-            data.resize(BUFFER_SIZE, 0);
-            Self {
-                buf: data.into_boxed_slice(),
-                start_offset: 0,
-                end_offset: data_len,
-            }
-        } else {
-            // Use the data buffer directly (larger than standard size)
-            Self {
-                buf: data.into_boxed_slice(),
-                start_offset: 0,
-                end_offset: data_len,
-            }
+    /// Starts with bytes that were read before, for example while looking for a ClientHello.
+    pub fn new_with_data(data: Vec<u8>) -> Self {
+        // An idle connection uses little of its buffer. Fresh zeroed memory takes no space until
+        // it is used, while resizing `data` would write all of it.
+        let mut buf = vec![0; data.len().max(BUFFER_SIZE)].into_boxed_slice();
+        buf[..data.len()].copy_from_slice(&data);
+        Self {
+            buf,
+            start_offset: 0,
+            end_offset: data.len(),
         }
     }
 

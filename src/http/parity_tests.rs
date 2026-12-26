@@ -1,5 +1,6 @@
 use super::h2::tests::{
-    action, collect, configured_frontend, forwarding::h1_frontend, h2_backend, runtime,
+    action, collect, configured_frontend, forwarding::h1_frontend, h2_backend, is_proxy_reset,
+    runtime,
 };
 use crate::{
     http::target::Route,
@@ -20,6 +21,20 @@ struct Row {
     backend: &'static [&'static str],
     client: &'static [&'static str],
 }
+
+// A plain GET as the backends see it. In the second one the direct proxy closes its connection.
+const GET: &[&str] = &[
+    "GET /public/a.txt HTTP/1.1 | host: example.test | open",
+    "GET http://example.test/public/a.txt | host: example.test",
+    "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+    "GET http://example.test/public/a.txt | host: example.test",
+];
+const GET_CLOSED: &[&str] = &[
+    "GET /public/a.txt HTTP/1.1 | host: example.test | closed",
+    "GET http://example.test/public/a.txt | host: example.test",
+    "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
+    "GET http://example.test/public/a.txt | host: example.test",
+];
 
 // Forwarding columns are H1→H1, H1→H2, H2→H1, H2→H2. Local columns are H1, H2.
 // `required_key` makes the route need that x-key; other requests get the default answer "miss".
@@ -179,12 +194,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "103 Early Hints | content-length: 0 >> 200 Test | content-length: 2 | ok",
             // Only direct H1 forwards the zero length on an interim head.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 103 Early Hints | content-length: 0 >> HTTP/1.1 200 Test | content-length: 2 | ok | open",
                 "closed",
@@ -236,12 +246,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "200 Test | ok | eof",
             // Only direct H1 passes EOF framing through. H2 ends the stream.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET_CLOSED,
             client: &[
                 "HTTP/1.1 200 Test | connection: close | ok | closed",
                 "HTTP/1.1 200 OK | connection: keep-alive | transfer-encoding: chunked | ok | open",
@@ -274,12 +279,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "204 Test",
             // The H1 bridge supplies the standard reason and advertises reuse.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 204 Test | open",
                 "HTTP/1.1 204 No Content | connection: keep-alive | open",
@@ -293,12 +293,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "204 Test | content-length: 0",
             // Only direct H1 keeps the zero length on 204.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 204 Test | content-length: 0 | open",
                 "HTTP/1.1 204 No Content | connection: keep-alive | open",
@@ -313,12 +308,7 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "204 Test | content-length: 5 | H1 connection: content-length,",
             // Connection strips the nominated length before validation; H2
             // backends send no Connection field, so their length stays refused.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 204 Test | connection: content-length, | content-length: 5 | open",
                 "closed",
@@ -332,12 +322,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "204 Test | content-length: 5",
             // Only direct H1 keeps a non-zero length on 204.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 204 Test | content-length: 5 | open",
                 "closed",
@@ -371,12 +356,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "205 Test | content-length: 0",
             // The H1 bridge supplies the standard reason and advertises reuse.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 205 Test | content-length: 0 | open",
                 "HTTP/1.1 205 Reset Content | connection: keep-alive | content-length: 0 | open",
@@ -391,12 +371,7 @@ fn rows(files: &Files) -> Vec<Row> {
             answer: "205 Test | content-length: 5 | H2 12345 | eof",
             // H2 backends send five DATA bytes so our own check sees the length;
             // direct H1 forwards the head, then fails on the missing body at EOF.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET_CLOSED,
             client: &[
                 "HTTP/1.1 205 Test | content-length: 5 | closed",
                 "closed",
@@ -410,12 +385,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "205 Test | eof",
             // Direct H1 waits for EOF. The bridge treats 205 as bodyless.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET_CLOSED,
             client: &[
                 "HTTP/1.1 205 Test | connection: close | closed",
                 "HTTP/1.1 205 Reset Content | connection: keep-alive | open",
@@ -429,12 +399,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "304 Test",
             // The H1 bridge supplies the standard reason and advertises reuse.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 304 Test | open",
                 "HTTP/1.1 304 Not Modified | connection: keep-alive | open",
@@ -448,12 +413,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "304 Test | content-length: 42",
             // The length describes the representation. No protocol sends those bytes.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | open",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET,
             client: &[
                 "HTTP/1.1 304 Test | content-length: 42 | open",
                 "HTTP/1.1 304 Not Modified | connection: keep-alive | content-length: 42 | open",
@@ -486,12 +446,7 @@ fn rows(files: &Files) -> Vec<Row> {
             request: "GET",
             answer: "200 Test | content-length: 2 | x-byte: <ff> | ok",
             // Only the direct H1 response parser requires UTF-8.
-            backend: &[
-                "GET /public/a.txt HTTP/1.1 | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-                "GET /public/a.txt HTTP/1.1 | connection: close | host: example.test | closed",
-                "GET http://example.test/public/a.txt | host: example.test",
-            ],
+            backend: GET_CLOSED,
             client: &[
                 "closed",
                 "HTTP/1.1 200 OK | connection: keep-alive | transfer-encoding: chunked | x-byte: <ff> | ok | open",
@@ -1082,11 +1037,7 @@ async fn h2_request(mut sender: h2::client::SendRequest<Bytes>, mut request: Mes
         let (request, stream) = upload.take().unwrap();
         request.send(stream);
     }
-    // Only the proxy's own INTERNAL_ERROR reset counts as a refusal. Local
-    // protocol errors, GOAWAY and I/O errors must fail with the error shown.
-    let is_proxy_reset = |error: &h2::Error| {
-        error.is_reset() && error.is_remote() && error.reason() == Some(h2::Reason::INTERNAL_ERROR)
-    };
+    // Local protocol errors, GOAWAY and I/O errors must fail with the error shown.
     while let Some(info) = poll_fn(|cx| response.poll_informational(cx)).await {
         let info = match info {
             Ok(info) => info,
@@ -1169,7 +1120,7 @@ async fn run(row: &Row, index: usize, client_h2: bool, upstream_h2: bool) -> Opt
     } else {
         json!({"type":"close"})
     };
-    let mut http = runtime(action(default), Default::default(), None);
+    let mut http = runtime(action(default), Default::default());
     http.path_configs.insert(
         "/public/".into(),
         vec![Route {

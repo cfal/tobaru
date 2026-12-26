@@ -447,7 +447,6 @@ async fn http(
             "upstream_protocol": protocol,
         })),
         config,
-        None,
     );
     let target = Arc::new(Target::Http(Arc::new(http)));
     let client = if client == HttpProtocol::Http1 {

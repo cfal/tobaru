@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -11,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UnixStream;
 
 use crate::config::HttpValueMatch;
-use crate::http::h2::tests::action;
+use crate::http::h2::tests::{action, forward_to, message, route, runtime};
 use crate::http::target::{Action, Route};
 use crate::test_util::{
     Files, Task, checked, client_tls, closed_port, identity, listener as backend, server_tls,
@@ -85,19 +84,8 @@ impl<T: crate::net::stream::AsyncStream> crate::net::stream::AsyncStream for Obs
     }
 }
 
-fn message(content: &str) -> Action {
-    action(json!({"type": "serve-message", "status_code": 200, "content": content}))
-}
-
 fn forward(address: std::net::SocketAddr) -> Action {
-    action(json!({"type": "forward", "location": address.to_string()}))
-}
-
-fn route(action: Action) -> Route {
-    Route {
-        required_request_headers: HashMap::new(),
-        http_action: action,
-    }
+    forward_to(address, "http1")
 }
 
 fn session(
@@ -107,22 +95,13 @@ fn session(
 ) -> (UnixStream, Task<std::io::Result<()>>) {
     let (client, proxy) = UnixStream::pair().unwrap();
     let task = tokio::spawn(async move {
-        let http = crate::http::target::HttpTarget {
-            http_protocols: crate::config::HttpProtocols::default(),
-            http2: crate::config::Http2Config::default(),
-            h2_admission: crate::http::h2::Admission::new(
-                crate::config::Http2Config::default(),
-                None,
-            ),
-            path_configs: paths,
-            default_http_action: default,
-            http_timeouts: crate::config::HttpTimeouts::default(),
-        };
+        let mut http = runtime(default, Default::default());
+        http.path_configs = paths;
         super::handle_http_stream(
-            &http,
+            &http.into(),
             Box::new(proxy),
             &"127.0.0.1:12345".parse().unwrap(),
-            initial,
+            initial.unwrap_or_default(),
             false,
         )
         .await
@@ -641,7 +620,7 @@ async fn directory_content_type_header_is_single_configured_or_guessed() {
 async fn local_status_lines_end_with_space_before_reason() {
     checked(async {
         let (mut client, task) = session(
-            action(json!({"type": "serve-message", "status_code": 200})),
+            message(""),
             Trie::new(),
             None,
         );
@@ -1378,7 +1357,7 @@ async fn idle_data_and_closure_retire_tcp_unix_and_tls_backends_before_the_next_
                     "tls" => json!({"address": address.to_string(), "client_tls": {"verify": false, "sni": "localhost"}}),
                     _ => json!({"address": address.to_string()}),
                 };
-                let (mut client, mut proxy) = session(action(json!({"type": "forward", "location": location})), Trie::new(), None);
+                let (mut client, mut proxy) = session(forward_to(location, "http1"), Trie::new(), None);
                 client.write_all(b"GET /first HTTP/1.1\r\nHost: a.test\r\n\r\n").await.unwrap();
                 head(&mut client).await;
                 assert_eq!(client.read_u8().await.unwrap(), b'A');
@@ -1447,19 +1426,17 @@ async fn tls_early_rejection_drains_while_upload_shutdown_is_backpressured() {
         }));
         let (client, frontend) = UnixStream::pair().unwrap();
         let proxy = Task(tokio::spawn(async move {
-            let default = forward("127.0.0.1:1".parse().unwrap());
-            let paths = Trie::new();
-            let address = "127.0.0.1:12345".parse().unwrap();
+            let http = runtime(forward("127.0.0.1:1".parse().unwrap()), Default::default());
+            let Action::Forward(cached) = &http.default_http_action else { unreachable!() };
             let mut session = super::Session {
                 access: Default::default(),
-                h2: super::h2::tests::testing_context(),
+                h2: super::h2::tests::testing_context(Default::default()),
                 tls: false,
                 stream: super::ResponseStream::new(Box::new(frontend)), reader: Some(super::line_reader::LineReader::new()),
-                cached_target: Some(super::CachedTarget { action: &default, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
-                addr: &address, timeouts: crate::config::HttpTimeouts::default(),
+                cached_target: Some(super::CachedTarget { action: cached, stream: Box::new(target), reader: super::line_reader::LineReader::new() }),
             };
             let data = session.read_request(false).await?;
-            let request = super::Request::new(data, "test#1".into(), &paths, &default)?;
+            let request = super::Request::new(data, "test#1".into(), &http)?;
             assert!(matches!(session.dispatch(request).await?, super::Outcome::Close));
             session.stream.shutdown().await
         }));
@@ -1664,15 +1641,15 @@ async fn transport_matrix_preserves_tls_pins_mtls_sni_and_alpn() {
                     if backend_tls {
                         location["client_tls"] = json!({"verify": false, "server_fingerprints": [pin], "sni": "localhost", "alpn": "http/1.1", "cert": files.0.join("cert.pem"), "key": files.0.join("key.pem")});
                     }
-                    let default = action(json!({"type": "forward", "location": location}));
+                    let default = forward_to(location, "http1");
                     let (client, server) = UnixStream::pair().unwrap();
                     let acceptor_frontend = acceptor.clone();
                     let mut proxy = Task(tokio::spawn(async move {
                         let stream: Box<dyn AsyncStream> = if frontend_tls {
                             Box::new(acceptor_frontend.accept(server).await.unwrap())
                         } else { Box::new(server) };
-                        let http = crate::http::target::HttpTarget { http_protocols: crate::config::HttpProtocols::default(), h2_admission: crate::http::h2::Admission::new(crate::config::Http2Config::default(), None), http2: crate::config::Http2Config::default(), path_configs: Trie::new(), default_http_action: default, http_timeouts: crate::config::HttpTimeouts::default() };
-                        super::handle_http_stream(&http, stream, &"127.0.0.1:12345".parse().unwrap(), None, false).await.unwrap();
+                        let http = runtime(default, Default::default());
+                        super::handle_http_stream(&http.into(), stream, &"127.0.0.1:12345".parse().unwrap(), vec![], false).await.unwrap();
                     }));
                     let mut client: Box<dyn AsyncStream> = if frontend_tls {
                         Box::new(connector.connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), client).await.unwrap())
@@ -1713,23 +1690,11 @@ fn shutdown_target(
     );
     paths.insert("/host".into(), vec![host]);
     paths.insert("/h1".into(), vec![route(forward(addr))]);
-    paths.insert(
-        "/h2".into(),
-        vec![route(action(
-            json!({"type":"forward","location":addr.to_string(),"upstream_protocol":"http2"}),
-        ))],
-    );
-    crate::http::target::HttpTarget {
-        http_protocols: Default::default(),
-        http2: Default::default(),
-        h2_admission: crate::http::h2::Admission::new(Default::default(), None),
-        path_configs: paths,
-        default_http_action: action(json!("close")),
-        http_timeouts: crate::config::HttpTimeouts {
-            response_header_timeout_secs: std::num::NonZeroU64::new(1),
-            ..Default::default()
-        },
-    }
+    paths.insert("/h2".into(), vec![route(forward_to(addr, "http2"))]);
+    let mut http = runtime(Action::CloseConnection, Default::default());
+    http.path_configs = paths;
+    http.http_timeouts.response_header_timeout_secs = std::num::NonZeroU64::new(1);
+    http
 }
 
 #[tokio::test]
@@ -1771,7 +1736,7 @@ async fn unanswered_requests_share_tcp_and_tls_shutdown() {
                     let mut http = shutdown_target(root, addr, stall_addr);
                     http.path_configs
                         .insert("/partial".into(), vec![route(forward(partial_addr))]);
-                    super::handle_http_stream(&http, stream, &peer, None, tls).await
+                    super::handle_http_stream(&http.into(), stream, &peer, vec![], tls).await
                 }));
                 let client = client.unwrap();
                 let mut client: Box<dyn AsyncStream> = if tls {

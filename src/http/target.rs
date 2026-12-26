@@ -2,8 +2,9 @@
 
 use crate::backend::{Backend, BackendOptions};
 use crate::config::{
-    HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocols, HttpServeMessageConfig,
-    HttpTcpActionConfig, HttpTimeouts, HttpValueMatch, ServerTlsConfig,
+    HttpForwardConfig, HttpHeaderPatch, HttpPathAction, HttpProtocol, HttpProtocols,
+    HttpServeDirectoryConfig, HttpServeMessageConfig, HttpTcpActionConfig, HttpTimeouts,
+    HttpValueMatch, NoneOrOne, ServerTlsConfig,
 };
 use crate::net::destinations::Destinations;
 use log::warn;
@@ -39,29 +40,16 @@ impl HttpTarget {
         let http_protocols = HttpProtocols::resolve(http_protocols, server_tls)?;
         let http2 = *http2;
         http2.validate()?;
-        let disabled: Vec<_> = [
-            (
-                "request_header_timeout_secs",
-                http_timeouts
-                    .request_header_timeout_secs
-                    .resolve(Some(http2.header_timeout_secs)),
-            ),
-            (
-                "keepalive_idle_timeout_secs",
-                http_timeouts.keepalive_idle_timeout_secs,
-            ),
-            (
-                "local_body_timeout_secs",
-                if http_protocols.http1 {
-                    http_timeouts.local_body_timeout_secs
-                } else {
-                    Some(http2.body_progress_timeout_secs)
-                },
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(name, timeout)| timeout.is_none().then_some(name))
-        .collect();
+        let mut disabled = Vec::new();
+        if matches!(http_timeouts.request_header_timeout_secs, NoneOrOne::None) {
+            disabled.push("request_header_timeout_secs");
+        }
+        if http_timeouts.keepalive_idle_timeout_secs.is_none() {
+            disabled.push("keepalive_idle_timeout_secs");
+        }
+        if http_protocols.http1 && http_timeouts.local_body_timeout_secs.is_none() {
+            disabled.push("local_body_timeout_secs");
+        }
         if !disabled.is_empty() {
             warn!(
                 "HTTP target on {} has disabled http_timeouts: {}",
@@ -86,7 +74,7 @@ impl HttpTarget {
         let target = Self {
             http_protocols,
             http2,
-            h2_admission: super::h2::Admission::new(http2, Some(retired)),
+            h2_admission: super::h2::Admission::new(http2, retired),
             path_configs,
             default_http_action: prepare(default_http_action)?,
             http_timeouts,
@@ -107,31 +95,22 @@ pub(super) struct Route {
 // prepared response.
 pub(crate) enum Action {
     CloseConnection,
-    ServeMessage {
-        status_code: u16,
-        status_message: Option<String>,
-        content: String,
-        response_headers: HashMap<String, String>,
-        response_id_header_name: Option<String>,
-    },
-    ServeDirectory {
-        path: String,
-        not_found_content: Option<String>,
-        response_headers: HashMap<String, String>,
-        response_id_header_name: Option<String>,
-    },
-    Forward {
-        id: usize,
-        upstream_protocol: crate::config::HttpProtocol,
-        destinations: Destinations<Backend>,
-        // replacement paths are best effort - it's entirely possible that absolute paths are specified
-        // in the returned content and it would break.
-        replacement_path: Option<String>,
-        request_header_patch: Option<Box<HttpHeaderPatch>>,
-        response_header_patch: Option<Box<HttpHeaderPatch>>,
-        request_id_header_name: Option<String>,
-        response_id_header_name: Option<String>,
-    },
+    ServeMessage(HttpServeMessageConfig),
+    ServeDirectory(HttpServeDirectoryConfig),
+    Forward(Forward),
+}
+
+pub(crate) struct Forward {
+    pub(super) id: usize,
+    pub(super) upstream_protocol: HttpProtocol,
+    pub(super) destinations: Destinations<Backend>,
+    // replacement paths are best effort - it's entirely possible that absolute paths are specified
+    // in the returned content and it would break.
+    pub(super) replacement_path: Option<String>,
+    pub(super) request_header_patch: Option<Box<HttpHeaderPatch>>,
+    pub(super) response_header_patch: Option<Box<HttpHeaderPatch>>,
+    pub(super) request_id_header_name: Option<String>,
+    pub(super) response_id_header_name: Option<String>,
 }
 
 impl Action {
@@ -142,29 +121,12 @@ impl Action {
     ) -> std::io::Result<Self> {
         Ok(match http_path_action {
             HttpPathAction::CloseConnection => Action::CloseConnection,
-            HttpPathAction::ServeMessage(HttpServeMessageConfig {
-                status_code,
-                status_message,
-                content,
-                response_headers,
-                response_id_header_name,
-            }) => Action::ServeMessage {
-                status_code,
-                status_message,
-                content,
-                response_headers,
-                response_id_header_name,
-            },
+            HttpPathAction::ServeMessage(config) => Action::ServeMessage(config),
             HttpPathAction::ServeDirectory(config) => {
                 config
                     .validate_response_id_header()
                     .map_err(std::io::Error::other)?;
-                Action::ServeDirectory {
-                    path: config.path,
-                    not_found_content: config.not_found_content,
-                    response_headers: config.response_headers,
-                    response_id_header_name: config.response_id_header_name,
-                }
+                Action::ServeDirectory(config)
             }
             HttpPathAction::Forward(HttpForwardConfig {
                 upstream_protocol,
@@ -174,7 +136,7 @@ impl Action {
                 response_header_patch,
                 request_id_header_name,
                 response_id_header_name,
-            }) => Action::Forward {
+            }) => Action::Forward(Forward {
                 id: {
                     static NEXT_ACTION: AtomicUsize = AtomicUsize::new(0);
                     NEXT_ACTION.fetch_add(1, Ordering::Relaxed)
@@ -191,7 +153,7 @@ impl Action {
                 response_header_patch,
                 request_id_header_name,
                 response_id_header_name,
-            },
+            }),
         })
     }
 }
@@ -227,7 +189,7 @@ mod tests {
             .unwrap();
             let route = &http.path_configs.get("/route/").unwrap()[0];
             for action in [&http.default_http_action, &route.http_action] {
-                let Action::Forward { destinations, .. } = action else {
+                let Action::Forward(Forward { destinations, .. }) = action else {
                     unreachable!()
                 };
                 case.check(destinations.next());
