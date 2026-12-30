@@ -108,6 +108,9 @@ Trailer regressions cover inclusive configured limits in both receive directions
 the raw-wire Rust suite verifies exact-limit preservation, one-byte-over wire
 resets, sibling reuse, and connection errors for HEADERS after END_STREAM. The
 independent Node peers also exchange complete exact-limit request/response trailers.
+The wire suite verifies that an indexed field in the final CONTINUATION of a
+malformed trailer block remains usable by a sibling request. It also checks H1
+upload bytes and trailers when empty H2 DATA frames separate body records.
 
 Raw backend GOAWAY followed by a TCP reset is covered for H1 and H2 frontends:
 completed responses survive shutdown, rejected requests fail without replay, and

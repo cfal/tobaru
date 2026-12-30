@@ -233,6 +233,8 @@ impl Clients {
                 let sections = io.sections();
                 let (sender, connection) = h2::client::Builder::new()
                     .enable_push(false)
+                    // Keeps the previous per-backend cap as h2 now defaults to 8192.
+                    .max_concurrent_reset_streams(50)
                     .max_header_list_size(config.max_header_list_size.get())
                     .initial_window_size(65535)
                     .initial_connection_window_size(1024 * 1024)

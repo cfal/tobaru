@@ -25,9 +25,10 @@ or build this checkout with Rust 1.88 or newer:
 CARGO_BUILD_JOBS=1 cargo install --locked --path .
 ```
 
-This preserves the pinned HTTP/2 fork's validation fixes. The initial build needs
-GitHub access. `cargo install tobaru` installs an older crates.io release, not
-this development revision. See [dependency details](https://tobaru-rs.github.io/operations/dependencies/).
+This preserves the receive-validation fixes in the pinned
+[h2 0.4.21 fork](https://github.com/cfal/h2/tree/tobaru-receive-validation-2026-12-30).
+The initial build needs GitHub access. `cargo install tobaru` installs an older
+crates.io release. See [dependency details](https://tobaru-rs.github.io/operations/dependencies/).
 
 ## Quick start
 

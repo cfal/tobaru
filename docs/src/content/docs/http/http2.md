@@ -74,8 +74,17 @@ retain their existing policy.
 
 Header limits are 1024 through 1048576 decoded bytes, with a fixed 128-field cap.
 Receive windows are 64 KiB per stream and 1 MiB per connection; forwarding chunks
-are at most 16 KiB. Up to 16 informational responses are forwarded. Encoded
-field-section bytes and pre-consumption response-section counts are also bounded.
+are at most 16 KiB. Tobaru forwards up to 16 informational responses per exchange.
+Each H2 backend stream can queue up to 16 informational responses sharing a
+decoded byte budget of `max_header_list_size` (up to 1 MiB). Exceeding either
+queue limit resets that backend stream with `ENHANCE_YOUR_CALM`. Consuming a
+response frees its queue space. Encoded field-section bytes and counts of
+response sections are also bounded.
+
+Each H2 connection tracks recently reset streams to tolerate frames already
+in flight. The frontend retains up to 64 local resets for one second and the
+backend up to 50 for five seconds. The oldest entry is evicted first.
+
 Trailer fields are validated independently of initial headers and header patches.
 Pseudoheaders and oversized trailer sections are rejected before conversion to
 ordinary fields, for both ingress requests and upstream H2 responses, using the
